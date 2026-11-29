@@ -137,6 +137,9 @@ pub enum Event {
         name: String,
         /// Both are folders, so they can be merged.
         folders: bool,
+        /// More may follow in this operation (several items, or what is in a merged folder), so
+        /// an answer for all of them means something.
+        more: bool,
         reply: Sender<ConflictAnswer>,
     },
     /// One item failed; the worker is blocked until the reply says what to do about it.
@@ -1090,7 +1093,7 @@ fn transfer_into(id: u64, req: &Request, cancel: &AtomicBool, ev: &Sender<Event>
     use std::os::unix::fs::MetadataExt;
 
     let dest_dir = req.dest.as_ref().ok_or("no destination")?;
-    let mut conflicts = ConflictPolicy::default();
+    let mut conflicts = ConflictPolicy { many: req.sources.len() > 1, ..Default::default() };
     let mut errors = ErrorPolicy::default();
     // Names this operation has already written into the destination. Two sources can share a
     // name (search results from different folders): the second must not land on the first.
@@ -1288,7 +1291,7 @@ impl Renames<'_> {
                     self.merge(&from, &to, &rel)?;
                     continue;
                 }
-                match resolve_conflict(self.id, rel.as_os_str(), false, self.conflicts, self.ev)? {
+                match resolve_conflict(self.id, rel.as_os_str(), false, true, self.conflicts, self.ev)? {
                     Do::Skip | Do::Merge => continue,
                     Do::Overwrite => {
                         if let Some(item) = trash_and_record(&to)? {
@@ -1370,7 +1373,7 @@ impl CopyRoot<'_> {
             let mut target = dest_of(rel);
             // Only in a merge can something be there already (otherwise the folder is new).
             if self.merge && target.symlink_metadata().is_ok() {
-                match resolve_conflict(self.id, rel.as_os_str(), false, self.conflicts, self.ev)? {
+                match resolve_conflict(self.id, rel.as_os_str(), false, true, self.conflicts, self.ev)? {
                     Do::Skip | Do::Merge => {
                         self.progress.0 += size;
                         self.progress.1 += 1;
@@ -1474,7 +1477,7 @@ fn decide(
     } else if let Ok(there) = target.symlink_metadata().map(|m| m.is_dir()) {
         {
             let folders = there && std::fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
-            match resolve_conflict(id, &name, folders, conflicts, ev)? {
+            match resolve_conflict(id, &name, folders, false, conflicts, ev)? {
                 Do::Skip => return Ok(None),
                 Do::Overwrite => {
                     if let Some(item) = trash_and_record(&target)? {
@@ -1589,6 +1592,8 @@ struct ConflictPolicy {
     skip_all: bool,
     rename_all: bool,
     merge_all: bool,
+    /// The operation has more than one item.
+    many: bool,
 }
 
 /// First free "name (n).ext" sibling in `dir`, the name Dolphin and Nautilus would pick.
@@ -1619,10 +1624,12 @@ fn free_sibling_name_skipping(dir: &Path, name: &std::ffi::OsStr, skip: &[std::f
     }
 }
 
+/// `nested`: inside a folder being merged, where more conflicts may follow.
 fn resolve_conflict(
     id: u64,
     name: &std::ffi::OsStr,
     folders: bool,
+    nested: bool,
     policy: &mut ConflictPolicy,
     ev: &Sender<Event>,
 ) -> Result<Do, String> {
@@ -1643,6 +1650,8 @@ fn resolve_conflict(
         id,
         name: name.to_string_lossy().into_owned(),
         folders,
+        // A folder may be merged, and what is in it may conflict too.
+        more: nested || folders || policy.many,
         reply: tx,
     });
     match rx.recv().map_err(|_| "ui gone")? {

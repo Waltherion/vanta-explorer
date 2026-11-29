@@ -312,10 +312,11 @@ enum Confirm {
 struct OpsState {
     ops: fileops::FileOps,
     active: Vec<OpUi>,
-    /// (op, name, both are folders, answer)
+    /// (op, name, both are folders, more may follow, answer)
     pending_conflict: Option<(
         u64,
         String,
+        bool,
         bool,
         std::sync::mpsc::Sender<fileops::ConflictAnswer>,
     )>,
@@ -872,8 +873,8 @@ impl ApplicationHandler for App {
                         op.current = current;
                     }
                 }
-                fileops::Event::Conflict { id, name, folders, reply } => {
-                    self.ops_state.pending_conflict = Some((id, name, folders, reply));
+                fileops::Event::Conflict { id, name, folders, more, reply } => {
+                    self.ops_state.pending_conflict = Some((id, name, folders, more, reply));
                 }
                 fileops::Event::Error { id, name, error, reply } => {
                     self.ops_state.pending_error = Some((id, name, error, reply));
@@ -2816,7 +2817,7 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
 
     // appearing until one of the buttons is pressed.
     let mut answer: Option<fileops::ConflictAnswer> = None;
-    if let Some((_, name, folders, _)) = &app_ops.pending_conflict {
+    if let Some((_, name, folders, more, _)) = &app_ops.pending_conflict {
         let (name, folders) = (name.clone(), *folders);
         egui::Window::new("File exists")
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -2834,13 +2835,17 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
                 row.push((Some((t(if folders { "Replace" } else { "Overwrite" }), "What is there goes to the trash first")), Some(A::Overwrite)));
                 row.push((Some((t("Skip"), "")), Some(A::Skip)));
                 row.push((Some((t("Keep both"), "The new one is written as 'name (1)'; the existing one is untouched")), Some(A::Rename)));
-                row.push((None, None));
-                if folders {
-                    row.push((Some((t("Merge all"), "Every folder that is there already")), Some(A::MergeAll)));
+                // An answer for all only when more may follow: several items, or a folder whose
+                // contents may conflict too.
+                if *more {
+                    row.push((None, None));
+                    if folders {
+                        row.push((Some((t("Merge all"), "Every folder that is there already")), Some(A::MergeAll)));
+                    }
+                    row.push((Some((t(if folders { "Replace all" } else { "Overwrite all" }), "")), Some(A::OverwriteAll)));
+                    row.push((Some((t("Skip all"), "")), Some(A::SkipAll)));
+                    row.push((Some((t("Keep both, all"), "")), Some(A::RenameAll)));
                 }
-                row.push((Some((t(if folders { "Replace all" } else { "Overwrite all" }), "")), Some(A::OverwriteAll)));
-                row.push((Some((t("Skip all"), "")), Some(A::SkipAll)));
-                row.push((Some((t("Keep both, all"), "")), Some(A::RenameAll)));
                 row.push((None, None));
                 row.push((Some((t("Cancel").color(theme.error), "")), Some(A::Cancel)));
                 let buttons: Vec<_> = row.iter().map(|r| r.0.clone()).collect();

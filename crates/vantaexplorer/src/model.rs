@@ -259,6 +259,18 @@ fn walk_search(root: &Path, needle: &str, generation: u64, tx: &Sender<LoadMsg>)
     }
 }
 
+/// The drive a trashed file's trash is on, by its folder's name: `data1` for
+/// `/mnt/data1/.Trash-1000/files/x` and `/mnt/data1/.Trash/1000/files/x`.
+fn trash_drive(file: &Path) -> String {
+    let root = file.parent().and_then(Path::parent);
+    let drive = match root {
+        Some(r) if r.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".Trash-")) => r.parent(),
+        Some(r) => r.parent().and_then(Path::parent),
+        None => None,
+    };
+    drive.and_then(Path::file_name).map_or_else(|| "/".into(), |n| n.to_string_lossy().into_owned())
+}
+
 pub fn spawn_listing(path: PathBuf, generation: u64, search: Option<String>) -> Receiver<LoadMsg> {
     let (tx, rx): (Sender<LoadMsg>, Receiver<LoadMsg>) = channel();
     std::thread::Builder::new()
@@ -321,8 +333,15 @@ pub fn spawn_listing(path: PathBuf, generation: u64, search: Option<String>) -> 
                 } else {
                     Vec::new()
                 };
+                // In the trash, two drives' trashes can hold the same name. Names are what the
+                // list selects by, so the second is told apart by its drive.
+                let mut trash_names = std::collections::HashSet::new();
                 for dent in rd.flatten().chain(others.into_iter().flat_map(|r| r.flatten())) {
-                let name = dent.file_name().to_string_lossy().into_owned();
+                let mut name = dent.file_name().to_string_lossy().into_owned();
+                if trash_view && !trash_names.insert(name.clone()) {
+                    name = format!("{name} ({})", trash_drive(&dent.path()));
+                    trash_names.insert(name.clone());
+                }
                 let hidden = name.starts_with('.');
                 let ft = dent.file_type().ok();
                 let is_symlink = ft.map(|t| t.is_symlink()).unwrap_or(false);
@@ -481,6 +500,13 @@ mod search_tests {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    #[test]
+    fn a_trashed_file_is_told_apart_by_its_drive() {
+        assert_eq!(trash_drive(Path::new("/mnt/data1/.Trash-1000/files/a.txt")), "data1");
+        assert_eq!(trash_drive(Path::new("/mnt/data1/.Trash/1000/files/a.txt")), "data1");
+        assert_eq!(trash_drive(Path::new("/.Trash-1000/files/a.txt")), "/");
+    }
 
     fn entry(name: &str, is_dir: bool, size: u64) -> Entry {
         Entry {

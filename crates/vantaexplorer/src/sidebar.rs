@@ -370,6 +370,8 @@ impl Sidebar {
         let mut move_down: Option<usize> = None;
         let mut toggle: Option<usize> = None;
         let mut remove: Option<usize> = None;
+        // Special folders that were removed, chosen to come back: the section and the folders.
+        let mut restore: Option<(usize, Vec<PathBuf>)> = None;
         let mut add_section = false;
         let mut add_path: Option<usize> = None;
         // (section, the entries as shown, which one, -1 up / +1 down)
@@ -479,6 +481,31 @@ impl Sidebar {
                                 if ui.add_enabled(pos + 1 < visible.len(), egui::Button::new("Move down")).clicked() {
                                     move_down = Some(i);
                                     ui.close();
+                                }
+                                // A special folder removed comes back from here: one, or all of them.
+                                if section.id.as_deref() == Some("special") && !section.removed.is_empty() {
+                                    ui.separator();
+                                    let gone: Vec<PathBuf> = section.removed.iter().map(|r| expand(r)).collect();
+                                    ui.menu_button("Restore removed", |ui| {
+                                        for p in &gone {
+                                            let label = if crate::fileops::in_trash(p) {
+                                                "Trash".to_string()
+                                            } else {
+                                                p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+                                            };
+                                            if ui.button(label).on_hover_text(p.to_string_lossy()).clicked() {
+                                                restore = Some((i, vec![p.clone()]));
+                                                ui.close();
+                                            }
+                                        }
+                                        if gone.len() > 1 {
+                                            ui.separator();
+                                            if ui.button("All").clicked() {
+                                                restore = Some((i, gone.clone()));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
                                 }
                                 if !section.is_builtin() {
                                     ui.separator();
@@ -644,6 +671,12 @@ impl Sidebar {
         if let Some(i) = remove {
             self.config.sections.remove(i);
             dirty = true;
+        }
+        // Back where each was (`add`), which writes the sidebar file itself.
+        if let Some((i, paths)) = restore {
+            for p in paths {
+                self.add(i, &p);
+            }
         }
         if cancel_rename {
             self.renaming = None;
