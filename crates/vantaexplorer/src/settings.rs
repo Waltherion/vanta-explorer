@@ -33,6 +33,51 @@ pub struct Settings {
     pub number_locale: String,
     /// Motion that shows where you went (`browser::slide_list`).
     pub animations: bool,
+    /// More columns in the list, after Modified (`columns::Column`), as written in the file.
+    #[serde(deserialize_with = "columns")]
+    pub columns: Vec<crate::columns::Column>,
+    /// Folders' sizes in the Size column, added up in the background.
+    pub folder_sizes: bool,
+    /// Columns as narrow as each folder's contents let them be, or as wide as they are dragged.
+    #[serde(deserialize_with = "column_widths")]
+    pub column_widths: ColumnWidths,
+}
+
+/// How wide the list's columns are (`columnWidths`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum ColumnWidths {
+    /// Each as narrow as what the folder shows in it lets it be, Name taking the room left;
+    /// one dragged keeps its width in that folder.
+    #[default]
+    Auto,
+    /// As wide as they are dragged, in every folder.
+    Manual,
+}
+
+fn column_widths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ColumnWidths, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v.as_str() {
+        Some("auto") => ColumnWidths::Auto,
+        Some("manual") => ColumnWidths::Manual,
+        None if v.is_null() => ColumnWidths::Auto,
+        _ => {
+            log::warn!("settings: columnWidths {v} is not \"auto\" or \"manual\"; auto");
+            ColumnWidths::Auto
+        }
+    })
+}
+
+fn columns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::columns::Column>, D::Error> {
+    let v = Vec::<String>::deserialize(d).unwrap_or_default();
+    let mut out = Vec::new();
+    for id in v {
+        match crate::columns::Column::parse(&id) {
+            Some(c) if !out.contains(&c) => out.push(c),
+            Some(_) => {}
+            None => log::warn!("settings: column \"{id}\" is not one there is; left out"),
+        }
+    }
+    Ok(out)
 }
 
 /// What the view (list or grid, and how large) is remembered for.
@@ -105,6 +150,9 @@ impl Default for Settings {
             view_per: ViewPer::Folder,
             number_locale: String::new(),
             animations: true,
+            columns: vec![crate::columns::Column::Type],
+            folder_sizes: false,
+            column_widths: ColumnWidths::Auto,
         }
     }
 }

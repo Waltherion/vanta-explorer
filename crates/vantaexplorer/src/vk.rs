@@ -40,6 +40,15 @@ pub struct HdrDraw {
     /// 0 = BT.709, 1 = BT.2020, 2 = Display-P3.
     pub primaries: u32,
     pub exposure: f32,
+    /// How far it has faded in, 0 to 1: the preview fades a new file in.
+    pub opacity: f32,
+}
+
+/// Which of the two preview images.
+#[derive(Clone, Copy)]
+enum Slot {
+    Current,
+    Prev,
 }
 
 #[repr(C)]
@@ -47,6 +56,8 @@ pub struct HdrDraw {
 struct HdrPush {
     rect: [f32; 4],
     params: [f32; 4],
+    /// x = opacity.
+    fade: [f32; 4],
 }
 
 #[repr(C)]
@@ -98,6 +109,9 @@ pub struct Renderer {
     hdr_desc_set: vk::DescriptorSet,
     hdr_sampler: vk::Sampler,
     hdr_texture: Option<Texture>,
+    /// The image shown before, kept while the preview fades the new one in over it.
+    prev_desc_set: vk::DescriptorSet,
+    hdr_prev: Option<Texture>,
     /// The chain render pass the two pipelines were built against; they are rebuilt when an
     /// HDR/SDR switch gives the chain a new one.
     pipelines_for: vk::RenderPass,
@@ -152,12 +166,12 @@ impl Renderer {
             .descriptor_count(1)
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
         let desc_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)?;
-        // Two sets: the UI layer and the HDR content layer.
-        let pool_sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(2)];
-        let desc_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().pool_sizes(&pool_sizes).max_sets(2), None)?;
-        let layouts = [desc_layout, desc_layout];
+        // Three sets: the UI layer, the HDR content layer, and the image before it (the fade).
+        let pool_sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(3)];
+        let desc_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().pool_sizes(&pool_sizes).max_sets(3), None)?;
+        let layouts = [desc_layout, desc_layout, desc_layout];
         let sets = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(desc_pool).set_layouts(&layouts))?;
-        let (desc_set, hdr_desc_set) = (sets[0], sets[1]);
+        let (desc_set, hdr_desc_set, prev_desc_set) = (sets[0], sets[1], sets[2]);
 
         let push_ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
@@ -201,6 +215,8 @@ impl Renderer {
             hdr_desc_set,
             hdr_sampler,
             hdr_texture: None,
+            prev_desc_set,
+            hdr_prev: None,
         };
         r.ensure_ui_target()?;
         let f = r.chain().format;
@@ -232,42 +248,77 @@ impl Renderer {
     ///
     /// fp16 goes straight to the GPU with no conversion: the decode crate already produced
     /// exactly the format the shader expects (linear, 1.0 = 203 nits, native primaries).
-    pub fn upload_hdr(&mut self, w: u32, h: u32, rgba16f: &[half::f16]) -> Result<()> {
+    /// With `keep_prev` the image there now moves to the second place, for the preview to fade
+    /// the new one in over it (`render`'s `prev`); what was in the second place goes.
+    pub fn upload_hdr(&mut self, w: u32, h: u32, rgba16f: &[half::f16], keep_prev: bool) -> Result<()> {
         if w == 0 || h == 0 || rgba16f.len() < (w as usize * h as usize * 4) {
             return Err(anyhow!("bad HDR image dimensions"));
         }
         let bytes = unsafe { std::slice::from_raw_parts(rgba16f.as_ptr().cast::<u8>(), w as usize * h as usize * 8) };
         let tex = unsafe { Texture::upload(self.gpu(), w, h, UI_FORMAT, bytes) }.context("upload HDR preview")?;
-        self.drop_hdr_texture();
+        if keep_prev && self.hdr_texture.is_some() {
+            // Both descriptor sets are rewritten below, which no frame in flight may still use.
+            self.drop_texture(Slot::Prev);
+            if !self.idle() {
+                log::warn!("GPU busy past the wait; the preview's fade is skipped");
+                self.drop_texture(Slot::Current);
+            } else {
+                let moved = self.hdr_texture.take().expect("checked above");
+                self.bind(self.prev_desc_set, moved.view);
+                self.hdr_prev = Some(moved);
+            }
+        } else {
+            self.drop_texture(Slot::Current);
+            self.drop_texture(Slot::Prev);
+        }
+        self.bind(self.hdr_desc_set, tex.view);
+        self.hdr_texture = Some(tex);
+        Ok(())
+    }
+
+    /// Points a descriptor set at an image. Only with no frame in flight using the set.
+    fn bind(&self, set: vk::DescriptorSet, view: vk::ImageView) {
         let info = [vk::DescriptorImageInfo::default()
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(tex.view)
+            .image_view(view)
             .sampler(self.hdr_sampler)];
         unsafe {
             self.device.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
-                    .dst_set(self.hdr_desc_set)
+                    .dst_set(set)
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&info)],
                 &[],
             );
         }
-        self.hdr_texture = Some(tex);
-        Ok(())
     }
 
     pub fn clear_hdr(&mut self) {
-        self.drop_hdr_texture();
+        self.drop_texture(Slot::Current);
+        self.drop_texture(Slot::Prev);
+    }
+
+    /// The image before goes, once the new one has faded in.
+    pub fn clear_prev(&mut self) {
+        self.drop_texture(Slot::Prev);
     }
 
     pub fn has_hdr_texture(&self) -> bool {
-        self.hdr_texture.is_some()
+        self.hdr_texture.is_some() || self.hdr_prev.is_some()
     }
 
-    /// The current preview texture goes once no frame in flight still samples it.
-    fn drop_hdr_texture(&mut self) {
-        let Some(t) = self.hdr_texture.take() else { return };
+    pub fn has_prev_texture(&self) -> bool {
+        self.hdr_prev.is_some()
+    }
+
+    /// A preview texture goes once no frame in flight still samples it.
+    fn drop_texture(&mut self, slot: Slot) {
+        let t = match slot {
+            Slot::Current => self.hdr_texture.take(),
+            Slot::Prev => self.hdr_prev.take(),
+        };
+        let Some(t) = t else { return };
         if self.idle() {
             unsafe { t.destroy(self.gpu()) };
         } else {
@@ -397,7 +448,7 @@ impl Renderer {
     /// Layer order inside the present pass: background clear, then any HDR content, then the
     /// egui layer composited on top. The UI leaves the preview rect transparent, so the HDR
     /// image shows through it.
-    pub fn render<F>(&mut self, bg: [f32; 4], ui_scale: f32, ui_sat: f32, hdr: Option<HdrDraw>, mut draw_ui: F) -> Result<()>
+    pub fn render<F>(&mut self, bg: [f32; 4], ui_scale: f32, ui_sat: f32, hdr: Option<HdrDraw>, prev: Option<HdrDraw>, mut draw_ui: F) -> Result<()>
     where
         F: FnMut(vk::CommandBuffer, vk::Extent2D),
     {
@@ -439,15 +490,20 @@ impl Renderer {
             );
             dev.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent }]);
             let sdr = if chain.hdr { 0.0 } else { 1.0 };
-            if let (Some(d), true) = (hdr, self.hdr_texture.is_some()) {
+            // The image before first (while the new one fades in over it), then the image.
+            let draws = [
+                (prev, self.prev_desc_set, self.hdr_prev.is_some()),
+                (hdr, self.hdr_desc_set, self.hdr_texture.is_some()),
+            ];
+            for (d, set) in draws.into_iter().filter_map(|(d, set, there)| Some((d.filter(|_| there)?, set))) {
                 let (fw, fh) = (extent.width as f32, extent.height as f32);
                 // Pixels -> NDC.
                 let to_ndc = |x: f32, y: f32| [x / fw * 2.0 - 1.0, y / fh * 2.0 - 1.0];
                 let [x0, y0] = to_ndc(d.x, d.y);
                 let [x1, y1] = to_ndc(d.x + d.w, d.y + d.h);
-                let push = HdrPush { rect: [x0, y0, x1, y1], params: [CONTENT_SCALE, sdr, d.primaries as f32, d.exposure] };
+                let push = HdrPush { rect: [x0, y0, x1, y1], params: [CONTENT_SCALE, sdr, d.primaries as f32, d.exposure], fade: [d.opacity, 0.0, 0.0, 0.0] };
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.hdr_pipeline);
-                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.hdr_pipeline_layout, 0, &[self.hdr_desc_set], &[]);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.hdr_pipeline_layout, 0, &[set], &[]);
                 dev.cmd_push_constants(
                     cmd,
                     self.hdr_pipeline_layout,
@@ -497,6 +553,9 @@ impl Drop for Renderer {
                 ui.tex.destroy(&gpu);
             }
             if let Some(t) = self.hdr_texture.take() {
+                t.destroy(&gpu);
+            }
+            if let Some(t) = self.hdr_prev.take() {
                 t.destroy(&gpu);
             }
             dev.destroy_pipeline(self.hdr_pipeline, None);

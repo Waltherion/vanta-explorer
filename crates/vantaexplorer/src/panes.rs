@@ -72,7 +72,26 @@ pub struct Tab {
     pub mark_first: bool,
     /// F10 or the Menu key: open this entry's menu once its row is drawn (browser::menu_key).
     pub menu_for: Option<String>,
+    /// When it was opened as a new tab, while it grows into the tab strip. Not saved.
+    pub opened_at: Option<std::time::Instant>,
+    /// What the last reload changed, while the list shows it: new entries light up, gone ones
+    /// fade where they stood and the rest move to their new places. Not saved.
+    pub change: Option<ListChange>,
+    /// A reload of the same folder is under way (`reload`), as against a folder being opened.
+    reloading: bool,
 }
+
+/// What a reload changed in a folder (`Tab::change`).
+pub struct ListChange {
+    pub at: std::time::Instant,
+    /// Names that were not there before.
+    pub added: HashSet<String>,
+    /// The listing as it was, in its order then, for where each entry stood and what went.
+    pub old: Vec<crate::model::Entry>,
+}
+
+/// More changes than this at once are not shown moving: a folder filled or emptied wholesale.
+const MAX_SHOWN_CHANGES: usize = 300;
 
 impl Tab {
     pub fn new(path: PathBuf) -> Self {
@@ -98,6 +117,9 @@ impl Tab {
             pending_reveal: None,
             mark_first: false,
             menu_for: None,
+            opened_at: None,
+            change: None,
+            reloading: false,
         };
         t.reload();
         t
@@ -118,11 +140,24 @@ impl Tab {
             .unwrap_or_else(|| self.listing.path.to_string_lossy().into_owned())
     }
 
+    /// What a reload changed against `before`, the listing as it was, kept in `change` to show.
+    fn note_change(&mut self, before: Vec<crate::model::Entry>) {
+        let had: HashSet<&str> = before.iter().map(|e| e.name.as_str()).collect();
+        let has: HashSet<&str> = self.listing.entries.iter().map(|e| e.name.as_str()).collect();
+        let added: HashSet<String> = has.difference(&had).map(|n| n.to_string()).collect();
+        let gone = had.difference(&has).count();
+        if added.is_empty() && gone == 0 || added.len() + gone > MAX_SHOWN_CHANGES {
+            return;
+        }
+        self.change = Some(ListChange { at: std::time::Instant::now(), added, old: before });
+    }
+
     pub fn reload(&mut self) {
         self.generation += 1;
         let sort = self.listing.sort;
         let old = std::mem::take(&mut self.listing.entries);
         self.swap_whole = !old.is_empty() && self.search_query().is_none();
+        self.reloading = self.search_query().is_none();
         self.listing = Listing::new(self.listing.path.clone(), self.generation);
         self.listing.sort = sort;
         self.listing.entries = old;
@@ -161,6 +196,8 @@ impl Tab {
         // looking half-empty for no visible reason.
         self.typeahead.clear();
         self.generation += 1;
+        self.change = None;
+        self.reloading = false;
         let sort = self.listing.sort;
         self.listing = Listing::new(path.clone(), self.generation);
         self.listing.sort = sort;
@@ -207,6 +244,7 @@ impl Tab {
         let Some(rx) = &self.rx else { return false };
         let mut dirty = false;
         let mut done = false;
+        let mut changed_from = None;
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 LoadMsg::Chunk(generation, mut chunk) => {
@@ -226,14 +264,19 @@ impl Tab {
                 }
                 LoadMsg::Done(generation) => {
                     if generation == self.generation {
+                        // A reload of a folder that was empty streamed straight in: nothing was before.
+                        let mut before = Vec::new();
                         if self.listing.stale {
                             // Everything is in: one swap, already sorted below, so the list
                             // changes once. An empty `incoming` is a folder that emptied.
-                            self.listing.entries = std::mem::take(&mut self.incoming);
+                            before = std::mem::replace(&mut self.listing.entries, std::mem::take(&mut self.incoming));
                             self.listing.stale = false;
                         }
                         self.listing.state = ListingState::Ready;
                         self.listing.apply_sort();
+                        if std::mem::take(&mut self.reloading) {
+                            changed_from = Some(before);
+                        }
                         done = true;
                         dirty = true;
                     }
@@ -252,6 +295,12 @@ impl Tab {
         if done {
             self.rx = None;
         }
+        if done {
+            crate::columns::fill_new_listing(self);
+        }
+        if let Some(before) = changed_from {
+            self.note_change(before);
+        }
         dirty
     }
 }
@@ -264,6 +313,11 @@ pub struct Pane {
     /// global setting cannot fit them all. Modified takes the remainder.
     pub col_name_w: f32,
     pub col_size_w: f32,
+    /// Modified's width when optional columns follow it (0: what its dates want). Without
+    /// them it takes the room left, as the last column does.
+    pub col_modified_w: f32,
+    /// The optional columns' widths dragged by hand; the rest have the width their text wants.
+    pub col_extra_w: std::collections::HashMap<crate::columns::Column, f32>,
     /// Icon size in points. ctrl+scroll drives this continuously; crossing GRID_THRESHOLD
     /// flips the pane from list to grid, so there is one control rather than a mode switch
     /// plus a size slider.
@@ -273,6 +327,9 @@ pub struct Pane {
     /// The folder whose view was last applied, the zoom it was, and the views' generation then
     /// (see `views::Views::sync`). Not saved.
     pub view_for: Option<(PathBuf, f32, u64)>,
+    /// A tab just closed, shrinking out of the tab strip where it stood: its place, title,
+    /// whether it was the open one, and since when. Not saved.
+    pub closing_tab: Option<(usize, String, bool, std::time::Instant)>,
 }
 
 impl Pane {
@@ -283,9 +340,12 @@ impl Pane {
             show_hidden: false,
             col_name_w: DEFAULT_COL_NAME_W,
             col_size_w: DEFAULT_COL_SIZE_W,
+            col_modified_w: 0.0,
+            col_extra_w: Default::default(),
             zoom: DEFAULT_ZOOM,
             closed_tabs: Vec::new(),
             view_for: None,
+            closing_tab: None,
         }
     }
 
@@ -294,7 +354,9 @@ impl Pane {
         if self.tabs.len() <= 1 || i >= self.tabs.len() {
             return;
         }
+        let was_open = i == self.active_tab;
         let t = self.tabs.remove(i);
+        self.closing_tab = Some((i, t.title(), was_open, std::time::Instant::now()));
         self.closed_tabs.push(t.path().to_path_buf());
         if self.closed_tabs.len() > 20 {
             self.closed_tabs.remove(0);
@@ -302,6 +364,14 @@ impl Pane {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+    }
+
+    /// Opens a new tab at `path` after the others and goes to it; it grows into the tab strip.
+    pub fn open_tab(&mut self, path: PathBuf) {
+        let mut tab = Tab::new(path);
+        tab.opened_at = Some(std::time::Instant::now());
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
     }
 
     pub fn tab(&mut self) -> &mut Tab {
@@ -334,6 +404,11 @@ pub struct Workspace {
     pub visual_rects: Vec<(usize, f32, f32)>,
     /// Last frame's pane rectangles, for Ctrl+arrows (`neighbor`). Runtime-only.
     pub pane_boxes: Vec<(usize, egui::Rect)>,
+    /// A pane just split off, growing out of the divider, and since when. Runtime-only.
+    pub opening: Option<(usize, std::time::Instant)>,
+    /// A pane closing, folding into the divider, and since when: it goes from the layout once
+    /// it has (`close_now`). Runtime-only.
+    pub closing: Option<(usize, std::time::Instant)>,
 }
 
 /// Which way Ctrl+arrow goes.
@@ -357,6 +432,8 @@ impl Workspace {
             sidebar_hidden: false,
             visual_rects: Vec::new(),
             pane_boxes: Vec::new(),
+            opening: None,
+            closing: None,
         }
     }
 
@@ -426,6 +503,7 @@ impl Workspace {
     /// the new pane spans the full width/height instead of quartering one cell. In mixed
     /// layouts the split stays local, which keeps grids (e.g. 2x2) constructible.
     pub fn split(&mut self, idx: usize, dir: SplitDir) {
+        let idx = self.settle_closing(idx);
         let path = self.panes[idx].tab_ref().path().to_path_buf();
         let new_idx = self.panes.len();
         self.panes.push(Pane::new(path));
@@ -448,16 +526,58 @@ impl Workspace {
             });
         }
         self.active = new_idx;
+        self.opening = Some((new_idx, std::time::Instant::now()));
     }
 
+    /// Closes pane `idx` the way the keys and buttons do: it folds into the divider first
+    /// (`closing`), and the keys go to another pane at once. `show_workspace` takes it out
+    /// of the layout once it has folded, or at once with the animations off.
     pub fn close(&mut self, idx: usize) {
         if self.panes.len() <= 1 {
             return;
         }
+        let idx = self.settle_closing(idx);
+        if self.panes.len() <= 1 || idx >= self.panes.len() {
+            return;
+        }
+        self.closing = Some((idx, std::time::Instant::now()));
+        if self.active == idx {
+            // The pane before it on screen, or after it when it is the first.
+            let order = self.visual_order();
+            let pos = order.iter().position(|&i| i == idx);
+            let next = match pos {
+                Some(p) if p > 0 => order.get(p - 1),
+                Some(p) => order.get(p + 1),
+                None => None,
+            };
+            self.active = next.copied().unwrap_or(if idx == 0 { 1 } else { 0 });
+        }
+    }
+
+    /// A pane still folding away goes now, before something else changes the layout. Returns
+    /// where pane `idx` is after it (the panes after the one that went move down one).
+    pub fn settle_closing(&mut self, idx: usize) -> usize {
+        match self.closing.take() {
+            Some((gone, _)) => {
+                self.close_now(gone);
+                if idx > gone { idx - 1 } else { idx }
+            }
+            None => idx,
+        }
+    }
+
+    /// Takes pane `idx` out of the layout at once.
+    pub fn close_now(&mut self, idx: usize) {
+        if self.panes.len() <= 1 || idx >= self.panes.len() {
+            return;
+        }
+        let active = self.active;
+        self.opening = None;
         remove_leaf(&mut self.tree, idx);
         self.panes.remove(idx);
         // Re-number leaves above the removed index.
         fix_indices(&mut self.tree, idx);
+        self.active = if active > idx { active - 1 } else { active };
         if self.active >= self.panes.len() {
             self.active = self.panes.len() - 1;
         }
@@ -560,6 +680,11 @@ struct SessionPane {
     col_name_w: f32,
     #[serde(default = "default_col_size_w")]
     col_size_w: f32,
+    #[serde(default)]
+    col_modified_w: f32,
+    /// The optional columns' widths dragged by hand, by their names in the settings.
+    #[serde(default)]
+    col_extra_w: std::collections::BTreeMap<String, f32>,
     #[serde(default = "default_zoom")]
     zoom: f32,
 }
@@ -644,6 +769,8 @@ pub fn save(ws: &Workspace, wait: bool) {
                 show_hidden: p.show_hidden,
                 col_name_w: p.col_name_w,
                 col_size_w: p.col_size_w,
+                col_modified_w: p.col_modified_w,
+                col_extra_w: p.col_extra_w.iter().map(|(c, w)| (c.id().to_string(), *w)).collect(),
                 zoom: p.zoom,
             })
             .collect(),
@@ -759,9 +886,16 @@ pub fn load(fallback: PathBuf) -> Workspace {
                     show_hidden: sp.show_hidden,
                     col_name_w: sp.col_name_w.max(60.0),
                     col_size_w: sp.col_size_w.max(40.0),
+                    col_modified_w: sp.col_modified_w.clamp(0.0, 800.0),
+                    col_extra_w: sp
+                        .col_extra_w
+                        .iter()
+                        .filter_map(|(id, w)| Some((crate::columns::Column::parse_any(id)?, w.clamp(30.0, 800.0))))
+                        .collect(),
                     zoom: sp.zoom.clamp(MIN_ZOOM, MAX_ZOOM),
                     closed_tabs: Vec::new(),
                     view_for: None,
+                    closing_tab: None,
                 }
             })
             .collect();
@@ -782,6 +916,8 @@ pub fn load(fallback: PathBuf) -> Workspace {
             sidebar_hidden: s.sidebar_hidden,
             visual_rects: Vec::new(),
             pane_boxes: Vec::new(),
+            opening: None,
+            closing: None,
         })
     };
     restore().unwrap_or_else(|| Workspace::single(fallback))
@@ -828,6 +964,54 @@ mod tests {
         ws.panes.push(super::Pane::new(std::env::temp_dir()));
         ws.visual_rects = vec![(0, 500.0, 0.5), (1, 0.0, 0.0)]; // same row, 0.5px apart
         assert_eq!(ws.visual_order(), vec![1, 0]);
+    }
+
+    #[test]
+    fn a_reload_notes_what_came_and_what_went() {
+        let entry = |name: &str| crate::model::Entry {
+            name: name.into(),
+            path: std::env::temp_dir().join(name),
+            is_dir: false,
+            is_symlink: false,
+            size: 0,
+            modified: None,
+            hidden: false,
+            meta: Default::default(),
+        };
+        let mut tab = super::Tab::new(std::env::temp_dir());
+        tab.listing.entries = vec![entry("a"), entry("c"), entry("d")];
+        tab.note_change(vec![entry("a"), entry("b"), entry("c")]);
+        let ch = tab.change.as_ref().expect("a change");
+        assert_eq!(ch.added.iter().map(String::as_str).collect::<Vec<_>>(), vec!["d"]);
+        assert_eq!(ch.old.len(), 3);
+        // The same names again: nothing to show.
+        tab.change = None;
+        tab.note_change(vec![entry("a"), entry("c"), entry("d")]);
+        assert!(tab.change.is_none());
+    }
+
+    #[test]
+    fn a_closed_pane_folds_away_first_and_the_keys_stay_put() {
+        let tmp = std::env::temp_dir();
+        let mut ws = super::Workspace::single(tmp.clone());
+        ws.split(0, super::SplitDir::Horizontal); // 0 | 1
+        ws.split(1, super::SplitDir::Horizontal); // 0 | 1 | 2
+        assert_eq!(ws.panes.len(), 3);
+        ws.active = 2;
+        ws.close(0);
+        // Still there while it folds; the keys stay where they were.
+        assert_eq!(ws.panes.len(), 3);
+        assert_eq!(ws.active, 2);
+        // Gone once settled, and the active pane is the same pane under its new number.
+        assert_eq!(ws.settle_closing(2), 1);
+        assert_eq!(ws.panes.len(), 2);
+        assert_eq!(ws.active, 1);
+        // Closing the active one hands the keys to another pane at once.
+        ws.close(1);
+        assert_eq!(ws.active, 0);
+        ws.settle_closing(0);
+        assert_eq!(ws.panes.len(), 1);
+        assert_eq!(ws.active, 0);
     }
 
     fn boxed(rects: &[(f32, f32, f32, f32)]) -> super::Workspace {

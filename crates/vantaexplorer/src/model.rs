@@ -16,13 +16,51 @@ pub struct Entry {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub hidden: bool,
+    /// What else the listing read, for the columns beyond these.
+    pub meta: Meta,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What the optional columns show that the listing reads anyway (`stat`), and in the trash
+/// where each item came from.
+#[derive(Clone, Default)]
+pub struct Meta {
+    pub created: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+    /// Permission bits and file type (`st_mode`).
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// Where a symbolic link points.
+    pub target: Option<PathBuf>,
+    /// In the trash: where it was, and when it was trashed.
+    pub trashed: Option<(PathBuf, SystemTime)>,
+}
+
+impl Meta {
+    /// From the entry's metadata (following a link), the link itself when it is one, and the
+    /// trashinfo when it lies in a trash.
+    pub fn read(path: &Path, meta: Option<&std::fs::Metadata>, is_symlink: bool, in_trash: bool) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let Some(m) = meta else { return Meta::default() };
+        Meta {
+            created: m.created().ok(),
+            accessed: m.accessed().ok(),
+            mode: m.mode(),
+            uid: m.uid(),
+            gid: m.gid(),
+            target: if is_symlink { std::fs::read_link(path).ok() } else { None },
+            trashed: if in_trash { crate::fileops::trash_origin(path) } else { None },
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SortKey {
     Name,
     Size,
     Modified,
+    /// One of the optional columns (`columns::Column::sortable`).
+    Extra(crate::columns::Column),
 }
 
 #[derive(Clone, Copy)]
@@ -81,6 +119,22 @@ impl Listing {
     pub fn apply_sort(&mut self) {
         let spec = self.sort;
         let folders_first = FOLDERS_FIRST.load(std::sync::atomic::Ordering::Relaxed);
+        // A column sorted by its text (Type, Owner ...): each entry's text found once, not at
+        // every comparison.
+        if let SortKey::Extra(c) = spec.key {
+            if c.sorts_by_text() {
+                let mut keyed: Vec<(String, Entry)> =
+                    std::mem::take(&mut self.entries).into_iter().map(|e| (c.text(&e, "").unwrap_or_default(), e)).collect();
+                keyed.sort_by(|(ka, a), (kb, b)| {
+                    (if folders_first { b.is_dir.cmp(&a.is_dir) } else { std::cmp::Ordering::Equal }).then_with(|| {
+                        let ord = ka.cmp(kb).then_with(|| natural_cmp(&a.name, &b.name));
+                        if spec.ascending { ord } else { ord.reverse() }
+                    })
+                });
+                self.entries = keyed.into_iter().map(|(_, e)| e).collect();
+                return;
+            }
+        }
         self.entries.sort_unstable_by(|a, b| {
             (if folders_first { b.is_dir.cmp(&a.is_dir) } else { std::cmp::Ordering::Equal })
                 .then_with(|| {
@@ -88,6 +142,7 @@ impl Listing {
                         SortKey::Name => natural_cmp(&a.name, &b.name),
                         SortKey::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name, &b.name)),
                         SortKey::Modified => a.modified.cmp(&b.modified).then_with(|| natural_cmp(&a.name, &b.name)),
+                        SortKey::Extra(c) => c.compare(a, b).then_with(|| natural_cmp(&a.name, &b.name)),
                     };
                     if spec.ascending { ord } else { ord.reverse() }
                 })
@@ -178,6 +233,7 @@ fn walk_search(root: &Path, needle: &str, generation: u64, tx: &Sender<LoadMsg>)
                 .to_string_lossy()
                 .into_owned();
             batch.push(Entry {
+                meta: Meta::read(&entry_path, meta.as_ref(), is_symlink, false),
                 path: entry_path,
                 is_dir,
                 is_symlink,
@@ -230,7 +286,9 @@ pub fn spawn_listing(path: PathBuf, generation: u64, search: Option<String>) -> 
                             let meta = real_path.metadata().or_else(|_| real_path.symlink_metadata()).ok();
                             let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
                             let is_symlink = real_path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+                            let meta_extra = Meta::read(&real_path, meta.as_ref(), is_symlink, false);
                             batch.push(Entry {
+                                meta: meta_extra,
                                 path: real_path,
                                 is_dir,
                                 is_symlink,
@@ -257,7 +315,8 @@ pub fn spawn_listing(path: PathBuf, generation: u64, search: Option<String>) -> 
                     }
                 };
                 // The trash view: the home trash, and after it the trash of every other drive.
-                let others: Vec<std::fs::ReadDir> = if crate::fileops::in_trash(&path) {
+                let trash_view = crate::fileops::in_trash(&path);
+                let others: Vec<std::fs::ReadDir> = if trash_view {
                     crate::fileops::trash_folders().iter().skip(1).filter_map(|t| std::fs::read_dir(t.join("files")).ok()).collect()
                 } else {
                     Vec::new()
@@ -271,6 +330,7 @@ pub fn spawn_listing(path: PathBuf, generation: u64, search: Option<String>) -> 
                 let meta = dent.path().metadata().or_else(|_| dent.metadata()).ok();
                 let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
                 batch.push(Entry {
+                    meta: Meta::read(&dent.path(), meta.as_ref(), is_symlink, trash_view),
                     path: dent.path(),
                     is_dir,
                     is_symlink,
@@ -431,6 +491,7 @@ mod selection_tests {
             size,
             modified: None,
             hidden: false,
+            meta: Default::default(),
         }
     }
 

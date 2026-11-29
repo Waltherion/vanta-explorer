@@ -36,6 +36,18 @@ pub enum Shown {
     Rich(std::sync::Arc<crate::office::view::Rich>),
 }
 
+/// The file shown before, kept on screen while the next one decodes and while that one fades
+/// in over it, instead of the pane going blank between them.
+pub struct Held {
+    pub shown: Shown,
+    pub texture_size: Option<(u32, u32)>,
+    pub primaries: Primaries,
+    pub is_hdr: bool,
+    /// An image on the GPU that has moved to the renderer's second place (`upload_hdr` with
+    /// `keep_prev`), because the next image took the first. Until then it is still in the first.
+    pub in_prev_slot: bool,
+}
+
 /// Everything previewable, not just HDR formats.
 pub fn supported(path: &Path) -> bool {
     vanta_hdr::decode::is_supported(path) || docs::is_doc(path) || docs::is_text(path)
@@ -69,6 +81,8 @@ pub struct Preview {
     /// The rendered document page as it came, to make dark or light again without a decode.
     raster_src: Option<egui::ColorImage>,
     raster_dark: bool,
+    /// The file shown before (`Held`), until the next one has faded in.
+    pub held: Option<Held>,
 }
 
 impl Preview {
@@ -122,6 +136,7 @@ impl Preview {
             show_original: std::cell::Cell::new(false),
             raster_src: None,
             raster_dark: false,
+            held: None,
         }
     }
 
@@ -147,6 +162,17 @@ impl Preview {
             && !matches!(self.shown, Shown::Nothing);
         self.requested = Some((path.to_path_buf(), page));
         if !hold {
+            // What is on screen stays there until the new file is ready. Moving on again before
+            // that keeps what was on screen, not the blank in between.
+            if !matches!(self.shown, Shown::Nothing) {
+                self.held = Some(Held {
+                    shown: std::mem::replace(&mut self.shown, Shown::Nothing),
+                    texture_size: self.texture_size,
+                    primaries: self.primaries,
+                    is_hdr: self.is_hdr,
+                    in_prev_slot: false,
+                });
+            }
             self.state = PreviewState::Loading;
             self.shown = Shown::Nothing;
         }
@@ -170,11 +196,13 @@ impl Preview {
         self.shown = Shown::Nothing;
         self.texture_size = None;
         self.requested = None;
+        self.held = None;
     }
 
-    /// Drain finished decodes. Returns an HDR image to upload to the GPU, if one arrived;
-    /// raster and text results are absorbed here as egui-side state.
-    pub fn poll(&mut self, ctx: &egui::Context) -> Option<HdrImage> {
+    /// Drain finished decodes. Returns an HDR image to upload to the GPU, if one arrived, and
+    /// whether the image already there must stay for the fade (`Held`); raster and text
+    /// results are absorbed here as egui-side state.
+    pub fn poll(&mut self, ctx: &egui::Context) -> Option<(HdrImage, bool)> {
         let mut result = None;
         while let Ok(loaded) = self.rx.try_recv() {
             // A stale result arrives whenever the selection moved on mid-decode.
@@ -190,7 +218,16 @@ impl Preview {
                     self.shown = Shown::Hdr;
                     let current_page = self.current_page().unwrap_or(0);
                     self.state = PreviewState::Ready(loaded.path, current_page, pages, loaded.file_info);
-                    result = Some(img);
+                    // A held image still in the first place moves to the second; one already
+                    // there is replaced by whatever is in the first.
+                    let keep = match self.held.as_mut() {
+                        Some(h) if matches!(h.shown, Shown::Hdr) && !h.in_prev_slot => {
+                            h.in_prev_slot = true;
+                            true
+                        }
+                        _ => false,
+                    };
+                    result = Some((img, keep));
                 }
                 Ok(Content::Doc(DocContent::Raster { img, total_pages })) => {
                     self.texture_size = Some((img.width() as u32, img.height() as u32));
@@ -223,6 +260,7 @@ impl Preview {
                 Err(e) => {
                     self.texture_size = None;
                     self.shown = Shown::Nothing;
+                    self.held = None;
                     self.state = PreviewState::Failed(loaded.path, e);
                 }
             }

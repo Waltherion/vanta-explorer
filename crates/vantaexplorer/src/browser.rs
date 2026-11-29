@@ -534,9 +534,9 @@ pub struct View<'a> {
     pub theme: &'a Theme,
     pub settings: &'a Settings,
     pub preview: &'a crate::preview::Preview,
-    /// Where the HDR layer should draw the preview image, in POINTS. Written by the pane that
-    /// owns the preview; the caller scales it to physical pixels and hands it to the renderer.
-    pub hdr_rect: &'a std::cell::Cell<Option<egui::Rect>>,
+    /// Where the HDR layer should draw the preview images, in POINTS. Written by the pane that
+    /// owns the preview; the caller scales them to physical pixels and hands them to the renderer.
+    pub hdr_rect: &'a std::cell::Cell<HdrPlaces>,
     /// Path the active pane wants previewed this frame.
     pub want_preview: &'a std::cell::Cell<Option<(std::path::PathBuf, u32)>>,
     pub thumbs: &'a std::cell::RefCell<crate::thumbs::Thumbs>,
@@ -678,6 +678,28 @@ pub fn show_workspace(
     view: &View,
     rect: egui::Rect,
 ) {
+    // A pane split off grows out of the divider, one closed folds into it, and goes from the
+    // layout once it has. With the animations off both happen at once.
+    let enabled = view.settings.animations;
+    if let Some((gone, t0)) = ws.closing {
+        if !enabled || t0.elapsed() >= PANE_MOTION {
+            ws.closing = None;
+            ws.close_now(gone);
+        }
+    }
+    if ws.opening.is_some_and(|(_, t0)| !enabled || t0.elapsed() >= PANE_MOTION) {
+        ws.opening = None;
+    }
+    let eased = |t0: std::time::Instant| {
+        let p = (t0.elapsed().as_secs_f32() / PANE_MOTION.as_secs_f32()).min(1.0);
+        1.0 - (1.0 - p).powi(3)
+    };
+    let opening = ws.opening.map(|(i, t0)| (i, eased(t0)));
+    let closing = ws.closing.map(|(i, t0)| (i, eased(t0)));
+    if opening.is_some() || closing.is_some() {
+        ui.ctx().request_repaint();
+    }
+
     // Recursive rendering wants disjoint borrows; use indices and a worklist instead.
     let mut jobs = vec![(clone_layout(&ws.tree), rect)];
     let mut ratio_updates: Vec<(Vec<bool>, f32)> = Vec::new();
@@ -686,8 +708,18 @@ pub fn show_workspace(
     while let Some((node, r)) = jobs.pop() {
         match node {
             LayoutNode::Leaf(idx) => pane_rects.push((idx, r)),
-            LayoutNode::Split { dir, ratio, path, a, b } => {
+            LayoutNode::Split { dir, ratio: set_ratio_here, path, a, b } => {
                 const GAP: f32 = 4.0;
+                // Where the divider is drawn: where it is set, or on its way while a pane next
+                // to it opens or closes. The new pane is always the second of its split.
+                let leaf = |n: &LayoutNode, want: Option<(usize, f32)>| match (n, want) {
+                    (LayoutNode::Leaf(i), Some((w, e))) if *i == w => Some(e),
+                    _ => None,
+                };
+                let moving = leaf(&b, opening).map(|e| 1.0 + (set_ratio_here - 1.0) * e)
+                    .or_else(|| leaf(&a, closing).map(|e| set_ratio_here * (1.0 - e)))
+                    .or_else(|| leaf(&b, closing).map(|e| set_ratio_here + (1.0 - set_ratio_here) * e));
+                let ratio = moving.unwrap_or(set_ratio_here);
                 let (ra, rb, splitter) = match dir {
                     SplitDir::Horizontal => {
                         let w = r.width() * ratio;
@@ -716,8 +748,11 @@ pub fn show_workspace(
                         (ra, rb, sp)
                     }
                 };
+                // A pane cannot end up less than nothing wide while the divider is at an edge.
+                let ra = egui::Rect::from_min_max(ra.min, ra.max.max(ra.min));
+                let rb = egui::Rect::from_min_max(rb.min.min(rb.max), rb.max);
                 let id = ui.id().with(("splitter", &path));
-                let resp = ui.interact(splitter, id, egui::Sense::drag());
+                let resp = ui.interact(splitter, id, if moving.is_some() { egui::Sense::hover() } else { egui::Sense::drag() });
                 if resp.hovered() || resp.dragged() {
                     ui.ctx().set_cursor_icon(match dir {
                         SplitDir::Horizontal => egui::CursorIcon::ResizeHorizontal,
@@ -764,6 +799,10 @@ pub fn show_workspace(
     let sidebar_hidden = ws.sidebar_hidden;
 
     for (idx, r) in pane_rects {
+        if r.width() < 1.0 || r.height() < 1.0 {
+            continue;
+        }
+        let folding = closing.is_some_and(|(i, _)| i == idx);
         let is_active = idx == active;
         let sidebar = (beside_sidebar == Some(idx)).then_some(sidebar_hidden);
         let pane = &mut ws.panes[idx];
@@ -776,12 +815,13 @@ pub fn show_workspace(
         // preview panel, whatever the split tree hands us.
         child.shrink_clip_rect(r);
         let act = show_pane(&mut child, pane, idx, is_active, pane_count, sidebar, icons, view);
-        if let Some(a) = act {
+        // One on its way out only shows.
+        if let Some(a) = act.filter(|_| !folding) {
             actions.push(a);
         }
         // Click anywhere in the pane focuses it. Passive pointer check, an interact()
         // overlay here would sit on top of every widget in the pane and eat their clicks.
-        let clicked_inside = ui.input(|i| i.pointer.primary_pressed())
+        let clicked_inside = !folding && ui.input(|i| i.pointer.primary_pressed())
             && ui.rect_contains_pointer(r);
         if clicked_inside {
             ws.active = idx;
@@ -806,6 +846,10 @@ enum PaneAction {
 }
 
 // Lightweight copy of the tree for layout traversal (borrows must stay disjoint).
+/// How long a pane takes to grow out of the divider when split off, or to fold into it when
+/// closed.
+const PANE_MOTION: std::time::Duration = std::time::Duration::from_millis(200);
+
 enum LayoutNode {
     Leaf(usize),
     Split { dir: SplitDir, ratio: f32, path: Vec<bool>, a: Box<LayoutNode>, b: Box<LayoutNode> },
@@ -846,6 +890,25 @@ fn set_ratio(node: &mut crate::panes::Node, path: &[bool], ratio: f32) {
     }
 }
 
+/// How long a tab takes to grow into the tab strip when opened, or to shrink out when closed.
+const TAB_MOTION: std::time::Duration = std::time::Duration::from_millis(180);
+
+/// A tab in the strip, `shown` of the way in (1 all of it): that much of its width, fading.
+/// Its own width is what the label needs; the part not yet shown is cut off at its right.
+fn partial_tab(ui: &mut egui::Ui, selected: bool, title: &str, shown: f32) -> egui::Response {
+    if shown >= 1.0 {
+        return ui.selectable_label(selected, title);
+    }
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = ui.fonts_mut(|f| f.layout_no_wrap(title.to_string(), font, egui::Color32::WHITE).size().x);
+    let full = egui::vec2(text_w + 2.0 * ui.spacing().button_padding.x, ui.spacing().interact_size.y);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(full.x * shown.max(0.0), full.y), egui::Sense::hover());
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(rect.min, full)));
+    child.shrink_clip_rect(rect);
+    child.multiply_opacity(shown);
+    child.selectable_label(selected, title)
+}
+
 #[allow(clippy::too_many_arguments)] // a context struct here would just move the noise
 fn show_pane(
     ui: &mut egui::Ui,
@@ -884,20 +947,52 @@ fn show_pane(
     ui.horizontal(|ui| {
         let mut close_tab: Option<usize> = None;
         let mut select_tab: Option<usize> = None;
-        for (i, tab) in pane.tabs.iter().enumerate() {
+        // A new tab grows into the strip, a closed one shrinks out of it where it stood; the
+        // tabs beside them move along as they do.
+        let enabled = view.settings.animations;
+        let grown = |t0: std::time::Instant| {
+            let p = if enabled { (t0.elapsed().as_secs_f32() / TAB_MOTION.as_secs_f32()).min(1.0) } else { 1.0 };
+            1.0 - (1.0 - p).powi(3)
+        };
+        if pane.closing_tab.as_ref().is_some_and(|c| grown(c.3) >= 1.0) {
+            pane.closing_tab = None;
+        }
+        let ghost = pane.closing_tab.as_ref().map(|(at, title, open, t0)| (*at, title.clone(), *open, 1.0 - grown(*t0)));
+        let draw_ghost = |ui: &mut egui::Ui| {
+            if let Some((_, title, open, shown)) = &ghost {
+                partial_tab(ui, *open, title, *shown);
+            }
+        };
+        let mut moving = ghost.is_some();
+        let tab_count = pane.tabs.len();
+        for (i, tab) in pane.tabs.iter_mut().enumerate() {
+            if ghost.as_ref().is_some_and(|g| g.0 == i) {
+                draw_ghost(ui);
+            }
             let selected = i == pane.active_tab;
-            let resp = ui.selectable_label(selected, tab.title());
+            let shown = tab.opened_at.map_or(1.0, grown);
+            if shown >= 1.0 {
+                tab.opened_at = None;
+            } else {
+                moving = true;
+            }
+            let resp = partial_tab(ui, selected, &tab.title(), shown);
             if resp.clicked() {
                 select_tab = Some(i);
             }
-            if resp.middle_clicked() && pane.tabs.len() > 1 {
+            if resp.middle_clicked() && tab_count > 1 {
                 close_tab = Some(i);
             }
         }
+        if ghost.as_ref().is_some_and(|g| g.0 >= pane.tabs.len()) {
+            draw_ghost(ui);
+        }
+        if moving {
+            ui.ctx().request_repaint();
+        }
         if ui.button("+").on_hover_text("New tab").clicked() {
             let path = pane.tab_ref().path().to_path_buf();
-            pane.tabs.push(crate::panes::Tab::new(path));
-            pane.active_tab = pane.tabs.len() - 1;
+            pane.open_tab(path);
             action = Some(PaneAction::Focus(idx));
         }
         if let Some(i) = close_tab {
@@ -918,14 +1013,12 @@ fn show_pane(
             ));
             if new_tab {
                 let path = pane.tab_ref().path().to_path_buf();
-                pane.tabs.push(crate::panes::Tab::new(path));
-                pane.active_tab = pane.tabs.len() - 1;
+                pane.open_tab(path);
             } else if reopen_tab {
                 // The last folder closed here, if it still exists.
                 while let Some(path) = pane.closed_tabs.pop() {
                     if path.is_dir() {
-                        pane.tabs.push(crate::panes::Tab::new(path));
-                        pane.active_tab = pane.tabs.len() - 1;
+                        pane.open_tab(path);
                         break;
                     }
                 }
@@ -1356,106 +1449,168 @@ fn show_pane(
 }
 
 /// One source of truth for column x-positions, used by header and rows alike so they can
-/// never drift apart.
-///
-/// Columns flow LEFT TO RIGHT: Name has a width, Size starts where Name ends, Modified starts
-/// where Size ends and takes the remainder. They used to be right-anchored to the pane edge,
-/// so shrinking Name merely opened a gap instead of pulling the other columns leftward.
-/// The behaviour wanted here is the file-manager one: the columns follow.
+/// never drift apart. Name first, then every other column in the order they are arranged
+/// (`columns::for_folder`), each where it starts and how wide; they flow left to right, so a
+/// column dragged wider moves the ones after it along. When they are wider than the pane the
+/// list scrolls sideways.
 struct Cols {
     name_left: f32,
     name_w: f32,
-    size_left: f32,
-    size_w: f32,
-    modified_left: f32,
-    modified_w: f32,
-    right: f32,
-    /// False when the pane is too narrow to hold the column. Callers must skip painting it
-    /// entirely rather than draw it at a degenerate position.
-    show_size: bool,
-    show_modified: bool,
-}
-
-const MIN_NAME_W: f32 = 60.0;
-/// How much of a cut file is drawn until it is pasted.
-const CUT_ALPHA: f32 = 0.4;
-const MIN_SIZE_W: f32 = 40.0;
-const MIN_MODIFIED_W: f32 = 40.0;
-/// The name keeps at least this much before Modified is shown at all: names cut to a few
-/// letters are worth less than the dates.
-const NAME_BEFORE_MODIFIED: f32 = 160.0;
-
-/// What the Size and Modified columns need to show their text whole, measured in the font in
-/// use. Fixed minimums were made for a narrow font: in a wide one (a monospace one, say) a
-/// squeezed pane showed sizes as "…KiB" and dates as "202…".
-#[derive(Clone, Copy)]
-struct ColNeed {
-    size: f32,
-    modified: f32,
-}
-
-impl ColNeed {
-    fn measure(ui: &egui::Ui, date_format: &str) -> Self {
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let w = |t: String| ui.ctx().fonts_mut(|f| f.layout_no_wrap(t, font.clone(), egui::Color32::WHITE)).size().x;
-        // The padding the rows draw the text with (see the row painting), plus a pixel.
-        Self {
-            size: (w("1023.9 MiB".into()) + 9.0).max(MIN_SIZE_W),
-            modified: (w(format_mtime(Some(std::time::SystemTime::now()), date_format)) + 5.0).max(MIN_MODIFIED_W),
-        }
-    }
+    cells: Vec<(crate::columns::Column, f32, f32)>,
 }
 
 impl Cols {
-    fn new(rect: egui::Rect, name_w: f32, size_w: f32, need: ColNeed) -> Self {
-        let name_left = rect.min.x + 4.0;
-        let right = rect.max.x - 8.0;
-        let avail = right - name_left;
+    /// Starting at `left` (the row's or the titles' left edge).
+    fn layout(left: f32, name_w: f32, widths: &[(crate::columns::Column, f32)]) -> Self {
+        let name_left = left + 4.0;
+        let mut x = name_left + name_w;
+        let cells = widths
+            .iter()
+            .map(|&(c, w)| {
+                let at = x;
+                x += w;
+                (c, at, w)
+            })
+            .collect();
+        Cols { name_left, name_w, cells }
+    }
 
-        // Progressive disclosure. A pane can get far narrower than the three minimums add up
-        // to, four panes beside a wide preview panel leave ~80px each. The old code forced
-        // the minimums anyway, which pushed Size and Modified PAST the pane's right edge,
-        // where they painted on top of the neighbouring pane. Drop Modified first, then Size.
-        // Name is never dropped: a file list without names is useless.
-        let show_modified = avail >= NAME_BEFORE_MODIFIED + need.size + need.modified;
-        let show_size = avail >= MIN_NAME_W + need.size;
+    fn name_end(&self) -> f32 {
+        self.name_left + self.name_w
+    }
 
-        if !show_size {
-            return Self {
-                name_left,
-                name_w: avail.max(0.0),
-                size_left: right,
-                size_w: 0.0,
-                modified_left: right,
-                modified_w: 0.0,
-                right,
-                show_size: false,
-                show_modified: false,
+    fn end(&self) -> f32 {
+        self.cells.last().map_or(self.name_end(), |&(_, left, w)| left + w)
+    }
+}
+
+const MIN_NAME_W: f32 = 60.0;
+/// The widest a column can be dragged.
+const MAX_COL_W: f32 = 2000.0;
+/// With automatic widths, the widest a long name makes Name (it is wider only when the pane has
+/// the room), and the widest any other column gets: generous, but a name of a few hundred
+/// letters does not push the list sideways.
+const AUTO_NAME_MAX: f32 = 700.0;
+const AUTO_COL_MAX: f32 = 400.0;
+/// How much of a cut file is drawn until it is pasted.
+const CUT_ALPHA: f32 = 0.4;
+
+/// How wide a column's title is, with room for the sort mark: the least it can be.
+fn title_width(ui: &egui::Ui, c: crate::columns::Column) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ui.ctx().fonts_mut(|f| f.layout_no_wrap(c.title().into(), font, egui::Color32::WHITE)).size().x + 24.0
+}
+
+/// What a column wants with nothing measured in a folder: its usual widest text (`sample`).
+fn sample_width(ui: &egui::Ui, c: crate::columns::Column, date_format: &str) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let content = c.sample(date_format).map_or(c.fixed_width(), |t| ui.ctx().fonts_mut(|f| f.layout_no_wrap(t, font, egui::Color32::WHITE)).size().x + 14.0);
+    content.max(title_width(ui, c))
+}
+
+/// What the columns need for what a folder shows: the widest of each one's texts, measured,
+/// with the margins the rows draw them with. Kept per tab (`Fitted`).
+#[derive(Clone)]
+struct Fitted {
+    path: PathBuf,
+    generation: u64,
+    columns: Vec<crate::columns::Column>,
+    icon: u32,
+    probes: u64,
+    at: std::time::Instant,
+    name: f32,
+    cells: Vec<(crate::columns::Column, f32)>,
+}
+
+/// The fitted widths for `tab` (`Fitted`), measured again when the folder, its listing, the
+/// columns or the icon size changed, or when more was read in the background (at most a few
+/// times a second). In the same folder they only grow, so a column does not jump narrower
+/// under the pointer as things arrive or a filter is typed.
+#[allow(clippy::too_many_arguments)]
+fn fitted(ui: &egui::Ui, key: egui::Id, tab: &crate::panes::Tab, columns: &[crate::columns::Column], icon_sz: f32, show_hidden: bool, settings: &Settings) -> Fitted {
+    let probes = crate::probe::revision();
+    let old = ui.ctx().data(|d| d.get_temp::<Fitted>(key));
+    let fresh = |f: &Fitted| {
+        f.path == tab.listing.path
+            && f.generation == tab.generation
+            && f.columns == columns
+            && f.icon == icon_sz.to_bits()
+            && (f.probes == probes || f.at.elapsed() < std::time::Duration::from_millis(300))
+    };
+    if let Some(f) = old.as_ref().filter(|f| fresh(f)) {
+        return f.clone();
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let widest = |texts: &mut dyn Iterator<Item = String>| -> f32 {
+        texts.map(|t| ui.ctx().fonts_mut(|f| f.layout_no_wrap(t, font.clone(), egui::Color32::WHITE)).size().x).fold(0.0, f32::max)
+    };
+    let shown = || tab.listing.entries.iter().filter(|e| show_hidden || !e.hidden).take(3000);
+    let name = (icon_sz + 6.0 + widest(&mut shown().map(|e| e.name.clone())) + 12.0).max(MIN_NAME_W);
+    let cells: Vec<(crate::columns::Column, f32)> = columns
+        .iter()
+        .map(|&c| {
+            let w = if c == crate::columns::Column::Usage {
+                c.fixed_width()
+            } else {
+                widest(&mut shown().map(|e| crate::columns::cell_text(c, e, &settings.date_format, &tab.listing.path, tab.generation, false))) + 14.0
             };
-        }
-
-        // Keep the pair inside the pane however narrow it gets.
-        let reserved = if show_modified { need.size + need.modified } else { need.size };
-        let name_w = name_w.clamp(MIN_NAME_W, (avail - reserved).max(MIN_NAME_W));
-        let size_room = if show_modified { avail - name_w - need.modified } else { avail - name_w };
-        let size_w = size_w.clamp(need.size, size_room.max(need.size));
-
-        let size_left = name_left + name_w;
-        let modified_left = size_left + size_w;
-        Self {
-            name_left,
-            name_w,
-            size_left,
-            size_w,
-            // With Modified hidden, Size runs to the pane edge, callers right-align Size
-            // against `modified_left`, so this keeps that arithmetic correct unchanged.
-            modified_left: if show_modified { modified_left } else { right },
-            modified_w: if show_modified { (right - modified_left).max(0.0) } else { 0.0 },
-            right,
-            show_size,
-            show_modified,
+            (c, w.max(title_width(ui, c)))
+        })
+        .collect();
+    let mut f = Fitted { path: tab.listing.path.clone(), generation: tab.generation, columns: columns.to_vec(), icon: icon_sz.to_bits(), probes, at: std::time::Instant::now(), name, cells };
+    // Grown only, in the same folder with the same columns.
+    if let Some(o) = old.filter(|o| o.path == f.path && o.columns == f.columns && o.icon == f.icon) {
+        f.name = f.name.max(o.name);
+        for (cell, prev) in f.cells.iter_mut().zip(o.cells.iter()) {
+            cell.1 = cell.1.max(prev.1);
         }
     }
+    ui.ctx().data_mut(|d| d.insert_temp(key, f.clone()));
+    f
+}
+
+/// The widths the list is drawn with: Name, and each other column in order.
+struct Widths {
+    name: f32,
+    cells: Vec<(crate::columns::Column, f32)>,
+}
+
+/// With automatic widths: each column as fitted to the folder (`fitted`, up to a limit) unless
+/// it was dragged in this folder (`colstate`), and Name, unless dragged, taking all the room
+/// left in the pane, so the others stand at its right edge. Where the pane is too narrow, Name
+/// keeps what its names need, up to its limit (a longer name is cut short), and the list
+/// scrolls sideways.
+fn auto_widths(fit: &Fitted, dragged: &std::collections::BTreeMap<String, f32>, pane_w: f32) -> Widths {
+    let cells: Vec<(crate::columns::Column, f32)> =
+        fit.cells.iter().map(|&(c, w)| (c, dragged.get(c.id()).copied().unwrap_or(w.min(AUTO_COL_MAX)))).collect();
+    let name = match dragged.get(crate::colstate::NAME) {
+        Some(&w) => w,
+        None => {
+            let others: f32 = cells.iter().map(|c| c.1).sum();
+            let room = pane_w - 12.0 - others;
+            room.max(fit.name.min(AUTO_NAME_MAX))
+        }
+    };
+    Widths { name, cells }
+}
+
+/// An entry's share of everything in its folder, as a bar and a percentage.
+fn usage_bar(ui: &egui::Ui, cell: egui::Rect, bytes: u64, total: u64, theme: &Theme, text_col: egui::Color32) {
+    if total == 0 {
+        return;
+    }
+    let share = bytes as f32 / total as f32;
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let label = if share >= 0.995 { "100%".to_string() } else if share >= 0.1 { format!("{:.0}%", share * 100.0) } else { format!("{:.1}%", share * 100.0) };
+    let text_w = ui.ctx().fonts_mut(|f| f.layout_no_wrap("100%".into(), font.clone(), egui::Color32::WHITE)).size().x;
+    let track = egui::Rect::from_min_max(
+        egui::pos2(cell.min.x + 2.0, cell.center().y - 3.0),
+        egui::pos2((cell.max.x - text_w - 12.0).max(cell.min.x + 8.0), cell.center().y + 3.0),
+    );
+    ui.painter().rect_filled(track, 3.0, theme.text.gamma_multiply(0.12));
+    let fill = track.with_max_x(track.min.x + track.width() * share.clamp(0.0, 1.0));
+    ui.painter().rect_filled(fill, 3.0, theme.accent.gamma_multiply(0.8));
+    ui.painter().text(egui::pos2(cell.max.x - 6.0, cell.center().y), egui::Align2::RIGHT_CENTER, label, font, text_col.gamma_multiply(0.6));
 }
 
 /// ctrl+scroll zooms the icon size and, past the threshold, flips list <-> grid.
@@ -1771,6 +1926,283 @@ pub(crate) fn glide_rect(ctx: &egui::Context, id: egui::Id, to: egui::Rect, enab
     }
     ctx.data_mut(|d| d.insert_temp(id, g));
     at
+}
+
+/// How long the sidebar (F9) and the preview take to slide out or back in.
+const DRAWER: std::time::Duration = std::time::Duration::from_millis(180);
+
+/// What `drawer` keeps: whether it is headed open, where it set out from, and when.
+type DrawerState = (bool, f32, std::time::Instant);
+
+/// How far out a panel that slides in from the window's edge is: 1 all the way out, 0 put away.
+/// Eased out like the folder slide; turned round halfway, it heads back from where it is. The
+/// first time it is asked, and with `enabled` off, it is simply where `open` says.
+pub(crate) fn drawer(ctx: &egui::Context, id: egui::Id, open: bool, enabled: bool) -> f32 {
+    let target = if open { 1.0 } else { 0.0 };
+    let now = std::time::Instant::now();
+    let at = |(to, from, t0): DrawerState| {
+        let p = (t0.elapsed().as_secs_f32() / DRAWER.as_secs_f32()).min(1.0);
+        let end = if to { 1.0 } else { 0.0 };
+        (from + (end - from) * (1.0 - (1.0 - p).powi(3)), p >= 1.0)
+    };
+    let st = match ctx.data(|d| d.get_temp::<DrawerState>(id)) {
+        Some(_) if !enabled => (open, target, now - DRAWER),
+        Some(st) if st.0 != open => (open, at(st).0, now),
+        Some(st) => st,
+        None => (open, target, now - DRAWER),
+    };
+    ctx.data_mut(|d| d.insert_temp(id, st));
+    let (v, done) = at(st);
+    if !done {
+        ctx.request_repaint();
+    }
+    v
+}
+
+/// How long a menu, the palette or a question takes to grow to its size as it opens.
+const POPUP_GROW: f32 = 0.16;
+/// How big it starts, against its size.
+const POPUP_FROM: f32 = 0.92;
+
+/// Menus, the palette and the questions grow in from where they open (the corner a menu hangs
+/// from, the palette's middle), as egui fades them in. With the animations off neither: egui's
+/// own fades go too. Called once a frame after everything has been shown.
+pub fn grow_popups(ctx: &egui::Context, enabled: bool) {
+    let want_time = if enabled { egui::Style::default().animation_time } else { 0.0 };
+    if ctx.global_style().animation_time != want_time {
+        ctx.all_styles_mut(|s| s.animation_time = want_time);
+    }
+    let now = ctx.input(|i| i.time);
+    let mut moving = false;
+    let layers: Vec<egui::LayerId> = ctx.memory(|m| {
+        m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Foreground).collect()
+    });
+    for (layer, st) in layers.into_iter().filter_map(|l| Some((l, egui::AreaState::load(ctx, l.id)?))) {
+        let (Some(since), Some(pivot)) = (st.last_became_visible_at, st.pivot_pos) else { continue };
+        let p = if enabled { ((now - since) as f32 / POPUP_GROW).clamp(0.0, 1.0) } else { 1.0 };
+        let scale = POPUP_FROM + (1.0 - POPUP_FROM) * (1.0 - (1.0 - p).powi(3));
+        // The point it grows from: where it is anchored (the pivot is that point of its rect).
+        let origin = pivot;
+        let t = if p >= 1.0 {
+            egui::emath::TSTransform::IDENTITY
+        } else {
+            moving = true;
+            egui::emath::TSTransform::new(origin.to_vec2() * (1.0 - scale), scale)
+        };
+        let now_t = ctx.layer_transform_to_global(layer).unwrap_or(egui::emath::TSTransform::IDENTITY);
+        if now_t != t {
+            ctx.set_transform_layer(layer, t);
+        }
+    }
+    if moving {
+        ctx.request_repaint();
+    }
+}
+
+/// How long the list takes to scroll a page or more (Page Down, Home, End).
+const PAGE_GLIDE: std::time::Duration = std::time::Duration::from_millis(180);
+
+/// What `smooth_scroll` keeps for a list: where it set out from, where it is going, and when.
+type PageGlide = (f32, f32, std::time::Instant);
+
+/// The keys moved the list's scroll to `target`: a jump of half a page or more (Page Down, Home,
+/// End, a letter far away) glides there instead of jumping. Shorter moves, an arrow key's, stay
+/// as they are, so a held arrow keeps up. `salt` is the scroll area's.
+fn start_smooth_scroll(ui: &egui::Ui, salt: (&'static str, usize, usize), target: f32, viewport_h: f32, enabled: bool) {
+    // The id egui gives the scroll area with this salt (`ScrollArea::id_salt`).
+    let area_id = ui.make_persistent_id(egui::IdSalt::new(salt));
+    let key = egui::Id::new(("page-glide", area_id));
+    let current = egui::containers::scroll_area::State::load(ui.ctx(), area_id).map_or(target, |s| s.offset.y);
+    // A glide under way counts from where it is now.
+    let from = smooth_scroll(ui, salt).unwrap_or(current);
+    if enabled && (target - from).abs() >= viewport_h * 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(key, (from, target, std::time::Instant::now())));
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<PageGlide>(key));
+    }
+}
+
+/// Where a list gliding a page (`start_smooth_scroll`) is this frame; None when it is not.
+fn smooth_scroll(ui: &egui::Ui, salt: (&'static str, usize, usize)) -> Option<f32> {
+    let key = egui::Id::new(("page-glide", ui.make_persistent_id(egui::IdSalt::new(salt))));
+    let (from, to, t0) = ui.ctx().data(|d| d.get_temp::<PageGlide>(key))?;
+    let p = (t0.elapsed().as_secs_f32() / PAGE_GLIDE.as_secs_f32()).min(1.0);
+    if p >= 1.0 {
+        ui.ctx().data_mut(|d| d.remove::<PageGlide>(key));
+        return Some(to);
+    }
+    ui.ctx().request_repaint();
+    Some(from + (to - from) * (1.0 - (1.0 - p).powi(3)))
+}
+
+/// How long the entries take to move to their new places when a folder changes, and the ones
+/// gone to fade where they stood.
+const CHANGE_MOVE: std::time::Duration = std::time::Duration::from_millis(220);
+/// How long a new entry stays lit.
+const CHANGE_FLASH: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// A folder's change shown in its list or grid (`Tab::change`): new entries light up, gone ones
+/// fade where they stood, and the rest move from where they were to where they are. The list
+/// is laid out where everything is now; each entry's shapes are then moved back toward where
+/// it was, which keeps the virtualized list's arithmetic as it is.
+struct ListMotion {
+    /// How much of the way back an entry still is, 1 at the start, eased.
+    left: f32,
+    /// How lit a new entry is, 0 to 1.
+    lit: f32,
+    /// Where each entry stood in the visible order before.
+    old_at: std::collections::HashMap<String, usize>,
+    added: std::collections::HashSet<String>,
+    /// What went, and where it stood.
+    gone: Vec<(usize, crate::model::Entry)>,
+    stride: egui::Vec2,
+    cols: usize,
+    /// Each entry drawn: where its shapes begin, its place in the visible order, its rect, and
+    /// how far it is to be moved.
+    marks: Vec<(egui::layers::ShapeIdx, usize, egui::Rect, egui::Vec2, bool)>,
+}
+
+impl ListMotion {
+    /// The change to show in `tab` now, if any. Drops it from the tab once it is over.
+    fn new(ctx: &egui::Context, tab: &mut crate::panes::Tab, visible: impl Fn(&crate::model::Entry) -> bool, stride: egui::Vec2, cols: usize, enabled: bool) -> Option<Self> {
+        let ch = tab.change.as_ref()?;
+        let age = ch.at.elapsed();
+        if !enabled || age >= CHANGE_MOVE.max(CHANGE_FLASH) {
+            tab.change = None;
+            return None;
+        }
+        ctx.request_repaint();
+        let p = (age.as_secs_f32() / CHANGE_MOVE.as_secs_f32()).min(1.0);
+        let left = (1.0 - p).powi(3);
+        let f = (age.as_secs_f32() / CHANGE_FLASH.as_secs_f32()).min(1.0);
+        let lit = (1.0 - f).powi(2);
+        let has: std::collections::HashSet<&str> = tab.listing.entries.iter().map(|e| e.name.as_str()).collect();
+        let mut old_at = std::collections::HashMap::new();
+        let mut gone = Vec::new();
+        for (i, e) in ch.old.iter().filter(|e| visible(e)).enumerate() {
+            if has.contains(e.name.as_str()) {
+                old_at.insert(e.name.clone(), i);
+            } else if left > 0.0 {
+                gone.push((i, e.clone()));
+            }
+        }
+        Some(ListMotion { left, lit, old_at, added: ch.added.clone(), gone, stride, cols: cols.max(1), marks: Vec::new() })
+    }
+
+    /// Where place `i` in the visible order stands, from the first's.
+    fn at(&self, i: usize) -> egui::Vec2 {
+        egui::vec2((i % self.cols) as f32 * self.stride.x, (i / self.cols) as f32 * self.stride.y)
+    }
+
+    /// Called before an entry is drawn, at place `vi` in `rect`.
+    fn mark(&mut self, ui: &egui::Ui, vi: usize, name: &str, rect: egui::Rect) {
+        let idx = ui.painter().add(egui::Shape::Noop);
+        let new = self.added.contains(name);
+        let by = match self.old_at.get(name) {
+            Some(&old) if old != vi => (self.at(old) - self.at(vi)) * self.left,
+            _ => egui::Vec2::ZERO,
+        };
+        self.marks.push((idx, vi, rect, by, new));
+    }
+
+    /// Called once every entry is drawn: lights the new ones, moves each entry's shapes, and
+    /// draws what went with `ghost` (the entry, where it stood, how visible).
+    fn finish(&self, ui: &egui::Ui, light: egui::Color32, mut ghost: impl FnMut(&egui::Ui, &crate::model::Entry, egui::Rect, f32)) {
+        let end = ui.painter().add(egui::Shape::Noop);
+        let clip = ui.clip_rect();
+        let layer = ui.layer_id();
+        for (k, &(start, _, rect, by, new)) in self.marks.iter().enumerate() {
+            if new && self.lit > 0.0 {
+                ui.painter().set(start, egui::Shape::rect_filled(rect, 3.0, light.gamma_multiply(0.45 * self.lit)));
+            }
+            if by != egui::Vec2::ZERO {
+                let stop = self.marks.get(k + 1).map_or(end, |m| m.0);
+                let t = egui::emath::TSTransform::from_translation(by);
+                ui.ctx().graphics_mut(|g| {
+                    let list = g.entry(layer);
+                    for i in start.0..stop.0 {
+                        list.mutate_shape(egui::layers::ShapeIdx(i), |cs| {
+                            cs.shape.transform(t);
+                            cs.clip_rect = t.mul_rect(cs.clip_rect).intersect(clip);
+                        });
+                    }
+                });
+            }
+        }
+        let Some(&(_, vi0, rect0, _, _)) = self.marks.first() else { return };
+        let origin = rect0.min - self.at(vi0);
+        for (old, e) in &self.gone {
+            let r = egui::Rect::from_min_size(origin + self.at(*old), rect0.size());
+            if r.intersects(clip) {
+                ghost(ui, e, r, self.left);
+            }
+        }
+    }
+}
+
+/// How long a thumbnail takes to fade in over the icon once it is made.
+const THUMB_FADE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How far a thumbnail that arrived at `born` has faded in, 0 to 1.
+fn thumb_fade(ctx: &egui::Context, born: std::time::Instant, enabled: bool) -> f32 {
+    if !enabled {
+        return 1.0;
+    }
+    let p = (born.elapsed().as_secs_f32() / THUMB_FADE.as_secs_f32()).min(1.0);
+    if p < 1.0 {
+        ctx.request_repaint();
+    }
+    1.0 - (1.0 - p).powi(2)
+}
+
+/// How long a file's preview takes to fade in once it is decoded.
+const PREVIEW_FADE: std::time::Duration = std::time::Duration::from_millis(160);
+
+/// Whether the file shown has faded in all the way, so what was shown before it (`Held`) can
+/// go: put there by `show_preview` every frame it draws.
+pub const PREVIEW_SETTLED: &str = "vx-preview-settled";
+
+/// One preview image the GPU draws beneath the UI: where, how far faded in, its primaries.
+#[derive(Clone, Copy)]
+pub struct HdrPlace {
+    pub rect: egui::Rect,
+    pub opacity: f32,
+    pub primaries: vanta_hdr::Primaries,
+}
+
+/// The GPU's two preview images: the one there now, and the one before it while that fades in.
+#[derive(Clone, Copy, Default)]
+pub struct HdrPlaces {
+    pub current: Option<HdrPlace>,
+    pub prev: Option<HdrPlace>,
+}
+
+/// How far the preview of `ready` (the file shown, once it is decoded) has faded in: from 0
+/// the first frame a new file is ready, to 1. `None` while nothing is ready is 1, and keeps
+/// the file last faded, so the same file decoded again does not fade twice.
+fn preview_fade(ctx: &egui::Context, ready: Option<&std::path::Path>, enabled: bool) -> f32 {
+    let id = egui::Id::new("preview-fade");
+    let v = match ready {
+        Some(path) if enabled => {
+            let st = match ctx.data(|d| d.get_temp::<(PathBuf, std::time::Instant)>(id)) {
+                Some(st) if st.0 == path => st,
+                _ => (path.to_path_buf(), std::time::Instant::now()),
+            };
+            let p = (st.1.elapsed().as_secs_f32() / PREVIEW_FADE.as_secs_f32()).min(1.0);
+            ctx.data_mut(|d| d.insert_temp(id, st));
+            if p < 1.0 {
+                ctx.request_repaint();
+            }
+            1.0 - (1.0 - p).powi(2)
+        }
+        Some(path) => {
+            ctx.data_mut(|d| d.insert_temp(id, (path.to_path_buf(), std::time::Instant::now() - PREVIEW_FADE)));
+            1.0
+        }
+        None => 1.0,
+    };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(PREVIEW_SETTLED), ready.is_some() && v >= 1.0));
+    v
 }
 
 /// Forgets a `glide_rect` marking, so it appears where it next is instead of gliding there.
@@ -2654,74 +3086,142 @@ fn show_rows_view(
     let settings = view.settings;
     let show_hidden = pane.show_hidden;
     let tab_idx = pane.active_tab;
-    let (pane_col_name, pane_col_size) = (pane.col_name_w, pane.col_size_w);
     // List rows scale with the zoom as well; otherwise ctrl+scroll would appear to do nothing
     // until the pane flipped to grid.
     let icon_sz = pane.zoom;
     let text_h = ui.text_style_height(&egui::TextStyle::Body);
     let row_h = (icon_sz + 6.0).max(text_h + 4.0);
-    // Collected during the header pass and written back to the pane at the end.
-    let mut col_drag = (pane_col_name, pane_col_size);
+    let manual = settings.column_widths == crate::settings::ColumnWidths::Manual;
+    // The widths dragged with manual widths, the same in every folder; read here, and what is
+    // dragged this frame written back at the end.
+    let manual_w = (pane.col_name_w, pane.col_size_w, pane.col_modified_w, pane.col_extra_w.clone());
+    // A column dragged or double-clicked this frame: which (None: Name), and to what width
+    // (None: back to automatic, or fitted with manual widths).
+    let mut width_change: Option<(Option<crate::columns::Column>, Option<f32>)> = None;
     let tab = pane.tab();
     let mut interacted = false;
 
     // --- header: painter-drawn over the same column geometry the rows use ---
-    let label_of = |k: SortKey, _spec: crate::model::SortSpec| {
-        let base = match k {
-            SortKey::Name => "Name",
-            SortKey::Size => "Size",
-            SortKey::Modified => "Modified",
-        };
-        base.to_string()
-    };
     let mut resort: Option<SortKey> = None;
-    let need = ColNeed::measure(ui, &settings.date_format);
+    // The columns after Name: Size, Modified, the trash's own in the trash, the ones set, in the
+    // order they were dragged into.
+    let columns = crate::columns::for_folder(&settings.columns, &tab.listing.path, &crate::colstate::order());
+    // Folders added up, for the Size column (`folderSizes`) or the Usage bars: what is known
+    // goes into the listing, sorted again when that moves anything.
+    let usage = columns.contains(&crate::columns::Column::Usage);
+    if settings.folder_sizes || usage {
+        crate::columns::fill_folder_sizes(tab, true);
+    }
+    let usage_total: u64 = if usage { tab.listing.entries.iter().map(|e| e.size).sum() } else { 0 };
+    let git_stamp = tab.generation;
+    let pane_w = ui.available_width();
+    let fit = fitted(ui, ui.id().with(("fitted", pane_idx, tab_idx)), tab, &columns, icon_sz, show_hidden, settings);
+    let widths = if manual {
+        let (name_w, size_w, mod_w, ref extra_w) = manual_w;
+        let cells = columns
+            .iter()
+            .map(|&c| {
+                let dragged = match c {
+                    crate::columns::Column::Size => Some(size_w),
+                    crate::columns::Column::Modified => (mod_w > 0.0).then_some(mod_w),
+                    c => extra_w.get(&c).copied(),
+                };
+                (c, dragged.unwrap_or_else(|| sample_width(ui, c, &settings.date_format)).max(title_width(ui, c)))
+            })
+            .collect();
+        Widths { name: name_w.max(MIN_NAME_W), cells }
+    } else {
+        auto_widths(&fit, &crate::colstate::widths(&tab.listing.path), pane_w)
+    };
+    // The list is as wide as its columns, and when that is wider than the pane it scrolls
+    // sideways (Shift with the wheel), the titles with it.
+    let content_w = pane_w.max(Cols::layout(0.0, widths.name, &widths.cells).end() + 8.0);
+    // The id egui gives the list's scroll area (`ScrollArea::id_salt`), to read its state.
+    let list_id = ui.make_persistent_id(egui::IdSalt::new(("list", pane_idx, tab_idx)));
+    let scroll_x = egui::containers::scroll_area::State::load(ui.ctx(), list_id).map_or(0.0, |s| s.offset.x);
+    let clip_before = ui.clip_rect();
+    // The titles' shapes, moved after the list is drawn by however far it scrolled this frame,
+    // so they never lag a frame behind the rows.
+    let header_shapes = ui.painter().add(egui::Shape::Noop);
     {
         let (hrect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), HEADER_H),
             egui::Sense::hover(),
         );
-        let cols = Cols::new(hrect, pane_col_name, pane_col_size, need);
+        ui.set_clip_rect(clip_before.intersect(hrect));
+        let hrect = egui::Rect::from_min_size(egui::pos2(hrect.min.x - scroll_x, hrect.min.y), egui::vec2(content_w, HEADER_H));
+        let cols = Cols::layout(hrect.min.x, widths.name, &widths.cells);
         let spec = tab.listing.sort;
         let font = egui::TextStyle::Body.resolve(ui.style());
         let col = theme.text.gamma_multiply(0.7);
 
-        let name_rect = egui::Rect::from_min_max(
-            egui::pos2(cols.name_left, hrect.min.y),
-            egui::pos2(cols.size_left, hrect.max.y),
-        );
-        let size_rect = egui::Rect::from_min_max(
-            egui::pos2(cols.size_left, hrect.min.y),
-            egui::pos2(cols.modified_left, hrect.max.y),
-        );
-        let mod_rect = egui::Rect::from_min_max(
-            egui::pos2(cols.modified_left, hrect.min.y),
-            egui::pos2(cols.right, hrect.max.y),
-        );
-        let mut header_cols = vec![(name_rect, SortKey::Name, egui::Align2::LEFT_CENTER)];
-        // Size right-aligned so digits line up; Modified left-aligned so it sits right
-        // beside Size once Name is dragged narrow.
-        if cols.show_size {
-            header_cols.push((size_rect, SortKey::Size, egui::Align2::RIGHT_CENTER));
+        // A column being moved by its title: which, from where it was taken.
+        let moving_id = ui.id().with(("col-move", pane_idx));
+        let moving: Option<crate::columns::Column> = ui.ctx().data(|d| d.get_temp(moving_id));
+        let pointer_x = ui.ctx().pointer_interact_pos().map(|p| p.x);
+        // Where a moved column would go: before the first column whose middle is right of the
+        // pointer, or last.
+        let drop_at = |x: f32| cols.cells.iter().position(|&(_, left, w)| x < left + w * 0.5).unwrap_or(cols.cells.len());
+
+        // Each title: where, what it says, what a click sorts by (none: it does not sort), how
+        // it is aligned, and the column (none: Name, which stays first).
+        let name_rect = egui::Rect::from_min_max(egui::pos2(cols.name_left, hrect.min.y), egui::pos2(cols.name_end(), hrect.max.y));
+        let mut titles = vec![(name_rect, "Name", Some(SortKey::Name), egui::Align2::LEFT_CENTER, None)];
+        for &(c, left, w) in &cols.cells {
+            let rect = egui::Rect::from_min_max(egui::pos2(left, hrect.min.y), egui::pos2(left + w, hrect.max.y));
+            // Usage is each entry's share of the sizes, so it sorts as Size does.
+            let key = match c {
+                crate::columns::Column::Size | crate::columns::Column::Usage => Some(SortKey::Size),
+                crate::columns::Column::Modified => Some(SortKey::Modified),
+                c if c.sortable() => Some(SortKey::Extra(c)),
+                _ => None,
+            };
+            let align = if c.right_aligned() { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER };
+            titles.push((rect, c.title(), key, align, Some(c)));
         }
-        if cols.show_modified {
-            header_cols.push((mod_rect, SortKey::Modified, egui::Align2::LEFT_CENTER));
-        }
-        for (rect, key, align) in header_cols {
-            let resp = ui.interact(rect, ui.id().with(("hdr", key as u8)), egui::Sense::click());
-            if resp.hovered() {
+        for (rect, label, key, align, column) in titles {
+            let sense = if column.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+            let resp = ui.interact(rect, ui.id().with(("hdr", pane_idx, label)), sense);
+            if resp.hovered() && moving.is_none() && key.is_some() {
                 ui.painter().rect_filled(rect, 2.0, theme.accent.gamma_multiply(0.18));
             }
             if resp.clicked() {
-                resort = Some(key);
+                if let Some(key) = key {
+                    resort = Some(key);
+                }
             }
+            if let Some(c) = column {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    ui.ctx().data_mut(|d| d.insert_temp(moving_id, c));
+                }
+                if resp.drag_stopped() && moving == Some(c) {
+                    ui.ctx().data_mut(|d| d.remove::<crate::columns::Column>(moving_id));
+                    if let Some(x) = pointer_x {
+                        let mut order: Vec<crate::columns::Column> = cols.cells.iter().map(|e| e.0).collect();
+                        let from = order.iter().position(|&o| o == c).unwrap_or(0);
+                        let mut to = drop_at(x);
+                        if to > from {
+                            to -= 1;
+                        }
+                        if to != from {
+                            order.remove(from);
+                            order.insert(to, c);
+                            crate::colstate::set_order(&order);
+                            interacted = true;
+                        }
+                    }
+                }
+            }
+            // The one being moved is drawn under the pointer instead of in its place.
+            let lifted = column.is_some() && column == moving;
             let anchor = match align {
                 egui::Align2::LEFT_CENTER => egui::pos2(rect.min.x + 2.0, rect.center().y),
                 _ => egui::pos2(rect.max.x - 6.0, rect.center().y),
             };
-            let galley = ui.painter().text(anchor, align, label_of(key, spec), font.clone(), col);
+            let galley = ui.painter().text(anchor, align, label, font.clone(), if lifted { col.gamma_multiply(0.35) } else { col });
             // Sort direction as a painted triangle, theme fonts lack the arrow code points.
-            if spec.key == key {
+            // Usage sorts by size, but the mark stays on Size.
+            if key == Some(spec.key) && label != "Usage" {
                 let mark = egui::Rect::from_center_size(
                     egui::pos2(galley.right() + 8.0, rect.center().y),
                     egui::vec2(12.0, 12.0),
@@ -2734,42 +3234,56 @@ fn show_rows_view(
                 );
             }
         }
+        // While a title is moved: it follows the pointer, and a line shows where it would go.
+        if let (Some(c), Some(x)) = (moving, pointer_x) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let at = drop_at(x);
+            let line_x = cols.cells.get(at).map_or(cols.end(), |e| e.1);
+            ui.painter().line_segment(
+                [egui::pos2(line_x, hrect.min.y + 2.0), egui::pos2(line_x, hrect.max.y - 2.0)],
+                egui::Stroke::new(2.0, theme.accent),
+            );
+            let float = egui::Rect::from_center_size(egui::pos2(x, hrect.center().y), egui::vec2(title_width(ui, c), HEADER_H - 4.0));
+            ui.painter().rect_filled(float, 3.0, theme.accent.gamma_multiply(0.3));
+            ui.painter().text(float.center(), egui::Align2::CENTER_CENTER, c.title(), font.clone(), theme.text);
+            if !ui.input(|i| i.pointer.primary_down()) {
+                ui.ctx().data_mut(|d| d.remove::<crate::columns::Column>(moving_id));
+            }
+        }
 
-        // Draggable dividers at the Name|Size and Size|Modified boundaries. Each resizes the
-        // column to its LEFT, so everything to the right slides along with it.
-        let mut boundaries: Vec<(f32, usize)> = Vec::new();
-        if cols.show_size {
-            boundaries.push((cols.size_left, 0usize));
-        }
-        if cols.show_modified {
-            boundaries.push((cols.modified_left, 1usize));
-        }
-        for (bx, which) in boundaries {
-            let handle = egui::Rect::from_min_max(
-                egui::pos2(bx - 3.0, hrect.min.y),
-                egui::pos2(bx + 3.0, hrect.max.y),
-            );
-            let hr = ui.interact(
-                handle,
-                ui.id().with(("colgrip", pane_idx, which)),
-                egui::Sense::drag(),
-            );
+        // Every divider resizes the column on its left, Name's included and the last column's
+        // by its own right edge, so the ones after it move along. A double click makes the
+        // column automatic again, or with manual widths fits it to the folder.
+        let mut grips: Vec<(Option<crate::columns::Column>, f32, f32)> = vec![(None, cols.name_end(), cols.name_w)];
+        grips.extend(cols.cells.iter().map(|&(c, left, w)| (Some(c), left + w, w)));
+        for (column, x, w) in grips {
+            let handle = egui::Rect::from_min_max(egui::pos2(x - 3.0, hrect.min.y), egui::pos2(x + 3.0, hrect.max.y));
+            let hr = ui.interact(handle, ui.id().with(("colgrip", pane_idx, column)), egui::Sense::click_and_drag());
             if hr.hovered() || hr.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 ui.painter().rect_filled(handle, 0.0, theme.accent.gamma_multiply(0.5));
             }
-            if hr.dragged() {
-                let d = hr.drag_delta().x;
-                let avail = (cols.right - cols.name_left).max(MIN_NAME_W);
-                if which == 0 {
-                    let max = (avail - col_drag.1 - need.modified).max(MIN_NAME_W);
-                    col_drag.0 = (cols.name_w + d).clamp(MIN_NAME_W, max);
-                } else {
-                    let max = (avail - col_drag.0 - need.modified).max(need.size);
-                    col_drag.1 = (cols.size_w + d).clamp(need.size, max);
-                }
+            let least = column.map_or(MIN_NAME_W, |c| title_width(ui, c));
+            if hr.double_clicked() {
+                let fitted_w = match column {
+                    None => fit.name,
+                    Some(c) => fit.cells.iter().find(|e| e.0 == c).map_or(least, |e| e.1),
+                };
+                width_change = Some((column, manual.then_some(fitted_w.min(MAX_COL_W))));
+            } else if hr.dragged() {
+                width_change = Some((column, Some((w + hr.drag_delta().x).clamp(least, MAX_COL_W))));
             }
         }
+    }
+    ui.set_clip_rect(clip_before);
+    let header_end = ui.painter().add(egui::Shape::Noop);
+    match width_change {
+        // Manual widths are the pane's, written back at the end; automatic ones the folder's.
+        Some(change) if !manual => {
+            let key = change.0.map_or(crate::colstate::NAME, |c| c.id());
+            crate::colstate::set_width(&tab.listing.path, key, change.1);
+        }
+        _ => {}
     }
     if let Some(key) = resort {
         let spec = &mut tab.listing.sort;
@@ -2875,7 +3389,7 @@ fn show_rows_view(
     let mut drop_here = false;
 
     let ppp = ui.ctx().pixels_per_point();
-    let mut area = egui::ScrollArea::vertical()
+    let mut area = egui::ScrollArea::both()
         // Without a salt every pane shares one scroll state, so they all scrolled together.
         .id_salt(("list", pane_idx, tab_idx))
         .auto_shrink([false, false]);
@@ -2897,10 +3411,23 @@ fn show_rows_view(
         let max_scroll = (visible.len() as f32 * stride - gap - viewport_h).max(0.0);
         let target =
             (vi as f32 * stride - viewport_h * 0.5 + row_h * 0.5).clamp(0.0, max_scroll);
+        start_smooth_scroll(ui, ("list", pane_idx, tab_idx), target, viewport_h, settings.animations);
         area = area.vertical_scroll_offset(target);
+    }
+    if let Some(at) = smooth_scroll(ui, ("list", pane_idx, tab_idx)) {
+        area = area.vertical_scroll_offset(at);
     }
     // The marking glides to its new row instead of jumping there (`glide_row`).
     let glide_at = glide_entry(ui.ctx(), pane_idx, tab_idx, tab, &visible, 1, settings.animations);
+    // A change to the folder: new rows light up, gone ones fade, the rest slide (`ListMotion`).
+    let mut motion = ListMotion::new(
+        ui.ctx(),
+        tab,
+        |e| entry_visible(e, show_hidden, &filter, view.chooser),
+        egui::vec2(0.0, row_h + ui.spacing().item_spacing.y),
+        1,
+        settings.animations,
+    );
     let scroll_out = area.show_rows(ui, row_h, visible.len(), |ui, range| {
             // Held for the gliding marking: painted under the rows once their places are known.
             let glide_slot = ui.painter().add(egui::Shape::Noop);
@@ -2913,7 +3440,8 @@ fn show_rows_view(
             //
             // Every row shares the same x-extent, so the boundary is computed once here
             // rather than per row.
-            let split_x = Cols::new(ui.available_rect_before_wrap(), pane_col_name, pane_col_size, need).size_left;
+            let row_w = content_w;
+            let split_x = Cols::layout(ui.cursor().min.x, widths.name, &widths.cells).name_end();
             // While the button is down, judge by where the press STARTED. Using the live
             // hover position would flip the sense mid-drag as the cursor crossed into the
             // Size column, cancelling a drag-and-drop halfway through.
@@ -2929,9 +3457,13 @@ fn show_rows_view(
                 // indexing them would panic (reproduced: New Folder crashed the app here).
                 let Some(entry) = tab.listing.entries.get(ei) else { continue };
                 let selected = tab.selection.contains(&entry.name);
+                if let Some(m) = motion.as_mut() {
+                    let at = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
+                    m.mark(ui, vi, &entry.name, at);
+                }
 
                 let (rect, resp) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), row_h),
+                    egui::vec2(row_w, row_h),
                     if name_area {
                         egui::Sense::click_and_drag()
                     } else {
@@ -2961,7 +3493,7 @@ fn show_rows_view(
                 }
 
                 // icon + name | size | modified, same Cols geometry as the header
-                let cols = Cols::new(rect, pane_col_name, pane_col_size, need);
+                let cols = Cols::layout(rect.min.x, widths.name, &widths.cells);
                 let icon_rect = egui::Rect::from_min_size(
                     egui::pos2(cols.name_left, rect.min.y + (row_h - icon_sz) / 2.0),
                     egui::vec2(icon_sz, icon_sz),
@@ -2991,31 +3523,31 @@ fn show_rows_view(
                 let name_text_rect = ui.painter().text(
                     egui::pos2(name_left, rect.center().y),
                     egui::Align2::LEFT_CENTER,
-                    crate::text::elide_end(ui, &entry.name, cols.size_left - 6.0 - name_left),
+                    crate::text::elide_end(ui, &entry.name, cols.name_end() - 6.0 - name_left),
                     font.clone(),
                     text_col,
                 );
-                if !entry.is_dir && cols.show_size {
-                    ui.painter().text(
-                        egui::pos2(cols.modified_left - 6.0, rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        crate::text::elide_start(ui, &human_size(entry.size), cols.size_w - 8.0),
-                        font.clone(),
-                        text_col.gamma_multiply(0.8),
-                    );
-                }
-                if cols.show_modified {
-                    ui.painter().text(
-                        egui::pos2(cols.modified_left + 2.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        crate::text::elide_end(
-                            ui,
-                            &format_mtime(entry.modified, &settings.date_format),
-                            cols.modified_w - 4.0,
-                        ),
-                        font,
-                        text_col.gamma_multiply(0.6),
-                    );
+                // Every column after Name, in its order. Size shows a folder's size only when
+                // they are added up (`folderSizes`), "…" until it is.
+                for &(c, left, w) in &cols.cells {
+                    let cell = egui::Rect::from_min_max(egui::pos2(left, rect.min.y), egui::pos2(left + w, rect.max.y));
+                    if c == crate::columns::Column::Usage {
+                        usage_bar(ui, cell, entry.size, usage_total, theme, text_col);
+                        continue;
+                    }
+                    let text = crate::columns::cell_text(c, entry, &settings.date_format, &tab.listing.path, git_stamp, true);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let (pos, align) = if c.right_aligned() {
+                        (egui::pos2(cell.max.x - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER)
+                    } else {
+                        (egui::pos2(cell.min.x + 2.0, rect.center().y), egui::Align2::LEFT_CENTER)
+                    };
+                    // A size keeps its unit when cut short; other text keeps its start.
+                    let shown = if c == crate::columns::Column::Size { crate::text::elide_start(ui, &text, w - 8.0) } else { crate::text::elide_end(ui, &text, w - 8.0) };
+                    let dim = if c == crate::columns::Column::Size { 0.8 } else { 0.6 };
+                    ui.painter().text(pos, align, shown, font.clone(), text_col.gamma_multiply(dim));
                 }
 
                 let entry_name = entry.name.clone();
@@ -3026,7 +3558,7 @@ fn show_rows_view(
                 if matches!(&tab.renaming, Some((orig, _)) if *orig == entry_name) {
                     let edit_rect = egui::Rect::from_min_max(
                         egui::pos2(icon_rect.max.x + 4.0, rect.min.y + 1.0),
-                        egui::pos2(cols.size_left - 6.0, rect.max.y - 1.0),
+                        egui::pos2(cols.name_end() - 6.0, rect.max.y - 1.0),
                     );
                     rename_editor(ui, tab, edit_rect, view);
                 }
@@ -3144,6 +3676,26 @@ fn show_rows_view(
                     }
                 }
             }
+            if let Some(m) = &motion {
+                m.finish(ui, theme.accent, |ui, e, r, shown| {
+                    let cols = Cols::layout(r.min.x, widths.name, &widths.cells);
+                    let icon_rect = egui::Rect::from_min_size(
+                        egui::pos2(cols.name_left, r.min.y + (row_h - icon_sz) / 2.0),
+                        egui::vec2(icon_sz, icon_sz),
+                    );
+                    if let Some(tex) = icons.get_for_entry(ui.ctx(), &e.path, e.is_dir, icon_sz, ppp, theme.icon_tint) {
+                        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                        ui.painter().image(tex, icon_rect, uv, egui::Color32::WHITE.gamma_multiply(shown));
+                    }
+                    ui.painter().text(
+                        egui::pos2(icon_rect.max.x + 6.0, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &e.name,
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        theme.text.gamma_multiply(shown),
+                    );
+                });
+            }
             if let (Some((at, _)), Some((x, y0, stride))) = (glide_at, glide_rows) {
                 let y = y0 + at.y * stride;
                 let r = egui::Rect::from_x_y_ranges(x, y..=y + row_h);
@@ -3151,6 +3703,18 @@ fn show_rows_view(
             }
         });
 
+    {
+        let dx = scroll_out.state.offset.x - scroll_x;
+        if dx != 0.0 {
+            let t = egui::emath::TSTransform::from_translation(egui::vec2(-dx, 0.0));
+            ui.ctx().graphics_mut(|g| {
+                let list = g.entry(ui.layer_id());
+                for i in header_shapes.0..header_end.0 {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |cs| cs.shape.transform(t));
+                }
+            });
+        }
+    }
     interacted |= fire_armed_rename(ui, tab);
 
     // Opens at the pointer for a right-click on real empty space OR in a row's Size or
@@ -3235,13 +3799,19 @@ fn show_rows_view(
         interacted = true;
     }
     if let Some(p) = new_tab {
-        pane.tabs.push(crate::panes::Tab::new(p));
-        pane.active_tab = pane.tabs.len() - 1;
+        pane.open_tab(p);
         interacted = true;
     }
-    if col_drag != (pane_col_name, pane_col_size) {
-        pane.col_name_w = col_drag.0;
-        pane.col_size_w = col_drag.1;
+    // Manual widths dragged or fitted this frame are the pane's.
+    if let (true, Some((column, Some(w)))) = (manual, width_change) {
+        match column {
+            None => pane.col_name_w = w,
+            Some(crate::columns::Column::Size) => pane.col_size_w = w,
+            Some(crate::columns::Column::Modified) => pane.col_modified_w = w,
+            Some(c) => {
+                pane.col_extra_w.insert(c, w);
+            }
+        }
         interacted = true;
     }
     interacted
@@ -3378,10 +3948,24 @@ fn show_grid(
         let max_scroll = (rows as f32 * stride - gap - viewport_h).max(0.0);
         let target =
             (row * stride - viewport_h * 0.5 + cell_h * 0.5).clamp(0.0, max_scroll);
+        start_smooth_scroll(ui, ("grid", pane_idx, tab_idx), target, viewport_h, view.settings.animations);
         area = area.vertical_scroll_offset(target);
+    }
+    if let Some(at) = smooth_scroll(ui, ("grid", pane_idx, tab_idx)) {
+        area = area.vertical_scroll_offset(at);
     }
     // The marking glides to its new cell, as in the list.
     let glide_at = glide_entry(ui.ctx(), pane_idx, tab_idx, tab, &visible, cols, view.settings.animations);
+    // A change to the folder, as in the list: new cells light up, gone ones fade, the rest move.
+    let spacing = ui.spacing().item_spacing;
+    let mut motion = ListMotion::new(
+        ui.ctx(),
+        tab,
+        |e| entry_visible(e, show_hidden, &filter, view.chooser),
+        egui::vec2(cell_w + spacing.x, cell_h + spacing.y),
+        cols,
+        view.settings.animations,
+    );
     let scroll_out = area.show_rows(ui, cell_h, rows, |ui, range| {
             let glide_slot = ui.painter().add(egui::Shape::Noop);
             // Where cell (0, 0) would stand, and how far apart cells are.
@@ -3394,6 +3978,10 @@ fn show_grid(
                         // Same stale-index guard as the list view (see there).
                         let Some(entry) = tab.listing.entries.get(ei) else { break };
                         let selected = tab.selection.contains(&entry.name);
+                        if let Some(m) = motion.as_mut() {
+                            let at = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(cell_w, cell_h));
+                            m.mark(ui, row * cols + col, &entry.name, at);
+                        }
 
                         let (rect, resp) = ui
                             .allocate_exact_size(egui::vec2(cell_w, cell_h), egui::Sense::click_and_drag());
@@ -3432,8 +4020,8 @@ fn show_grid(
                             for (path, mtime) in &samples {
                                 let key = crate::thumbs::Thumbs::key(path, *mtime);
                                 thumbs.request(&key, path);
-                                if let Some(crate::thumbs::Slot::Ready(tex)) = thumbs.get(&key) {
-                                    tiles.push(tex.clone());
+                                if let Some(crate::thumbs::Slot::Ready(tex, born)) = thumbs.get(&key) {
+                                    tiles.push((tex.clone(), thumb_fade(ui.ctx(), *born, view.settings.animations)));
                                 }
                             }
                             if !tiles.is_empty() {
@@ -3465,7 +4053,8 @@ fn show_grid(
                                 // jump around as the rest finish decoding.
                                 let half = face.size() * 0.5;
                                 let border = (zoom * 0.015).max(1.0);
-                                for (i, tex) in tiles.iter().enumerate() {
+                                for (i, (tex, fade)) in tiles.iter().enumerate() {
+                                    let tint = tint.gamma_multiply(*fade);
                                     let cell = egui::Rect::from_min_size(
                                         face.min
                                             + egui::vec2(
@@ -3498,11 +4087,18 @@ fn show_grid(
                             let key = crate::thumbs::Thumbs::key(&entry.path, entry.modified);
                             let mut thumbs = view.thumbs.borrow_mut();
                             thumbs.request(&key, &entry.path);
-                            if let Some(crate::thumbs::Slot::Ready(tex)) = thumbs.get(&key) {
+                            if let Some(crate::thumbs::Slot::Ready(tex, born)) = thumbs.get(&key) {
+                                // It fades in over the icon that stood there while it was made.
+                                let fade = thumb_fade(ui.ctx(), *born, view.settings.animations);
+                                if fade < 1.0 {
+                                    if let Some(icon) = icons.get_for_entry(ui.ctx(), &entry.path, false, zoom, ppp, theme.icon_tint) {
+                                        ui.painter().image(icon, img_rect, uv, tint.gamma_multiply(1.0 - fade));
+                                    }
+                                }
                                 let size = tex.size_vec2();
                                 let fitted =
                                     crate::preview::fit(img_rect, size.x as u32, size.y as u32);
-                                ui.painter().image(tex.id(), fitted, uv, tint);
+                                ui.painter().image(tex.id(), fitted, uv, tint.gamma_multiply(fade));
                                 drew_thumb = true;
                             }
                         }
@@ -3620,6 +4216,25 @@ fn show_grid(
                             }
                         }
                     }
+                });
+            }
+            if let Some(m) = &motion {
+                m.finish(ui, theme.accent, |ui, e, r, shown| {
+                    // Shrinking a little as it fades.
+                    let size = zoom * (0.8 + 0.2 * shown);
+                    let img = egui::Rect::from_center_size(egui::pos2(r.center().x, r.min.y + pad + zoom * 0.5), egui::vec2(size, size));
+                    if let Some(tex) = icons.get_for_entry(ui.ctx(), &e.path, e.is_dir, zoom, ppp, theme.icon_tint) {
+                        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                        ui.painter().image(tex, img, uv, egui::Color32::WHITE.gamma_multiply(shown));
+                    }
+                    let name = crate::text::elide_end(ui, &e.name, r.width() - 4.0);
+                    ui.painter().text(
+                        egui::pos2(r.center().x, r.max.y - label_h * 0.5),
+                        egui::Align2::CENTER_CENTER,
+                        name,
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        theme.text.gamma_multiply(shown),
+                    );
                 });
             }
             if let (Some((at, _)), Some((origin, stride))) = (glide_at, glide_cells) {
@@ -3825,6 +4440,78 @@ pub fn show_preview(ui: &mut egui::Ui, pane: &Pane, view: &View) {
     }
 }
 
+/// What a preview shows, for `draw_shown`: the file's own, or the one held before it.
+struct Drawn<'a> {
+    shown: &'a crate::preview::Shown,
+    texture_size: Option<(u32, u32)>,
+    is_hdr: bool,
+    primaries: vanta_hdr::Primaries,
+}
+
+/// Draws a preview at `opacity` in `rect`. An image on the GPU is only framed here; where it
+/// goes is returned for the GPU to draw beneath. `live` is the file's own preview, which takes
+/// the scroll keys; the one held before it only shows.
+fn draw_shown(ui: &mut egui::Ui, view: &View, rect: egui::Rect, d: &Drawn, opacity: f32, live: bool) -> Option<HdrPlace> {
+    use crate::preview::Shown;
+    let opacity_before = ui.opacity();
+    ui.multiply_opacity(opacity);
+    let frame = |ui: &egui::Ui, fitted: egui::Rect| {
+        // A hairline frame so the image reads as a deliberate element even when it is mostly
+        // black, true black is indistinguishable from the background here.
+        ui.painter().rect_stroke(fitted, 2.0, egui::Stroke::new(1.0, view.theme.text.gamma_multiply(0.2)), egui::StrokeKind::Outside);
+    };
+    let mut place = None;
+    match d.shown {
+        Shown::Hdr => {
+            if let Some((iw, ih)) = d.texture_size {
+                let fitted = crate::preview::fit(rect, iw, ih);
+                place = Some(HdrPlace { rect: fitted, opacity, primaries: d.primaries });
+                frame(ui, fitted);
+                if d.is_hdr {
+                    ui.painter().text(
+                        egui::pos2(fitted.max.x - 4.0, fitted.min.y + 2.0),
+                        egui::Align2::RIGHT_TOP,
+                        "HDR",
+                        egui::FontId::proportional(10.0),
+                        view.theme.accent_text,
+                    );
+                }
+            }
+        }
+        Shown::Raster(tex) => {
+            if let Some((iw, ih)) = d.texture_size {
+                let fitted = crate::preview::fit(rect, iw, ih);
+                ui.painter().image(
+                    tex.id(),
+                    fitted,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                frame(ui, fitted);
+            }
+        }
+        Shown::Text(job) => {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            egui::ScrollArea::both().id_salt("preview-text").auto_shrink([false, false]).show(&mut child, |ui| {
+                if live {
+                    take_preview_scroll(ui);
+                }
+                ui.horizontal_top(|ui| {
+                    line_numbers(ui, &job.text, view.theme);
+                    ui.label(egui::text::LayoutJob::clone(job));
+                });
+            });
+        }
+        Shown::Rich(rich) => {
+            let dark = view.settings.dark_pages.applies(false, view.theme.is_dark()) && !view.preview.show_original.get();
+            crate::office::view::show(ui, rect, rich, view.theme, dark)
+        }
+        Shown::Nothing => {}
+    }
+    ui.set_opacity(opacity_before);
+    place
+}
+
 /// Reserves space for the image and reports the fitted rect. Nothing is painted here on
 /// purpose: the area must stay TRANSPARENT in the egui layer so the HDR pass, which drew
 /// underneath, shows through the composite.
@@ -3844,77 +4531,47 @@ fn image_area(ui: &mut egui::Ui, view: &View, path: &std::path::Path) {
         }
     }
     
-    // Text fills the pane; images/rasters keep a square-ish stage.
-    let is_text = matches!(view.preview.shown, crate::preview::Shown::Text(_) | crate::preview::Shown::Rich(_));
+    // The file shown before stays on screen until this one is decoded, and while this one fades
+    // in over it, instead of the pane going blank between them. Only a new file fades: turning a
+    // document's page or seeking in a video keeps the same file and holds the last frame.
+    let ready = matches!(&view.preview.state, PreviewState::Ready(p, ..) if p == path);
+    let held = view.preview.held.as_ref();
+    let fade = preview_fade(ui.ctx(), ready.then_some(path), view.settings.animations);
+
+    // Text fills the pane; images/rasters keep a square-ish stage. Until this file is ready the
+    // stage is the one for what is held.
+    let staged = match held {
+        Some(h) if !ready => &h.shown,
+        _ => &view.preview.shown,
+    };
+    let is_text = matches!(staged, crate::preview::Shown::Text(_) | crate::preview::Shown::Rich(_));
     let height = if is_text { avail.y.max(48.0) } else { avail.x.min(avail.y).max(48.0) };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
 
+    let mut places = HdrPlaces::default();
+    if let Some(h) = held {
+        // On the GPU, the held image is in the second place once this file's image took the
+        // first; until then it is still in the first.
+        let shown = Drawn { shown: &h.shown, texture_size: h.texture_size, is_hdr: h.is_hdr, primaries: h.primaries };
+        let place = ui.push_id("preview-held", |ui| draw_shown(ui, view, rect, &shown, if ready { 1.0 - fade } else { 1.0 }, false)).inner;
+        if h.in_prev_slot {
+            places.prev = place;
+        } else {
+            places.current = place;
+        }
+    }
     match &view.preview.state {
-        PreviewState::Ready(p, current_page, total_pages, _) if p == path => match &view.preview.shown {
-            crate::preview::Shown::Hdr => {
-                if let Some((iw, ih)) = view.preview.texture_size {
-                    let fitted = crate::preview::fit(rect, iw, ih);
-                    view.hdr_rect.set(Some(fitted));
-                    // A hairline frame so the image reads as a deliberate element even when
-                    // it is mostly black, true black is indistinguishable from the
-                    // background here.
-                    ui.painter().rect_stroke(
-                        fitted,
-                        2.0,
-                        egui::Stroke::new(1.0, view.theme.text.gamma_multiply(0.2)),
-                        egui::StrokeKind::Outside,
-                    );
-                    if view.preview.is_hdr {
-                        ui.painter().text(
-                            egui::pos2(fitted.max.x - 4.0, fitted.min.y + 2.0),
-                            egui::Align2::RIGHT_TOP,
-                            "HDR",
-                            egui::FontId::proportional(10.0),
-                            view.theme.accent_text,
-                        );
-                    }
-                }
+        PreviewState::Ready(p, ..) if p == path => {
+            let shown = Drawn {
+                shown: &view.preview.shown,
+                texture_size: view.preview.texture_size,
+                is_hdr: view.preview.is_hdr,
+                primaries: view.preview.primaries,
+            };
+            if let Some(place) = draw_shown(ui, view, rect, &shown, fade, true) {
+                places.current = Some(place);
             }
-            crate::preview::Shown::Raster(tex) => {
-                if let Some((iw, ih)) = view.preview.texture_size {
-                    let fitted = crate::preview::fit(rect, iw, ih);
-                    ui.painter().image(
-                        tex.id(),
-                        fitted,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
-                    ui.painter().rect_stroke(
-                        fitted,
-                        2.0,
-                        egui::Stroke::new(1.0, view.theme.text.gamma_multiply(0.2)),
-                        egui::StrokeKind::Outside,
-                    );
-                }
-            }
-            crate::preview::Shown::Text(job) => {
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                egui::ScrollArea::both()
-                    .id_salt("preview-text")
-                    .auto_shrink([false, false])
-                    .show(&mut child, |ui| {
-                        take_preview_scroll(ui);
-                        ui.horizontal_top(|ui| {
-                            line_numbers(ui, &job.text, view.theme);
-                            ui.label(egui::text::LayoutJob::clone(job));
-                        });
-                    });
-            }
-            crate::preview::Shown::Rich(rich) => {
-                let dark = view.settings.dark_pages.applies(false, view.theme.is_dark()) && !view.preview.show_original.get();
-                crate::office::view::show(ui, rect, rich, view.theme, dark)
-            }
-            crate::preview::Shown::Nothing => {}
-        },
+        }
         PreviewState::Failed(p, err) if p == path => {
             ui.painter().text(
                 rect.center(),
@@ -3924,6 +4581,7 @@ fn image_area(ui: &mut egui::Ui, view: &View, path: &std::path::Path) {
                 view.theme.error,
             );
         }
+        _ if held.is_some() => {}
         _ => {
             ui.painter().text(
                 rect.center(),
@@ -3934,7 +4592,8 @@ fn image_area(ui: &mut egui::Ui, view: &View, path: &std::path::Path) {
             );
         }
     }
-    
+    view.hdr_rect.set(places);
+
     if let PreviewState::Ready(p, current_page, total_pages, file_info) = &view.preview.state {
         if p == path {
             // The controls follow the page that was ASKED for, not the one that happens to be
@@ -4068,78 +4727,53 @@ mod tests {
         assert_eq!(light.error, egui::Color32::from_rgb(0xda, 0x44, 0x53));
     }
 
-    fn cols_for(width: f32) -> Cols {
-        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 20.0));
-        // Deliberately absurd stored widths: the pane, not the saved preference, must win.
-        Cols::new(rect, 420.0, 90.0, NEED)
+    /// Columns flow left to right from Name, each at its width, the last ending where the
+    /// list does: dragging one wider moves the ones after it, nothing overlaps.
+    #[test]
+    fn columns_follow_each_other_at_their_widths() {
+        use crate::columns::Column;
+        let c = Cols::layout(10.0, 300.0, &[(Column::Size, 90.0), (Column::Modified, 150.0), (Column::Type, 120.0)]);
+        assert_eq!(c.name_left, 14.0);
+        assert_eq!(c.name_end(), 314.0);
+        let lefts: Vec<f32> = c.cells.iter().map(|e| e.1).collect();
+        assert_eq!(lefts, vec![314.0, 404.0, 554.0]);
+        assert_eq!(c.end(), 674.0);
+        let wider = Cols::layout(10.0, 300.0, &[(Column::Size, 190.0), (Column::Modified, 150.0), (Column::Type, 120.0)]);
+        assert_eq!(wider.cells[1].1, 504.0, "Modified moves along with Size");
     }
 
-    /// What a narrow font needs: the old fixed minimums.
-    const NEED: ColNeed = ColNeed { size: MIN_SIZE_W, modified: MIN_MODIFIED_W };
-
-    /// The bug this guards: with four panes beside a wide preview panel each pane fell to
-    /// ~80px, the forced minimums pushed Modified past the pane's right edge, and it painted
-    /// on top of the neighbouring pane's rows.
+    /// Automatic widths: each column as fitted (up to its limit) unless dragged, and Name the
+    /// room left, never less than its names need, never more than its limit.
     #[test]
-    fn columns_never_escape_the_pane() {
-        for w in [40, 60, 82, 100, 140, 141, 200, 400, 1200] {
-            let c = cols_for(w as f32);
-            let limit = c.right + 0.01;
-            assert!(c.name_left <= limit, "w={w}: name_left {} > {limit}", c.name_left);
-            if c.show_size {
-                assert!(c.size_left <= limit, "w={w}: size_left {} > {limit}", c.size_left);
-            }
-            if c.show_modified {
-                assert!(
-                    c.modified_left + c.modified_w <= limit,
-                    "w={w}: modified ends at {} > {limit}",
-                    c.modified_left + c.modified_w
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn narrow_panes_drop_columns_widest_first() {
-        // Too narrow for anything but the name.
-        let c = cols_for(80.0);
-        assert!(!c.show_size && !c.show_modified);
-
-        // Room for Name + Size but not Modified.
-        let c = cols_for(MIN_NAME_W + MIN_SIZE_W + 12.0);
-        assert!(c.show_size, "Size should survive before Modified does");
-        assert!(!c.show_modified);
-
-        // Roomy: everything on.
-        let c = cols_for(600.0);
-        assert!(c.show_size && c.show_modified);
-    }
-
-    /// With Modified hidden, rows right-align Size against `modified_left`; it must therefore
-    /// sit at the pane edge rather than at a stale mid-pane boundary.
-    #[test]
-    fn hidden_modified_lets_size_reach_the_edge() {
-        let c = cols_for(MIN_NAME_W + MIN_SIZE_W + 12.0);
-        assert!(!c.show_modified);
-        assert_eq!(c.modified_left, c.right);
-        assert_eq!(c.modified_w, 0.0);
-    }
-
-    /// A wide font: Size gets the room its text needs rather than being squeezed to "…KiB",
-    /// and Modified gives way before the names are cut to a few letters.
-    #[test]
-    fn a_wide_font_keeps_sizes_whole_and_drops_dates_first() {
-        let need = ColNeed { size: 90.0, modified: 150.0 };
-        let rect = |w: f32| egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, 20.0));
-
-        let c = Cols::new(rect(350.0), 420.0, 40.0, need);
-        assert!(c.show_size && !c.show_modified);
-        assert!(c.size_w >= need.size);
-        assert!(c.name_w >= NAME_BEFORE_MODIFIED);
-
-        let c = Cols::new(rect(600.0), 420.0, 40.0, need);
-        assert!(c.show_size && c.show_modified);
-        assert!(c.size_w >= need.size && c.modified_w >= need.modified);
+    fn automatic_widths_give_name_the_room_left() {
+        use crate::columns::Column;
+        let fit = Fitted {
+            path: PathBuf::from("/x"),
+            generation: 0,
+            columns: vec![Column::Size, Column::Modified, Column::Target],
+            icon: 0,
+            probes: 0,
+            at: std::time::Instant::now(),
+            name: 200.0,
+            cells: vec![(Column::Size, 70.0), (Column::Modified, 130.0), (Column::Target, 900.0)],
+        };
+        let none = std::collections::BTreeMap::new();
+        let w = auto_widths(&fit, &none, 1200.0);
+        assert_eq!(w.cells[2].1, AUTO_COL_MAX, "a long link target is cut at the limit");
+        assert_eq!(w.name, 1200.0 - 12.0 - 70.0 - 130.0 - AUTO_COL_MAX);
+        // A pane with room to spare: Name takes all of it, the others at the right edge.
+        let w = auto_widths(&fit, &none, 4000.0);
+        assert_eq!(w.name, 4000.0 - 12.0 - 70.0 - 130.0 - AUTO_COL_MAX);
+        // A narrow pane: Name keeps what its names need, the list scrolls.
+        let w = auto_widths(&fit, &none, 300.0);
+        assert_eq!(w.name, 200.0);
+        // Names longer than the limit: in a narrow pane Name stops at the limit.
+        let long = Fitted { name: 1500.0, ..fit.clone() };
+        assert_eq!(auto_widths(&long, &none, 300.0).name, AUTO_NAME_MAX);
+        // Dragged in this folder: that width, Name's too.
+        let dragged = std::collections::BTreeMap::from([("modified".to_string(), 300.0), ("name".to_string(), 250.0)]);
+        let w = auto_widths(&fit, &dragged, 1200.0);
+        assert_eq!((w.name, w.cells[1].1), (250.0, 300.0));
     }
 }
 

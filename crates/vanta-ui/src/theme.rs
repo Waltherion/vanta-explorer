@@ -12,9 +12,12 @@ pub fn color32(c: vanta_config::Color) -> Color32 {
 
 /// Whether a palette writing in `text` is a light one: dark ink, meant for a light window. The
 /// text decides rather than the background because a background may be translucent, with the
-/// desktop showing through it, while the text is what the eye actually reads.
+/// desktop showing through it, while the text is what the eye actually reads. Dark ink is ink
+/// that reads better on white than on black. A plain brightness cut-off called the saturated
+/// neon reds and oranges of the dark themes (Red Neon Cyberpunk's #ff2038, Synthwave's pink)
+/// dark ink, and gave those themes the light look.
 pub fn is_light(text: Color32) -> bool {
-    0.2126 * text.r() as f32 + 0.7152 * text.g() as f32 + 0.0722 * text.b() as f32 <= 128.0
+    contrast(text, Color32::WHITE) > contrast(text, Color32::BLACK)
 }
 
 /// Relative luminance as WCAG defines it: 0 for black, 1 for white.
@@ -141,6 +144,18 @@ pub fn apply_visuals(ctx: &egui::Context, colors: &Colors) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neon_ink_is_a_dark_theme_and_dark_ink_a_light_one() {
+        for dark in ["#ff2038", "#ff009a", "#fe5c1d", "#ec4917", "#ffffff", "#bd97f7", "#00ff41"] {
+            let c = parse_theme_color(dark).unwrap();
+            assert!(!is_light(color32(c)), "{dark} is ink for a dark window");
+        }
+        for light in ["#232629", "#000000"] {
+            let c = parse_theme_color(light).unwrap();
+            assert!(is_light(color32(c)), "{light} is ink for a light window");
+        }
+    }
 
     fn colors(background: &str, text: &str, accent: &str, error: &str) -> Colors {
         let c = |s: &str| parse_theme_color(s).unwrap();

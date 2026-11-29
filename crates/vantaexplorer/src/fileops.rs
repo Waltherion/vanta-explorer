@@ -562,6 +562,15 @@ pub fn trash_items_at(paths: &[PathBuf]) -> Vec<trash::TrashItem> {
     paths.iter().filter_map(|p| by_file.get(p).cloned()).collect()
 }
 
+/// Where a file in a trash (`<root>/files/<name>`) came from, and when it was trashed, from its
+/// `.trashinfo`, for the trash view's columns.
+pub fn trash_origin(file: &Path) -> Option<(PathBuf, std::time::SystemTime)> {
+    let root = file.parent()?.parent()?;
+    let item = item_from_info(root, file.file_name()?)?;
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(item.time_deleted.max(0) as u64);
+    Some((item.original_parent.join(item.name), when))
+}
+
 /// The entry for `<root>/files/<name>`, from its own `<root>/info/<name>.trashinfo`.
 fn item_from_info(root: &Path, name: &std::ffi::OsStr) -> Option<trash::TrashItem> {
     use std::os::unix::ffi::OsStrExt;

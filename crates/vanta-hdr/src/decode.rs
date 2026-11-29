@@ -197,6 +197,20 @@ fn raw_ext(_: &str) -> bool {
 }
 
 /// Extensions this build will attempt. Used by the preview pane to avoid pointless work.
+/// A media file's picture size and length from its header (`video::media_info`); None without
+/// the video feature or for a file ffmpeg does not read.
+pub fn media_info(path: &Path) -> Option<(Option<(u32, u32)>, Option<f64>)> {
+    #[cfg(feature = "video")]
+    {
+        video::media_info(path)
+    }
+    #[cfg(not(feature = "video"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 pub fn is_supported(path: &Path) -> bool {
     const EXTS: &[&str] = &[
         "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "tga", "ico", "exr", "hdr",

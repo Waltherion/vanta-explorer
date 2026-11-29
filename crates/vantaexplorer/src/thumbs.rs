@@ -38,7 +38,8 @@ const MAX_UPLOADS_PER_FRAME: usize = 2;
 
 pub enum Slot {
     Pending,
-    Ready(egui::TextureHandle),
+    /// The thumbnail, and when it arrived: it fades in over the icon from then.
+    Ready(egui::TextureHandle, Instant),
     Failed,
 }
 
@@ -136,11 +137,10 @@ impl Thumbs {
             let Ok(done) = self.rx.try_recv() else { break };
             uploaded += 1;
             let slot = match done.image {
-                Some(img) => Slot::Ready(ctx.load_texture(
-                    format!("thumb:{}", done.key),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                )),
+                Some(img) => Slot::Ready(
+                    ctx.load_texture(format!("thumb:{}", done.key), img, egui::TextureOptions::LINEAR),
+                    Instant::now(),
+                ),
                 None => Slot::Failed,
             };
             self.slots.insert(done.key, slot);

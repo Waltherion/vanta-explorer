@@ -7,6 +7,9 @@
 
 mod apps;
 mod browser;
+mod colstate;
+mod columns;
+mod probe;
 mod chooser;
 mod config;
 mod dir_size;
@@ -202,6 +205,7 @@ fn main() -> Result<()> {
     icons.set_outline_folders(prefs.outline_folders);
     fileops::set_keep_dates(prefs.keep_dates);
     model::set_folders_first(prefs.folders_first);
+    columns::set_fill_sizes(prefs.folder_sizes || prefs.columns.contains(&columns::Column::Usage), prefs.folder_sizes);
     office::set_number_locale(&prefs.number_locale);
     let mut app = App {
         probe,
@@ -731,6 +735,8 @@ impl ApplicationHandler for App {
     /// `Gfx`'s field order stays load-bearing on top of this: it drops the GPU objects
     /// before the window, and this drops the whole lot before the connection.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // A column dragged just before closing is kept.
+        colstate::save();
         log::debug!("exiting: releasing GPU objects before the Wayland connection closes");
         self.state = None;
     }
@@ -808,6 +814,7 @@ impl ApplicationHandler for App {
                 // A sheet on screen is read again with the new separators.
                 self.ops_state.refresh_preview = true;
             }
+            columns::set_fill_sizes(s.folder_sizes || s.columns.contains(&columns::Column::Usage), s.folder_sizes);
             if model::set_folders_first(s.folders_first) {
                 for tab in self.ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
                     tab.listing.apply_sort();
@@ -925,12 +932,14 @@ impl ApplicationHandler for App {
             dnd_waiting = d.waiting();
         }
         dirty |= self.thumbs.borrow_mut().poll(&gfx.egui_ctx);
+        dirty |= probe::poll();
 
         self.ops_state.views.tick();
+        colstate::tick();
         let dark_raster = self.settings.dark_pages.applies(true, self.theme.is_dark()) && !self.preview.show_original.get();
         self.preview.set_dark_raster(dark_raster);
-        if let Some(img) = self.preview.poll(&gfx.egui_ctx) {
-            match gfx.renderer.upload_hdr(img.w, img.h, &img.rgba16f) {
+        if let Some((img, keep_prev)) = self.preview.poll(&gfx.egui_ctx) {
+            match gfx.renderer.upload_hdr(img.w, img.h, &img.rgba16f, keep_prev) {
                 Ok(()) => log::debug!(
                     "preview uploaded {}x{} kind={:?} primaries={:?}",
                     img.w,
@@ -995,6 +1004,7 @@ impl ApplicationHandler for App {
             // draw re-requested them, the next idle tick threw them away again, and grid
             // thumbnails never got dispatched at all.
             self.thumbs.borrow_mut().end_frame(&gfx.egui_ctx);
+            probe::end_frame();
             if self.latency_probe {
                 let queued = std::mem::take(&mut self.events_since_draw);
                 let since_input = self
@@ -1373,7 +1383,7 @@ fn draw(
     // The UI reports where the preview image goes and which file it wants; both are read
     // back after the pass so the HDR layer can draw underneath it next. File operations
     // likewise queue as actions and execute here, after all borrows are released.
-    let hdr_rect = std::cell::Cell::new(None);
+    let hdr_rect = std::cell::Cell::new(browser::HdrPlaces::default());
     let want_preview = std::cell::Cell::new(None);
     let actions = std::cell::RefCell::new(Vec::new());
     // Files on the system clipboard, from any window or file manager; our own state only when
@@ -1411,6 +1421,8 @@ fn draw(
             paste_key,
             chooser,
         );
+        // After everything this frame has opened: menus and the palette grow in where they open.
+        browser::grow_popups(root.ctx(), settings.animations);
     });
 
     for action in actions.into_inner() {
@@ -1570,18 +1582,27 @@ fn draw(
         }
     }
 
-    let hdr_draw = hdr_rect.get().map(|r| {
-        // egui works in points; the swapchain is physical pixels.
-        let s = output.pixels_per_point;
-        vk::HdrDraw {
-            x: r.min.x * s,
-            y: r.min.y * s,
-            w: r.width() * s,
-            h: r.height() * s,
-            primaries: preview::primaries_index(preview.primaries),
-            exposure: 1.0,
-        }
-    });
+    // egui works in points; the swapchain is physical pixels.
+    let s = output.pixels_per_point;
+    let to_draw = |p: browser::HdrPlace| vk::HdrDraw {
+        x: p.rect.min.x * s,
+        y: p.rect.min.y * s,
+        w: p.rect.width() * s,
+        h: p.rect.height() * s,
+        primaries: preview::primaries_index(p.primaries),
+        exposure: 1.0,
+        opacity: p.opacity,
+    };
+    let places = hdr_rect.get();
+    let hdr_draw = places.current.map(to_draw);
+    let prev_draw = places.prev.map(to_draw);
+    // The file shown before goes once this one has faded in all the way.
+    if preview.held.is_some() && gfx.egui_ctx.data(|d| d.get_temp::<bool>(egui::Id::new(browser::PREVIEW_SETTLED))).unwrap_or(false) {
+        preview.held = None;
+    }
+    if preview.held.as_ref().is_none_or(|h| !h.in_prev_slot) && gfx.renderer.has_prev_texture() {
+        gfx.renderer.clear_prev();
+    }
 
     let repaint_after = output
         .viewport_output
@@ -1641,7 +1662,7 @@ fn draw(
     let egui_renderer = &mut gfx.egui_renderer;
     let ppp = output.pixels_per_point;
     gfx.renderer
-        .render(bg, ui_scale, ui_sat, hdr_draw, |cmd, extent| {
+        .render(bg, ui_scale, ui_sat, hdr_draw, prev_draw, |cmd, extent| {
             if let Err(e) = egui_renderer.cmd_draw(cmd, extent, ppp, &primitives) {
                 log::error!("egui cmd_draw: {e}");
             }
@@ -1672,7 +1693,7 @@ fn app_ui(
     cut_paths: &std::collections::HashSet<std::path::PathBuf>,
     app_ops: &mut OpsState,
     dir_size: &crate::dir_size::DirSize,
-    hdr_rect: &std::cell::Cell<Option<egui::Rect>>,
+    hdr_rect: &std::cell::Cell<browser::HdrPlaces>,
     want_preview: &std::cell::Cell<Option<(std::path::PathBuf, u32)>>,
     paste_key_flag: &mut bool,
     chooser: &mut Option<chooser::State>,
@@ -1881,17 +1902,23 @@ fn app_ui(
     let body_bottom = full.max.y - STATUS_H - 4.0 - bar_h;
 
     // --- sidebar (left, global) ---
-    let side_w = if ws.sidebar_hidden { 0.0 } else { ws.sidebar_width };
+    // F9 slides it out past the window's left edge and back, at its full width all the way, the
+    // panes' left edge following it. Put away, nothing is drawn and there is nothing to drag;
+    // it comes back at the width it had.
+    let side_out = browser::drawer(root.ctx(), egui::Id::new("sidebar-drawer"), !ws.sidebar_hidden, settings.animations);
+    let side_w = ws.sidebar_width * side_out;
     let side_rect =
         egui::Rect::from_min_max(full.min, egui::pos2(full.min.x + side_w, body_bottom));
+    // Where it is laid out: its full width, ending where the part showing ends.
+    let side_full = side_rect.with_min_x(side_rect.max.x - ws.sidebar_width);
     let mut side_ui = root.new_child(
         egui::UiBuilder::new()
-            .max_rect(side_rect)
+            .max_rect(side_full)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
+    side_ui.set_clip_rect(side_ui.clip_rect().intersect(side_rect));
     let current_dir = ws.active_pane().tab_ref().path().to_path_buf();
-    if ws.sidebar_hidden {
-        // Nothing drawn, nothing to drag; F9 brings it back at the width it had.
+    if side_out <= 0.0 {
     } else if let Some(path) = {
         // The sidebar has the keys while it has the focus and nothing over it does.
         let keys = sidebar.focused && !modal_open && !root.ctx().text_edit_focused() && !egui::Popup::is_any_open(root.ctx());
@@ -1917,15 +1944,17 @@ fn app_ui(
         egui::pos2(side_rect.max.x - 3.0, side_rect.min.y),
         egui::pos2(side_rect.max.x + 3.0, side_rect.max.y),
     );
-    let grip_resp = root.interact(grip, root.id().with("sidebar-grip"), if ws.sidebar_hidden { egui::Sense::hover() } else { egui::Sense::drag() });
-    if grip_resp.hovered() || grip_resp.dragged() {
+    // Only all the way out can it be dragged wider or narrower.
+    let side_settled = !ws.sidebar_hidden && side_out >= 1.0;
+    let grip_resp = root.interact(grip, root.id().with("sidebar-grip"), if side_settled { egui::Sense::drag() } else { egui::Sense::hover() });
+    if side_settled && (grip_resp.hovered() || grip_resp.dragged()) {
         root.ctx()
             .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
     if grip_resp.dragged() {
         ws.sidebar_width = (side_w + grip_resp.drag_delta().x).clamp(140.0, 600.0);
     }
-    if !ws.sidebar_hidden { root.painter().line_segment(
+    if side_out > 0.0 { root.painter().line_segment(
         [
             egui::pos2(side_rect.max.x, side_rect.min.y),
             egui::pos2(side_rect.max.x, side_rect.max.y),
@@ -1993,20 +2022,16 @@ fn app_ui(
     use crate::panes::{MIN_LIST_W, MIN_PREVIEW_W};
     let body_right = full.max.x;
     let can_show = ws.preview_open && (body_right - side_rect.max.x) > MIN_PREVIEW_W + MIN_LIST_W;
-    let preview_w = if can_show {
-        ws.preview_w.clamp(
-            MIN_PREVIEW_W,
-            (body_right - side_rect.max.x - MIN_LIST_W).max(MIN_PREVIEW_W),
-        )
-    } else {
-        0.0
-    };
-
-    let work_right = if can_show {
-        body_right - preview_w - 6.0
-    } else {
-        body_right
-    };
+    // It slides out past the window's right edge and back as the sidebar does, at its full
+    // width, the panes' right edge following it. Its width is worked out the same whether it is
+    // coming or going, so it leaves at the width it had.
+    let preview_out = browser::drawer(root.ctx(), egui::Id::new("preview-drawer"), can_show, settings.animations);
+    let preview_w = ws.preview_w.clamp(
+        MIN_PREVIEW_W,
+        (body_right - side_rect.max.x - MIN_LIST_W).max(MIN_PREVIEW_W),
+    );
+    let shown_w = (preview_w + 6.0) * preview_out;
+    let work_right = body_right - shown_w;
     let work_rect = egui::Rect::from_min_max(
         egui::pos2(side_rect.max.x + 6.0, full.min.y),
         egui::pos2(work_right, body_bottom),
@@ -2019,14 +2044,16 @@ fn app_ui(
         }
     }
 
-    if can_show {
-        let split_x = body_right - preview_w;
+    if preview_out > 0.0 {
+        let split_x = body_right - shown_w + 6.0;
         let grip = egui::Rect::from_min_max(
             egui::pos2(split_x - 5.0, full.min.y),
             egui::pos2(split_x - 1.0, body_bottom),
         );
-        let gr = root.interact(grip, root.id().with("preview-grip"), egui::Sense::drag());
-        if gr.hovered() || gr.dragged() {
+        // Only all the way out can it be dragged wider or narrower.
+        let settled = can_show && preview_out >= 1.0;
+        let gr = root.interact(grip, root.id().with("preview-grip"), if settled { egui::Sense::drag() } else { egui::Sense::hover() });
+        if settled && (gr.hovered() || gr.dragged()) {
             root.ctx()
                 .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             root.painter()
@@ -2037,9 +2064,10 @@ fn app_ui(
             ws.preview_w = (preview_w - gr.drag_delta().x).clamp(MIN_PREVIEW_W, max);
         }
 
+        // Laid out at its full width, which runs past the window's edge while it slides.
         let prect = egui::Rect::from_min_max(
             egui::pos2(split_x, full.min.y),
-            egui::pos2(body_right, body_bottom),
+            egui::pos2(split_x + preview_w, body_bottom),
         );
         let mut pui = root.new_child(
             egui::UiBuilder::new()
@@ -2048,7 +2076,13 @@ fn app_ui(
         );
         let active = &ws.panes[ws.active.min(ws.panes.len() - 1)];
         browser::show_preview(&mut pui, active, &view);
-        app_ops.preview_rect = Some(prect);
+        if can_show {
+            app_ops.preview_rect = Some(prect.with_max_x(body_right));
+        } else {
+            // On its way out it has neither the keys nor the clicks.
+            app_ops.preview_rect = None;
+            app_ops.preview_focused = false;
+        }
     } else {
         app_ops.preview_rect = None;
         app_ops.preview_focused = false;

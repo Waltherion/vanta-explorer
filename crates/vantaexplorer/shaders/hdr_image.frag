@@ -13,6 +13,7 @@ layout(set = 0, binding = 0) uniform sampler2D uImage;
 layout(push_constant) uniform Params {
     vec4 rect;
     vec4 params;  // x = scale (203/80), y = sdr flag, z = primaries, w = exposure
+    vec4 fade;    // x = opacity: the preview fades a new file in
 } p;
 
 vec3 bt2020ToBt709(vec3 c) {
@@ -54,8 +55,8 @@ void main() {
             float Lt = L * (1.0 + L / (Lw * Lw)) / (1.0 + L);
             c *= Lt / L;
         }
-        fragColor = vec4(srgbEncode(clamp(c, 0.0, 1.0)), texel.a);
+        fragColor = vec4(srgbEncode(clamp(c, 0.0, 1.0)), texel.a * p.fade.x);
     } else {
-        fragColor = vec4(c * p.params.x, texel.a);
+        fragColor = vec4(c * p.params.x, texel.a * p.fade.x);
     }
 }

@@ -90,8 +90,17 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
 - **The session** (panes, tabs, history) is kept by the first window started without a
   folder. A window opened on a folder, by Show in folder or another program, is one tab on that
   folder, and it and any second window save nothing, so they never overwrite your tabs.
-- Columns that drop Modified, then Size, as a pane narrows, rather than painting over each
-  other.
+- **Columns** that fit the folder: each as narrow as what it shows lets it be, Name taking
+  the rest. Drag one to a width of its own for that folder, double-click its edge to make it
+  automatic again, drag a title to move its column. Type is there by default; Created,
+  Accessed, Permissions, Owner, Group, Link target, Items, Dimensions, Duration, Pages, Git
+  state and a Usage bar can be added (`columns`), and with `folderSizes` the Size column adds
+  up what is in each folder. Wider than the pane, the list scrolls sideways (Shift and the
+  wheel). In the trash, where each item came from and when it was trashed.
+- **Motion that shows what happened**: folders slide in, the sidebar and the preview slide
+  out, panes grow from their divider, tabs and menus grow in, the preview fades from one file
+  to the next, thumbnails fade in over their icons, and a folder that changes lights up what
+  came and lets what went fade. `animations: false` turns it all off.
 
 ### Selecting and finding
 

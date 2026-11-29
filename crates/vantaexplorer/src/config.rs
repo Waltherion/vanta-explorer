@@ -112,6 +112,28 @@ pub const DEFAULT_LOCAL: &str = r##"// Vanta Explorer, this machine only: kept w
   // menus, the palette and dialogs. Quick, and never in the way: what you move to takes clicks
   // and keys from the first frame. false: no motion.
   // "animations": true,
+
+  // More columns in the list, after Name, Size and Modified. Free (read with the folder):
+  // "type", "extension", "created", "accessed", "permissions", "owner", "group", "target"
+  // (where a link points). Read from the files in the background as they come into view:
+  // "items" (in a folder), "dimensions" (images and video), "duration" (video and audio),
+  // "pages" (PDF), "git" (the file's state in its repository). "usage": a bar for each entry's
+  // share of the folder, with folderSizes below. Drag a title to move its column; when the
+  // columns are wider than the pane, the list scrolls sideways (Shift and the wheel). The trash
+  // shows where each item came from and when it was trashed by itself. [] for Name, Size and
+  // Modified alone.
+  // "columns": ["type"],
+
+  // Folders' sizes in the Size column, everything inside them added up in the background, so
+  // sorting by size puts the biggest folders first. A big folder takes a while the first time.
+  // "folderSizes": false,
+
+  // Column widths. "auto": each column as narrow as what the folder shows in it lets it be,
+  // the whole text showing up to a generous limit, and Name taking the room left. One you drag
+  // keeps that width in that folder; a double click on its edge makes it automatic again.
+  // "manual": the widths you drag, the same in every folder; a double click fits the column
+  // to the folder. Drag a column's title to move it; Name stays first.
+  // "columnWidths": "auto",
 }
 "##;
 

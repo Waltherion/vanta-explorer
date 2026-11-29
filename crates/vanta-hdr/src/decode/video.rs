@@ -19,6 +19,26 @@ use std::sync::Once;
 
 static INIT: Once = Once::new();
 
+/// A media file's picture size (its best video stream) and length, read from its header
+/// without decoding a frame: for a file manager's columns. Audio files have a length and no
+/// size; a picture file ffmpeg can read has a size and no length.
+pub fn media_info(path: &Path) -> Option<(Option<(u32, u32)>, Option<f64>)> {
+    INIT.call_once(|| {
+        ffmpeg::init().ok();
+        ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Error);
+    });
+    let ictx = ffmpeg::format::input(&path).ok()?;
+    let size = ictx.streams().best(ffmpeg::media::Type::Video).and_then(|s| {
+        let p = s.parameters();
+        // SAFETY: the parameters belong to the stream, alive as long as `ictx`.
+        let (w, h) = unsafe { ((*p.as_ptr()).width, (*p.as_ptr()).height) };
+        (w > 0 && h > 0).then_some((w as u32, h as u32))
+    });
+    let d = ictx.duration();
+    let secs = (d > 0).then(|| d as f64 / ffmpeg::ffi::AV_TIME_BASE as f64);
+    (size.is_some() || secs.is_some()).then_some((size, secs))
+}
+
 pub fn decode_first_frame(path: &Path, max_dim: u32, page: u32) -> Result<HdrImage, DecodeError> {
     INIT.call_once(|| {
         ffmpeg::init().ok();
