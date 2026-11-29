@@ -1514,6 +1514,10 @@ fn sample_width(ui: &egui::Ui, c: crate::columns::Column, date_format: &str) -> 
 struct Fitted {
     path: PathBuf,
     generation: u64,
+    /// How many entries there were, and whether all had arrived: a folder still being read is
+    /// measured again as more of it comes in.
+    entries: usize,
+    complete: bool,
     columns: Vec<crate::columns::Column>,
     icon: u32,
     probes: u64,
@@ -1530,9 +1534,12 @@ struct Fitted {
 fn fitted(ui: &egui::Ui, key: egui::Id, tab: &crate::panes::Tab, columns: &[crate::columns::Column], icon_sz: f32, show_hidden: bool, settings: &Settings) -> Fitted {
     let probes = crate::probe::revision();
     let old = ui.ctx().data(|d| d.get_temp::<Fitted>(key));
+    let complete = tab.listing.state == ListingState::Ready && !tab.listing.stale;
     let fresh = |f: &Fitted| {
         f.path == tab.listing.path
             && f.generation == tab.generation
+            && f.entries == tab.listing.entries.len()
+            && f.complete == complete
             && f.columns == columns
             && f.icon == icon_sz.to_bits()
             && (f.probes == probes || f.at.elapsed() < std::time::Duration::from_millis(300))
@@ -1557,7 +1564,7 @@ fn fitted(ui: &egui::Ui, key: egui::Id, tab: &crate::panes::Tab, columns: &[crat
             (c, w.max(title_width(ui, c)))
         })
         .collect();
-    let mut f = Fitted { path: tab.listing.path.clone(), generation: tab.generation, columns: columns.to_vec(), icon: icon_sz.to_bits(), probes, at: std::time::Instant::now(), name, cells };
+    let mut f = Fitted { path: tab.listing.path.clone(), generation: tab.generation, entries: tab.listing.entries.len(), complete, columns: columns.to_vec(), icon: icon_sz.to_bits(), probes, at: std::time::Instant::now(), name, cells };
     // Grown only, in the same folder with the same columns.
     if let Some(o) = old.filter(|o| o.path == f.path && o.columns == f.columns && o.icon == f.icon) {
         f.name = f.name.max(o.name);
@@ -1580,15 +1587,16 @@ struct Widths {
 /// left in the pane, so the others stand at its right edge. Where the pane is too narrow, Name
 /// keeps what its names need, up to its limit (a longer name is cut short), and the list
 /// scrolls sideways.
-fn auto_widths(fit: &Fitted, dragged: &std::collections::BTreeMap<String, f32>, pane_w: f32) -> Widths {
+fn auto_widths(fit: &Fitted, dragged: &std::collections::BTreeMap<String, f32>, pane_w: f32, name_fills: bool) -> Widths {
     let cells: Vec<(crate::columns::Column, f32)> =
         fit.cells.iter().map(|&(c, w)| (c, dragged.get(c.id()).copied().unwrap_or(w.min(AUTO_COL_MAX)))).collect();
     let name = match dragged.get(crate::colstate::NAME) {
         Some(&w) => w,
         None => {
             let others: f32 = cells.iter().map(|c| c.1).sum();
-            let room = pane_w - 12.0 - others;
-            room.max(fit.name.min(AUTO_NAME_MAX))
+            let least = fit.name.min(AUTO_NAME_MAX);
+            // `nameFills` off: as narrow as its names, the other columns right after it.
+            if name_fills { (pane_w - 12.0 - others).max(least) } else { least }
         }
     };
     Widths { name, cells }
@@ -3131,7 +3139,7 @@ fn show_rows_view(
             .collect();
         Widths { name: name_w.max(MIN_NAME_W), cells }
     } else {
-        auto_widths(&fit, &crate::colstate::widths(&tab.listing.path), pane_w)
+        auto_widths(&fit, &crate::colstate::widths(&tab.listing.path), pane_w, settings.name_fills)
     };
     // The list is as wide as its columns, and when that is wider than the pane it scrolls
     // sideways (Shift with the wheel), the titles with it.
@@ -4750,6 +4758,8 @@ mod tests {
         let fit = Fitted {
             path: PathBuf::from("/x"),
             generation: 0,
+            entries: 0,
+            complete: true,
             columns: vec![Column::Size, Column::Modified, Column::Target],
             icon: 0,
             probes: 0,
@@ -4758,21 +4768,23 @@ mod tests {
             cells: vec![(Column::Size, 70.0), (Column::Modified, 130.0), (Column::Target, 900.0)],
         };
         let none = std::collections::BTreeMap::new();
-        let w = auto_widths(&fit, &none, 1200.0);
+        let w = auto_widths(&fit, &none, 1200.0, true);
         assert_eq!(w.cells[2].1, AUTO_COL_MAX, "a long link target is cut at the limit");
         assert_eq!(w.name, 1200.0 - 12.0 - 70.0 - 130.0 - AUTO_COL_MAX);
         // A pane with room to spare: Name takes all of it, the others at the right edge.
-        let w = auto_widths(&fit, &none, 4000.0);
+        let w = auto_widths(&fit, &none, 4000.0, true);
         assert_eq!(w.name, 4000.0 - 12.0 - 70.0 - 130.0 - AUTO_COL_MAX);
         // A narrow pane: Name keeps what its names need, the list scrolls.
-        let w = auto_widths(&fit, &none, 300.0);
+        let w = auto_widths(&fit, &none, 300.0, true);
         assert_eq!(w.name, 200.0);
         // Names longer than the limit: in a narrow pane Name stops at the limit.
         let long = Fitted { name: 1500.0, ..fit.clone() };
-        assert_eq!(auto_widths(&long, &none, 300.0).name, AUTO_NAME_MAX);
+        assert_eq!(auto_widths(&long, &none, 300.0, true).name, AUTO_NAME_MAX);
+        // nameFills off: Name as narrow as its names, whatever room there is.
+        assert_eq!(auto_widths(&fit, &none, 4000.0, false).name, 200.0);
         // Dragged in this folder: that width, Name's too.
         let dragged = std::collections::BTreeMap::from([("modified".to_string(), 300.0), ("name".to_string(), 250.0)]);
-        let w = auto_widths(&fit, &dragged, 1200.0);
+        let w = auto_widths(&fit, &dragged, 1200.0, true);
         assert_eq!((w.name, w.cells[1].1), (250.0, 300.0));
     }
 }

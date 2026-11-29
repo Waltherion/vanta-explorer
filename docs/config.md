@@ -696,6 +696,11 @@ read a Microsoft calendar.
   // "manual": the widths you drag, the same in every folder; a double click fits the column
   // to the folder. Drag a column's title to move it; Name stays first.
   // "columnWidths": "auto",
+
+  // With "auto" widths, Name is as narrow as its names let it be and the other columns stand
+  // right after it, so a row is easy to follow to its size and date. true: Name takes the room
+  // left in the pane, the other columns at its right edge.
+  // "nameFills": false,
 }
 ```
 

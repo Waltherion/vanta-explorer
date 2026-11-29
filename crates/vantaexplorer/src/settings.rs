@@ -41,6 +41,10 @@ pub struct Settings {
     /// Columns as narrow as each folder's contents let them be, or as wide as they are dragged.
     #[serde(deserialize_with = "column_widths")]
     pub column_widths: ColumnWidths,
+    /// With automatic widths: Name as narrow as its names let it be, the other columns right
+    /// after it, so a row is easy to follow to its size and date; true: Name takes the room
+    /// left, the other columns at the right edge.
+    pub name_fills: bool,
 }
 
 /// How wide the list's columns are (`columnWidths`).
@@ -153,6 +157,7 @@ impl Default for Settings {
             columns: vec![crate::columns::Column::Type],
             folder_sizes: false,
             column_widths: ColumnWidths::Auto,
+            name_fills: false,
         }
     }
 }
