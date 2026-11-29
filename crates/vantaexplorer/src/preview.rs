@@ -102,16 +102,22 @@ impl Preview {
                         page = newer.1;
                         ctx = newer.2;
                     }
-                    let content = if docs::is_doc(&path) || docs::is_text(&path) {
-                        docs::render(&path, PREVIEW_MAX_DIM, page).map(Content::Doc)
+                    // A member of an archive is unpacked first (`archive`), the copy read; the
+                    // result still answers for the path that was asked for.
+                    let (real, failed) = crate::archive::materialize(std::slice::from_ref(&path));
+                    let real = real.into_iter().next().unwrap_or_else(|| path.clone());
+                    let content = if let Some(why) = failed {
+                        Err(why)
+                    } else if docs::is_doc(&real) || docs::is_text(&real) {
+                        docs::render(&real, PREVIEW_MAX_DIM, page).map(Content::Doc)
                     } else {
-                        decode_image(&path, PREVIEW_MAX_DIM, page)
+                        decode_image(&real, PREVIEW_MAX_DIM, page)
                             .map(Content::Hdr)
                             .map_err(|e| e.to_string())
                     };
                     let file_info = std::process::Command::new("file")
                         .arg("-b")
-                        .arg(&path)
+                        .arg(&real)
                         .output()
                         .ok()
                         .and_then(|out| String::from_utf8(out.stdout).ok())

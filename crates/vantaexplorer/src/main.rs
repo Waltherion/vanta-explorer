@@ -6,6 +6,8 @@
 //! protocol error; HDR<->SDR switching recreates the swapchain instead.
 
 mod apps;
+mod archive;
+mod batchrename;
 mod browser;
 mod colstate;
 mod columns;
@@ -189,6 +191,7 @@ fn main() -> Result<()> {
     };
     if chooser.is_none() {
         thumbs::clean_cache();
+        archive::clean_cache();
     }
     // The chooser reads the folders' views and never writes them; what it remembers itself is
     // its fallback. A first start seeds the views with what the panes show, so nothing changes.
@@ -229,6 +232,8 @@ fn main() -> Result<()> {
             clipboard: None,
             open_with: None,
             properties: None,
+            batch_rename: None,
+            renamed: None,
             palette: None,
             palette_fire: None,
             palette_release: None,
@@ -327,6 +332,10 @@ struct OpsState {
     open_with: Option<OpenWithState>,
     /// The Properties window, when one is open.
     properties: Option<props::Properties>,
+    /// Renaming several at once (F2 with more than one selected).
+    batch_rename: Option<batchrename::State>,
+    /// The names a batch rename gave, to select once the folder shows them.
+    renamed: Option<Vec<String>>,
     /// Ctrl+Shift+P, while it is open.
     palette: Option<palette::Palette>,
     /// A command chosen in the palette, pressed at the start of the next frame.
@@ -1457,6 +1466,14 @@ fn draw(
                 }
             }
             browser::Action::SetClipboard { paths, cut } => {
+                // From an archive: its members unpacked, and copied, never cut (an archive is
+                // not changed from here).
+                let in_archive = paths.iter().any(|p| archive::split(p).is_some());
+                let (paths, failed) = if in_archive { archive::materialize(&paths) } else { (paths, None) };
+                if let Some(why) = failed {
+                    app_ops.toast = Some((format!("Could not unpack: {why}"), std::time::Instant::now()));
+                }
+                let cut = cut && !in_archive;
                 if let Some(d) = &mut gfx.dnd {
                     d.set_clipboard_files(&paths, cut);
                     files_on_clipboard = true;
@@ -1507,6 +1524,9 @@ fn draw(
             browser::Action::Properties(paths) => {
                 app_ops.properties = Some(props::Properties::new(paths, &settings.date_format));
             }
+            browser::Action::BatchRename(entries) => {
+                app_ops.batch_rename = Some(batchrename::State::new(entries));
+            }
             browser::Action::OpenWith(paths) => {
                 app_ops.open_with = Some(open_with_state(paths));
             }
@@ -1522,6 +1542,11 @@ fn draw(
             browser::Action::Activate(paths) => match chooser {
                 Some(c) => c.activated(paths),
                 None => {
+                    // What is in an archive is unpacked first, and the unpacked file opened.
+                    let (paths, failed) = archive::materialize(&paths);
+                    if let Some(why) = failed {
+                        app_ops.toast = Some((format!("Could not unpack: {why}"), std::time::Instant::now()));
+                    }
                     for p in &paths {
                         model::log_recent(p);
                         let _ = std::process::Command::new("xdg-open").arg(p).spawn();
@@ -1709,6 +1734,7 @@ fn app_ui(
         || app_ops.pending_error.is_some()
         || app_ops.open_with.is_some()
         || app_ops.properties.is_some()
+        || app_ops.batch_rename.is_some()
         || app_ops.editor_prompt.is_some()
         || chooser.as_ref().is_some_and(|c| c.replace.is_some());
     // The command palette: not over another dialog, and not in the file chooser, which keeps
@@ -2139,6 +2165,12 @@ fn app_ui(
     }
 
     ops_windows(root.ctx(), app_ops, theme);
+    // A batch just renamed: the folder read again, and the new names selected.
+    if let Some(names) = app_ops.renamed.take() {
+        let tab = ws.active_pane().tab();
+        tab.reload();
+        tab.selection = names.into_iter().collect();
+    }
     help::show(root.ctx(), theme, &settings.date_format);
     if let Some(p) = app_ops.palette.as_mut() {
         let state = palette::State {
@@ -2621,6 +2653,20 @@ fn choice_row(ui: &mut egui::Ui, theme: &browser::Theme, id: &str, buttons: &[Ch
 }
 
 fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::Theme) {
+    if let Some(mut b) = app_ops.batch_rename.take() {
+        match b.show(ctx, theme.accent_text, theme.error) {
+            batchrename::Outcome::Open => app_ops.batch_rename = Some(b),
+            batchrename::Outcome::Cancelled => {}
+            batchrename::Outcome::Done(back, names) => {
+                // The whole batch is one undo step, undone the way a move is.
+                if !back.is_empty() {
+                    app_ops.undo.push(fileops::UndoRecord { action: fileops::UndoAction::Moved(back), displaced: Vec::new(), emptied: Vec::new() });
+                    app_ops.redo.clear();
+                }
+                app_ops.renamed = Some(names);
+            }
+        }
+    }
     if let Some(mut p) = app_ops.properties.take() {
         let (open, wants) = p.show(ctx, theme.accent_text);
         if open {

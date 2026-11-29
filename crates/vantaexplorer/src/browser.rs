@@ -26,6 +26,9 @@ pub enum Action {
     CalculateDirSize(Vec<PathBuf>),
     /// A synchronous rename already happened; record it so Ctrl+Z can reverse it.
     RecordRename { from: PathBuf, to: PathBuf },
+    /// Rename these together (`batchrename`): each with whether it is a folder, in the order
+    /// they are listed.
+    BatchRename(Vec<(PathBuf, bool)>),
     /// A file or folder was just created in place (New File / New Folder); undo trashes it.
     RecordCreated(PathBuf),
     /// Start the configured terminal in this folder.
@@ -1487,11 +1490,22 @@ impl Cols {
 const MIN_NAME_W: f32 = 60.0;
 /// The widest a column can be dragged.
 const MAX_COL_W: f32 = 2000.0;
-/// With automatic widths, the widest a long name makes Name (it is wider only when the pane has
-/// the room), and the widest any other column gets: generous, but a name of a few hundred
-/// letters does not push the list sideways.
-const AUTO_NAME_MAX: f32 = 700.0;
-const AUTO_COL_MAX: f32 = 400.0;
+/// With automatic widths, how wide long text may make a column, in letters of the font in use
+/// (`letter_width`), so it means the same at any font size and screen scale. Name: at most
+/// this many letters and at most this share of the pane, so in a narrow pane (two side by side
+/// on a 1080p screen) the other columns stay in view; never fewer than its least. The others:
+/// at most this many letters. Name is wider only when the pane has room to spare (`nameFills`).
+const AUTO_NAME_LETTERS: f32 = 60.0;
+const AUTO_NAME_SHARE: f32 = 0.6;
+const AUTO_NAME_LEAST_LETTERS: f32 = 20.0;
+const AUTO_COL_LETTERS: f32 = 30.0;
+
+/// How wide a letter is on average in the list's font: the alphabet's width over its length.
+fn letter_width(ui: &egui::Ui) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    ui.ctx().fonts_mut(|f| f.layout_no_wrap(alphabet.into(), font, egui::Color32::WHITE)).size().x / alphabet.len() as f32
+}
 /// How much of a cut file is drawn until it is pasted.
 const CUT_ALPHA: f32 = 0.4;
 
@@ -1587,14 +1601,17 @@ struct Widths {
 /// left in the pane, so the others stand at its right edge. Where the pane is too narrow, Name
 /// keeps what its names need, up to its limit (a longer name is cut short), and the list
 /// scrolls sideways.
-fn auto_widths(fit: &Fitted, dragged: &std::collections::BTreeMap<String, f32>, pane_w: f32, name_fills: bool) -> Widths {
+/// `letter` is a letter's width (`letter_width`), what the limits are counted in.
+fn auto_widths(fit: &Fitted, dragged: &std::collections::BTreeMap<String, f32>, pane_w: f32, name_fills: bool, letter: f32) -> Widths {
+    let col_max = AUTO_COL_LETTERS * letter;
+    let name_max = (AUTO_NAME_LETTERS * letter).min(AUTO_NAME_SHARE * pane_w).max(AUTO_NAME_LEAST_LETTERS * letter);
     let cells: Vec<(crate::columns::Column, f32)> =
-        fit.cells.iter().map(|&(c, w)| (c, dragged.get(c.id()).copied().unwrap_or(w.min(AUTO_COL_MAX)))).collect();
+        fit.cells.iter().map(|&(c, w)| (c, dragged.get(c.id()).copied().unwrap_or(w.min(col_max)))).collect();
     let name = match dragged.get(crate::colstate::NAME) {
         Some(&w) => w,
         None => {
             let others: f32 = cells.iter().map(|c| c.1).sum();
-            let least = fit.name.min(AUTO_NAME_MAX);
+            let least = fit.name.min(name_max);
             // `nameFills` off: as narrow as its names, the other columns right after it.
             if name_fills { (pane_w - 12.0 - others).max(least) } else { least }
         }
@@ -2362,6 +2379,12 @@ fn select_range_to(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
 }
 
 /// Selected entries as absolute paths, in listing order.
+/// The selected entries in the order listed, each with whether it is a folder, for renaming
+/// them together.
+fn selected_entries(tab: &crate::panes::Tab) -> Vec<(std::path::PathBuf, bool)> {
+    tab.listing.entries.iter().filter(|e| tab.selection.contains(&e.name)).map(|e| (e.path.clone(), e.is_dir)).collect()
+}
+
 fn selected_paths(tab: &crate::panes::Tab) -> Vec<std::path::PathBuf> {
     tab.listing
         .entries
@@ -2427,7 +2450,7 @@ fn entry_context_menu(
     }
 
     if ui.button("Open").clicked() {
-        if entry_is_dir && single {
+        if single && (entry_is_dir || (view.chooser.is_none() && crate::archive::opens_as_folder(&paths[0]))) {
             let p = paths[0].clone();
             tab.navigate(p);
         } else {
@@ -2597,8 +2620,12 @@ fn entry_context_menu(
         push(Action::Paste { dest: paths[0].clone() });
         ui.close();
     }
-    if single && ui.button("Rename").clicked() {
+    if single && ui.button("Rename").on_hover_text("F2").clicked() {
         tab.renaming = Some((entry_name.to_string(), entry_name.to_string()));
+        ui.close();
+    }
+    if !single && ui.button(format!("Rename {} items...", tab.selection.len())).on_hover_text("F2").clicked() {
+        push(Action::BatchRename(selected_entries(tab)));
         ui.close();
     }
     ui.separator();
@@ -2895,8 +2922,13 @@ fn handle_shortcuts(
     } else if f2 && tab.selection.len() == 1 && !in_trash {
         let name = tab.selection.iter().next().unwrap().clone();
         tab.renaming = Some((name.clone(), name));
+    } else if f2 && tab.selection.len() > 1 && !in_trash && view.chooser.is_none() {
+        push(Action::BatchRename(selected_entries(tab)));
     } else if enter && !paths.is_empty() {
-        if tab.selection.len() == 1 && paths[0].is_dir() {
+        // A folder, one inside an archive included, or an archive, which opens as one.
+        let folder = tab.listing.entries.iter().any(|e| e.path == paths[0] && e.is_dir)
+            || (view.chooser.is_none() && crate::archive::opens_as_folder(&paths[0]));
+        if tab.selection.len() == 1 && folder {
             let p = paths[0].clone();
             tab.navigate(p);
         } else {
@@ -3139,7 +3171,7 @@ fn show_rows_view(
             .collect();
         Widths { name: name_w.max(MIN_NAME_W), cells }
     } else {
-        auto_widths(&fit, &crate::colstate::widths(&tab.listing.path), pane_w, settings.name_fills)
+        auto_widths(&fit, &crate::colstate::widths(&tab.listing.path), pane_w, settings.name_fills, letter_width(ui))
     };
     // The list is as wide as its columns, and when that is wider than the pane it scrolls
     // sideways (Shift with the wheel), the titles with it.
@@ -3585,6 +3617,8 @@ fn show_rows_view(
                         }
                     }
                     let secondary = resp.drag_started_by(egui::PointerButton::Secondary);
+                    // Out of an archive: what is dragged is unpacked first, and dropped as copies.
+                    let paths = if crate::archive::split(tab.path()).is_some() { crate::archive::materialize(&paths).0 } else { paths };
                     ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("dnd"), DragPayload { source_paths: paths, secondary }));
                 }
 
@@ -3803,7 +3837,12 @@ fn show_rows_view(
         interacted = true;
     }
     if let Some(p) = open_file {
-        view.actions.borrow_mut().push(Action::Activate(vec![p]));
+        // An archive opens as a folder of its own (`archive`); other files in their program.
+        if crate::archive::opens_as_folder(&p) && view.chooser.is_none() {
+            tab.navigate(p);
+        } else {
+            view.actions.borrow_mut().push(Action::Activate(vec![p]));
+        }
         interacted = true;
     }
     if let Some(p) = new_tab {
@@ -4162,6 +4201,8 @@ fn show_grid(
                                 }
                             }
                             let secondary = resp.drag_started_by(egui::PointerButton::Secondary);
+                    // Out of an archive: what is dragged is unpacked first, and dropped as copies.
+                    let paths = if crate::archive::split(tab.path()).is_some() { crate::archive::materialize(&paths).0 } else { paths };
                     ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("dnd"), DragPayload { source_paths: paths, secondary }));
                         }
 
@@ -4324,7 +4365,12 @@ fn show_grid(
         interacted = true;
     }
     if let Some(p) = open_file {
-        view.actions.borrow_mut().push(Action::Activate(vec![p]));
+        // An archive opens as a folder of its own (`archive`); other files in their program.
+        if crate::archive::opens_as_folder(&p) && view.chooser.is_none() {
+            tab.navigate(p);
+        } else {
+            view.actions.borrow_mut().push(Action::Activate(vec![p]));
+        }
         interacted = true;
     }
     interacted
@@ -4768,23 +4814,26 @@ mod tests {
             cells: vec![(Column::Size, 70.0), (Column::Modified, 130.0), (Column::Target, 900.0)],
         };
         let none = std::collections::BTreeMap::new();
-        let w = auto_widths(&fit, &none, 1200.0, true);
-        assert_eq!(w.cells[2].1, AUTO_COL_MAX, "a long link target is cut at the limit");
-        assert_eq!(w.name, 1200.0 - 12.0 - 70.0 - 130.0 - AUTO_COL_MAX);
+        // Letters 8 wide: other columns at most 240, Name at most 480 and 60% of the pane.
+        let w = auto_widths(&fit, &none, 1200.0, true, 8.0);
+        assert_eq!(w.cells[2].1, 240.0, "a long link target is cut at 30 letters");
+        assert_eq!(w.name, 1200.0 - 12.0 - 70.0 - 130.0 - 240.0);
         // A pane with room to spare: Name takes all of it, the others at the right edge.
-        let w = auto_widths(&fit, &none, 4000.0, true);
-        assert_eq!(w.name, 4000.0 - 12.0 - 70.0 - 130.0 - AUTO_COL_MAX);
-        // A narrow pane: Name keeps what its names need, the list scrolls.
-        let w = auto_widths(&fit, &none, 300.0, true);
-        assert_eq!(w.name, 200.0);
-        // Names longer than the limit: in a narrow pane Name stops at the limit.
+        let w = auto_widths(&fit, &none, 4000.0, true, 8.0);
+        assert_eq!(w.name, 4000.0 - 12.0 - 70.0 - 130.0 - 240.0);
+        // A narrow pane: Name at most 60% of it (180), so the others stay in view.
+        let w = auto_widths(&fit, &none, 300.0, true, 8.0);
+        assert_eq!(w.name, 180.0);
+        // Names longer than the limit: at most 60 letters however wide the pane...
         let long = Fitted { name: 1500.0, ..fit.clone() };
-        assert_eq!(auto_widths(&long, &none, 300.0, true).name, AUTO_NAME_MAX);
+        assert_eq!(auto_widths(&long, &none, 4000.0, false, 8.0).name, 480.0);
+        // ...and never fewer than 20 letters however narrow.
+        assert_eq!(auto_widths(&long, &none, 100.0, false, 8.0).name, 160.0);
         // nameFills off: Name as narrow as its names, whatever room there is.
-        assert_eq!(auto_widths(&fit, &none, 4000.0, false).name, 200.0);
+        assert_eq!(auto_widths(&fit, &none, 4000.0, false, 8.0).name, 200.0);
         // Dragged in this folder: that width, Name's too.
         let dragged = std::collections::BTreeMap::from([("modified".to_string(), 300.0), ("name".to_string(), 250.0)]);
-        let w = auto_widths(&fit, &dragged, 1200.0, true);
+        let w = auto_widths(&fit, &dragged, 1200.0, true, 8.0);
         assert_eq!((w.name, w.cells[1].1), (250.0, 300.0));
     }
 }

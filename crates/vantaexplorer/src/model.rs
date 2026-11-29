@@ -282,6 +282,32 @@ pub fn spawn_listing(path: PathBuf, generation: u64, search: Option<String>) -> 
                 let _ = tx.send(LoadMsg::Done(generation));
                 return;
             }
+            // Inside an archive, or the archive itself: its members, as a folder's entries.
+            if let Some((archive, inner)) = crate::archive::split(&path) {
+                match crate::archive::list(&archive, &inner) {
+                    Ok(found) => {
+                        let batch: Vec<Entry> = found
+                            .into_iter()
+                            .map(|(name, is_dir, size, modified)| Entry {
+                                path: path.join(&name),
+                                hidden: name.starts_with('.'),
+                                name,
+                                is_dir,
+                                is_symlink: false,
+                                size,
+                                modified,
+                                meta: Meta::default(),
+                            })
+                            .collect();
+                        let _ = tx.send(LoadMsg::Chunk(generation, batch));
+                        let _ = tx.send(LoadMsg::Done(generation));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(LoadMsg::Error(generation, e));
+                    }
+                }
+                return;
+            }
             if path.to_string_lossy() == "vantaexplorer://recent" {
                 if let Some(dir) = state_dir() {
                     if let Ok(text) = std::fs::read_to_string(dir.join("recent.jsonl")) {

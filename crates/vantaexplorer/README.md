@@ -127,9 +127,14 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   a drop on a folder's name goes into it and a drop in the Size or Modified column goes into
   the folder shown (the pane is outlined to say so); every folder in the path bar takes drops
   too. The note by the pointer names where the drop will land.
-- **Archives**: extract here, extract to a folder, or compress a selection to tar.zst, tar.gz,
-  zip or 7z, through libarchive. Extraction never overwrites, and undo trashes exactly what
-  the archive added.
+- **Rename many at once** (`F2` with several selected): replace text in their names, give
+  them one name with a running number, add text before or after, or change the case. Every
+  new name is shown before anything changes, a name that would clash is marked and stops the
+  rename, and `Ctrl+Z` undoes the whole batch.
+- **Archives** open as folders: zip, tar (gz, xz, zst, bz2), 7z, rar, iso and more, browsed,
+  previewed, and copied or dragged out of, read-only. Extract here, extract to a folder, or
+  compress a selection to tar.zst, tar.gz, zip or 7z, through libarchive. Extraction never
+  overwrites, and undo trashes exactly what the archive added.
 - **Copy path** as text (`Ctrl+Alt+C`), and **Open with**, including "always open with".
 - **Show in folder** from browsers and other programs opens Vanta Explorer at the file, once its
   D-Bus entry is copied into place (`docs/install.md`).
