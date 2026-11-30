@@ -51,6 +51,8 @@ pub enum Action {
     AddToSidebar { index: usize, path: PathBuf },
     /// A tab dragged out of the window: its folder in a window of its own.
     NewWindow(PathBuf),
+    /// This folder as the disk map, in the active pane.
+    DiskMap(PathBuf),
 }
 #[derive(Clone, Default)]
 pub struct DragPayload { 
@@ -630,6 +632,8 @@ pub struct Theme {
     /// Failures, and what cannot be undone. On a dark palette the light red it has always been;
     /// on a light one the palette's error color, darkened until it reads when it does not.
     pub error: egui::Color32,
+    /// The disk map's folder colors (`diskmap::Paint`).
+    pub map: crate::diskmap::Paint,
 }
 
 impl Theme {
@@ -643,7 +647,9 @@ impl Theme {
         } else {
             (accent, egui::Color32::LIGHT_RED)
         };
-        Self { accent, text, icon_tint: [text.r(), text.g(), text.b()], folder: [folder.r(), folder.g(), folder.b()], accent_text, error }
+        let stops: Vec<egui::Color32> = cfg.map_stops.iter().map(|c| vanta_ui::theme::color32(*c)).collect();
+        let map = crate::diskmap::Paint::new(&stops, vanta_ui::theme::color32(cfg.colors.background), !light);
+        Self { accent, text, icon_tint: [text.r(), text.g(), text.b()], folder: [folder.r(), folder.g(), folder.b()], accent_text, error, map }
     }
 
     /// A dark theme: light text on the window.
@@ -1446,7 +1452,7 @@ fn show_pane(
         if hidden {
             pane.show_hidden = !pane.show_hidden;
         }
-        let (home, find, zoom_in, zoom_out, zoom_reset, list_view, grid_view) = ui.input(|i| {
+        let (home, find, zoom_in, zoom_out, zoom_reset, list_view, grid_view, map_view) = ui.input(|i| {
             let ctrl = i.modifiers.ctrl && !i.modifiers.alt;
             (
                 i.modifiers.alt && !i.modifiers.ctrl && i.key_pressed(egui::Key::Home),
@@ -1456,8 +1462,15 @@ fn show_pane(
                 ctrl && i.key_pressed(egui::Key::Num0),
                 ctrl && i.key_pressed(egui::Key::Num1),
                 ctrl && i.key_pressed(egui::Key::Num2),
+                ctrl && i.key_pressed(egui::Key::Num3),
             )
         });
+        // Ctrl+3 shows the disk map and hides it again; picking the list or grid hides it too.
+        if map_view && view.chooser.is_none() {
+            pane.map = if pane.map.is_some() { None } else { Some(crate::diskmap::Map::new()) };
+        } else if list_view || grid_view {
+            pane.map = None;
+        }
         if home {
             pane.tab().navigate(crate::panes::home_dir());
         }
@@ -1859,6 +1872,9 @@ fn show_list(
     view: &View,
 ) -> bool {
     slide_list(ui, pane, pane_idx, view.settings.animations, |ui, pane| {
+        if pane.map.is_some() {
+            return crate::diskmap::show(ui, pane, pane_idx, view);
+        }
         let zoomed = handle_zoom(ui, pane, ui.available_rect_before_wrap());
         if pane.is_grid() {
             return show_grid(ui, pane, pane_idx, is_active, icons, view) || zoomed;
@@ -2787,6 +2803,10 @@ fn entry_context_menu(
     if entry_is_dir && single {
         folder_view_menu(ui, &paths[0], view);
         add_to_sidebar_menu(ui, &paths[0], view);
+        if view.chooser.is_none() && ui.button("Disk map").on_hover_text("What takes the room in it").clicked() {
+            push(Action::DiskMap(paths[0].clone()));
+            ui.close();
+        }
     }
     if ui
         .button("Copy path")
@@ -2865,7 +2885,7 @@ fn trash_context_menu(ui: &mut egui::Ui, paths: Vec<PathBuf>, view: &View) {
 /// "Add to sidebar", a submenu of Special Folders and the user's own sections. A section the
 /// folder is already in is greyed out. This is also how a special folder that was removed from
 /// the sidebar comes back.
-fn add_to_sidebar_menu(ui: &mut egui::Ui, folder: &std::path::Path, view: &View) {
+pub(crate) fn add_to_sidebar_menu(ui: &mut egui::Ui, folder: &std::path::Path, view: &View) {
     if view.sidebar_targets.is_empty() {
         return;
     }
@@ -2927,6 +2947,10 @@ fn folder_context_menu(ui: &mut egui::Ui, tab: &mut crate::panes::Tab, view: &Vi
     ui.separator();
     folder_view_menu(ui, &here, view);
     add_to_sidebar_menu(ui, &here, view);
+    if ui.button("Disk map").on_hover_text("What takes the room here (Ctrl+3)").clicked() {
+        view.actions.borrow_mut().push(Action::DiskMap(here.clone()));
+        ui.close();
+    }
     if ui
         .button("Copy path")
         .on_hover_text("Copy this folder's path to the clipboard")

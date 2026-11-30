@@ -346,6 +346,9 @@ pub struct Pane {
     /// A tab just closed, shrinking out of the tab strip where it stood: its place, title,
     /// whether it was the open one, and since when. Not saved.
     pub closing_tab: Option<(usize, String, bool, std::time::Instant)>,
+    /// The disk map shown instead of the list or grid (Ctrl+3), with the walk it is drawn
+    /// from. Saved as whether it was showing.
+    pub map: Option<crate::diskmap::Map>,
 }
 
 impl Pane {
@@ -362,6 +365,7 @@ impl Pane {
             closed_tabs: Vec::new(),
             view_for: None,
             closing_tab: None,
+            map: None,
         }
     }
 
@@ -801,6 +805,9 @@ struct SessionPane {
     col_extra_w: std::collections::BTreeMap<String, f32>,
     #[serde(default = "default_zoom")]
     zoom: f32,
+    /// The disk map was showing; it is read again on the next start.
+    #[serde(default)]
+    map: bool,
 }
 
 pub const DEFAULT_SIDEBAR_W: f32 = 220.0;
@@ -886,6 +893,7 @@ pub fn save(ws: &Workspace, wait: bool) {
                 col_modified_w: p.col_modified_w,
                 col_extra_w: p.col_extra_w.iter().map(|(c, w)| (c.id().to_string(), *w)).collect(),
                 zoom: p.zoom,
+                map: p.map.is_some(),
             })
             .collect(),
         tree: clone_tree(&ws.tree),
@@ -1010,6 +1018,7 @@ pub fn load(fallback: PathBuf) -> Workspace {
                     closed_tabs: Vec::new(),
                     view_for: None,
                     closing_tab: None,
+                    map: sp.map.then(crate::diskmap::Map::new),
                 }
             })
             .collect();

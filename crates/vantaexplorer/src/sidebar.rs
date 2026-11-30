@@ -148,6 +148,8 @@ pub struct Sidebar {
     pending_eject: Option<String>,
     /// "Empty Trash" was chosen on the Trash entry this frame.
     pending_empty_trash: bool,
+    /// A folder "Disk map" was chosen on this frame.
+    pending_disk_map: Option<PathBuf>,
     /// Index of the custom section whose title is being renamed, plus the edit buffer.
     renaming: Option<(usize, String)>,
     /// The remote and special-folder rows, read from /proc/self/mountinfo, user-dirs.dirs and
@@ -193,6 +195,7 @@ impl Sidebar {
         Self {
             pending_eject: None,
             pending_empty_trash: false,
+            pending_disk_map: None,
             config: SidebarConfig::load(),
             renaming: None,
             rows_cache: None,
@@ -228,6 +231,11 @@ impl Sidebar {
     /// The device an eject button was clicked for this frame, if any.
     pub fn take_eject_request(&mut self) -> Option<String> {
         self.pending_eject.take()
+    }
+
+    /// The folder "Disk map" was chosen on this frame, if any.
+    pub fn take_disk_map_request(&mut self) -> Option<PathBuf> {
+        self.pending_disk_map.take()
     }
 
     /// Whether "Empty Trash" was chosen on the Trash entry this frame.
@@ -556,11 +564,16 @@ impl Sidebar {
                         }
                         let key_at = (here && k.menu).then(|| resp.rect.left_bottom() + egui::vec2(24.0, 0.0));
                         if !editable {
-                            // A removable drive's menu: its eject button, for the keys.
-                            if row.eject.is_some() {
-                                let mut eject = false;
+                            // A drive's menu: what takes its room, and a removable one's eject
+                            // button, for the keys.
+                            if entry && (self.persist || row.eject.is_some()) {
+                                let (mut eject, mut map) = (false, false);
                                 crate::browser::context_popup(&resp, crate::browser::right_click_opens(&resp), key_at, |ui| {
-                                    if ui.button("Safely remove").clicked() {
+                                    if self.persist && ui.button("Disk map").on_hover_text("What takes the room on it").clicked() {
+                                        map = true;
+                                        ui.close();
+                                    }
+                                    if row.eject.is_some() && ui.button("Safely remove").clicked() {
                                         eject = true;
                                         ui.close();
                                     }
@@ -568,17 +581,28 @@ impl Sidebar {
                                 if eject {
                                     self.pending_eject = row.eject.clone();
                                 }
+                                if map {
+                                    self.pending_disk_map = Some(row.path.clone());
+                                }
                             }
                             continue;
                         }
                         let shown = || rows.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
                         let trash = self.persist && crate::fileops::in_trash(&row.path);
                         let mut empty_trash = false;
+                        let mut map = false;
                         crate::browser::context_popup(&resp, crate::browser::right_click_opens(&resp), key_at, |ui| {
-                            // What the Trash entry is for, above the arranging every entry has.
+                            // What the Trash entry is for, above the arranging every entry has;
+                            // for a folder, what takes its room.
                             if trash {
                                 if ui.button(egui::RichText::new("Empty Trash").color(theme.error)).clicked() {
                                     empty_trash = true;
+                                    ui.close();
+                                }
+                                ui.separator();
+                            } else if self.persist && row.path.is_dir() {
+                                if ui.button("Disk map").on_hover_text("What takes the room in it").clicked() {
+                                    map = true;
                                     ui.close();
                                 }
                                 ui.separator();
@@ -602,6 +626,9 @@ impl Sidebar {
                             }
                         });
                         self.pending_empty_trash |= empty_trash;
+                        if map {
+                            self.pending_disk_map = Some(row.path.clone());
+                        }
                     }
                     if custom {
                         ui.horizontal(|ui| {
@@ -1146,6 +1173,7 @@ mod tests {
             config: SidebarConfig { sections: vec![special(&["/h", "/h/Music", "/h/Videos"])] },
             pending_eject: None,
             pending_empty_trash: false,
+            pending_disk_map: None,
             renaming: None,
             rows_cache: None,
             file_mtime: None,

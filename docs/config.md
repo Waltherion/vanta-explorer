@@ -124,6 +124,9 @@ the top of its `main.rs`.
 `rainbow` also takes `brightness` (a multiplier on the band's colours; Vanta Lock uses it to lift
 the band on HDR screens).
 
+Vanta Explorer's disk map colors its folders from `stops`, whether or not the band is
+`enabled`. Without `stops` in any file, it uses every hue in turn, starting at the accent.
+
 ## `display.jsonc`
 
 ```jsonc

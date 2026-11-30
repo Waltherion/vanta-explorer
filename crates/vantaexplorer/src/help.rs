@@ -48,7 +48,7 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Space", "Show or hide the preview"),
             ("Ctrl+H", "Show hidden files"),
-            ("Ctrl+1, Ctrl+2", "List, grid"),
+            ("Ctrl+1, Ctrl+2, Ctrl+3", "List, grid, disk map"),
             ("Ctrl+Plus, Ctrl+Minus, Ctrl+scroll", "Bigger, smaller"),
             ("Ctrl+0", "Default size"),
             ("F9", "Show or hide the sidebar"),

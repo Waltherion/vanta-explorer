@@ -190,6 +190,9 @@ pub struct Config {
     /// The palette's colors as read: what egui's own widgets are made from (see
     /// `vanta_ui::theme::visuals`), and the error color.
     pub colors: Colors,
+    /// The palette's band (`rainbow.stops`), when the files write one: the disk map's colors.
+    /// Empty when they do not, and the map takes every hue in turn.
+    pub map_stops: Vec<Color>,
     pub font: Font,
     pub ui: Ui,
 }
@@ -234,6 +237,7 @@ impl Config {
                 .and_then(Color::parse)
                 .map_or_else(|| hex(p.color.accent), hex),
             colors: p.color,
+            map_stops: if root.pointer("/rainbow/stops").is_some() { p.rainbow.stops.clone() } else { Vec::new() },
             font: Font { family: p.font.family, size: p.font.size },
             ui,
         }

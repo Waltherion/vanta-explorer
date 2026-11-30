@@ -102,6 +102,13 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   state and a Usage bar can be added (`columns`), and with `folderSizes` the Size column adds
   up what is in each folder. Right-click a title to tick columns on and off. Wider than the pane, the list scrolls sideways (Shift and the
   wheel). In the trash, where each item came from and when it was trashed.
+- **A disk map** (Ctrl+3) shows what takes the room: the folder as rings, each folder as wide
+  as its share and its subfolders in the ring outside it. The idea comes from KDE's
+  [Filelight](https://apps.kde.org/filelight/). Click a folder to go into it and the middle to
+  go up. Right-click to open, trash or delete. It counts the space used on the folder's own
+  drive, shows how much the trash holds with a button to empty it, and reads again what
+  changes. It takes its colors from the theme's band (`rainbow.stops`), or every hue when
+  there is none. "Disk map" in a folder's or a drive's menu opens it there.
 - **Motion that shows what happened**: folders slide in, the sidebar and the preview slide
   out, panes grow from their divider, tabs and menus grow in, the preview fades from one file
   to the next, thumbnails fade in over their icons, and a folder that changes lights up what
@@ -264,7 +271,7 @@ look at the file through the link simply reports that it changed.
 
 In daily use by its author since August 2026. Packaged for Arch Linux as a PKGBUILD.
 
-## Licence
+## License
 
 GPL-3.0. See [LICENSE](../../LICENSE). The icons in `assets/icon-theme` are from KDE's
 [Breeze](https://invent.kde.org/frameworks/breeze-icons), LGPL-3.0-or-later.

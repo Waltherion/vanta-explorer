@@ -15,6 +15,7 @@ mod probe;
 mod chooser;
 mod config;
 mod dir_size;
+mod diskmap;
 mod help;
 mod palette;
 mod docs;
@@ -784,6 +785,9 @@ impl ApplicationHandler for App {
                 } else {
                     log::debug!("live reload: {}", dir.display());
                     tab.reload();
+                    if let Some(map) = &pane.map {
+                        map.refresh(&dir);
+                    }
                     dirty = true;
                 }
             }
@@ -1451,6 +1455,11 @@ fn draw(
             browser::Action::EmptyTrash => {
                 app_ops.pending_delete = Some((Confirm::EmptyTrash, false));
             }
+            browser::Action::DiskMap(folder) => {
+                let pane = ws.active_pane();
+                pane.tab().navigate(folder);
+                pane.map.get_or_insert_with(diskmap::Map::new);
+            }
             browser::Action::Restore(paths) => {
                 let items = fileops::trash_items_at(&paths);
                 if items.is_empty() {
@@ -1969,6 +1978,11 @@ fn app_ui(
         // Per the spec, the sidebar navigates the ACTIVE pane.
         ws.active_pane().tab().navigate(path);
     }
+    if let Some(folder) = sidebar.take_disk_map_request() {
+        let pane = ws.active_pane();
+        pane.tab().navigate(folder);
+        pane.map.get_or_insert_with(diskmap::Map::new);
+    }
     if sidebar.take_empty_trash_request() {
         // The same question the trash view's own Empty Trash asks.
         app_ops.pending_delete = Some((Confirm::EmptyTrash, false));
@@ -2189,6 +2203,7 @@ fn app_ui(
     if let Some(p) = app_ops.palette.as_mut() {
         let (preview_open, sidebar_shown) = (ws.preview_open, !ws.sidebar_hidden);
         let grid = ws.active_pane().zoom >= panes::GRID_THRESHOLD;
+        let map = ws.active_pane().map.is_some();
         let hidden = ws.active_pane().show_hidden;
         let closed: Vec<std::path::PathBuf> = ws.active_pane().closed_tabs.iter().rev().filter(|p| p.is_dir()).cloned().collect();
         let tab = ws.active_pane().tab_ref();
@@ -2222,6 +2237,7 @@ fn app_ui(
             preview: preview_open,
             sidebar: sidebar_shown,
             grid,
+            map,
             sorts,
             sort: tab.listing.sort,
             sections: sidebar.targets().into_iter().map(|t| {
@@ -2551,6 +2567,12 @@ fn apply_reversal(app_ops: &mut OpsState, rec: fileops::UndoRecord, dir: Reversa
 
 fn reload_affected(ws: &mut panes::Workspace, affected: &[std::path::PathBuf]) {
     for pane in &mut ws.panes {
+        // A disk map reads the folders again that changed under it.
+        if let Some(map) = &pane.map {
+            for d in affected {
+                map.refresh(d);
+            }
+        }
         for tab in &mut pane.tabs {
             if affected.iter().any(|d| d == tab.path()) {
                 tab.reload();

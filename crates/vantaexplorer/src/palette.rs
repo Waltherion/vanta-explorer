@@ -67,6 +67,7 @@ pub enum Check {
     Sidebar,
     List,
     Grid,
+    Map,
 }
 
 /// The formats "Compress to" offers, as the menu does.
@@ -162,6 +163,7 @@ pub const COMMANDS: &[Command] = &[
     toggle("Show hidden files", "Ctrl+H", key(Key::H, CTRL), Check::Hidden),
     toggle("List view", "Ctrl+1", key(Key::Num1, CTRL), Check::List),
     toggle("Grid view", "Ctrl+2", key(Key::Num2, CTRL), Check::Grid),
+    toggle("Disk map", "Ctrl+3", key(Key::Num3, CTRL), Check::Map),
     cmd("Bigger", "Ctrl+Plus", key(Key::Plus, CTRL), When::Always),
     cmd("Smaller", "Ctrl+Minus", key(Key::Minus, CTRL), When::Always),
     cmd("Default size", "Ctrl+0", key(Key::Num0, CTRL), When::Always),
@@ -201,6 +203,8 @@ pub struct State {
     pub preview: bool,
     pub sidebar: bool,
     pub grid: bool,
+    /// The disk map is showing instead of the list or grid.
+    pub map: bool,
     /// What the list can be sorted by, with each one's title, and how it is sorted now.
     pub sorts: Vec<(&'static str, crate::model::SortKey)>,
     pub sort: crate::model::SortSpec,
@@ -287,8 +291,9 @@ impl State {
             Check::Hidden => Some(self.hidden),
             Check::Preview => Some(self.preview),
             Check::Sidebar => Some(self.sidebar),
-            Check::List => Some(!self.grid),
-            Check::Grid => Some(self.grid),
+            Check::List => Some(!self.grid && !self.map),
+            Check::Grid => Some(self.grid && !self.map),
+            Check::Map => Some(self.map),
         }
     }
 }
@@ -778,6 +783,7 @@ mod tests {
             preview: false,
             sidebar: true,
             grid: false,
+            map: false,
             sorts: Vec::new(),
             sort: crate::model::SortSpec::default(),
             sections: Vec::new(),
