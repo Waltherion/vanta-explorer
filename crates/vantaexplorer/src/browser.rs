@@ -1896,13 +1896,13 @@ struct Slide {
     running: Option<(std::sync::Arc<Vec<egui::epaint::ClippedShape>>, std::time::Instant, Motion)>,
 }
 
-/// Down the path slides in from the right, up it from the left, and anything else is a jump.
-/// Back and Forward follow from that: back out of a folder you went into slides left again,
-/// back from a jump jumps.
+/// One step down the path slides in from the right, one step up it from the left, and
+/// anything else, several steps along it too, is a jump. Back and Forward follow from that:
+/// back out of a folder you went into slides left again, back from a jump jumps.
 fn motion(from: &std::path::Path, to: &std::path::Path) -> Motion {
-    if to.starts_with(from) {
+    if to.parent() == Some(from) {
         Motion::Slide(1.0)
-    } else if from.starts_with(to) {
+    } else if from.parent() == Some(to) {
         Motion::Slide(-1.0)
     } else {
         Motion::Jump
@@ -2022,9 +2022,12 @@ mod motion_tests {
     use std::path::Path;
 
     #[test]
-    fn along_the_path_slides_and_elsewhere_jumps() {
-        assert_eq!(motion(Path::new("/home/w"), Path::new("/home/w/Documents/Arkiv")), Motion::Slide(1.0));
-        assert_eq!(motion(Path::new("/home/w/Documents/Arkiv"), Path::new("/home/w")), Motion::Slide(-1.0));
+    fn one_step_along_the_path_slides_and_elsewhere_jumps() {
+        assert_eq!(motion(Path::new("/home/w"), Path::new("/home/w/Documents")), Motion::Slide(1.0));
+        assert_eq!(motion(Path::new("/home/w/Documents"), Path::new("/home/w")), Motion::Slide(-1.0));
+        // Several steps at once are a jump, as anywhere else is.
+        assert_eq!(motion(Path::new("/home/w"), Path::new("/home/w/Documents/Arkiv")), Motion::Jump);
+        assert_eq!(motion(Path::new("/home/w/Documents/Arkiv"), Path::new("/home/w")), Motion::Jump);
         assert_eq!(motion(Path::new("/home/w/Documents"), Path::new("/home/w/Pictures")), Motion::Jump);
         assert_eq!(motion(Path::new("/home/w"), Path::new("/etc")), Motion::Jump);
     }
