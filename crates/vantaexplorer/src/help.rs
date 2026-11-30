@@ -142,10 +142,10 @@ pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, date_format: &st
 
 #[cfg(test)]
 mod tests {
-    /// Every command in the palette is in this window, under the key the palette shows.
+    /// Every command in the palette with a key is in this window, under the key it shows.
     #[test]
     fn palette_keys_are_listed() {
-        for c in crate::palette::COMMANDS {
+        for c in crate::palette::COMMANDS.iter().filter(|c| !c.keys.is_empty()) {
             let listed = super::GROUPS.iter().flat_map(|(_, rows)| rows.iter()).any(|(keys, _)| keys.split(", ").any(|k| k == c.keys));
             assert!(listed, "{} ({}) is not in F1", c.label, c.keys);
         }

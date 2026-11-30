@@ -80,6 +80,10 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   `Ctrl+Shift+W` closes it. `F9` hides the sidebar, as does the button in front of Back.
 - `Ctrl+T` / `Ctrl+W` for tabs, `Ctrl+PgUp` / `Ctrl+PgDn` between them, middle-click a folder
   to open it in a new tab, `Ctrl+Tab` to cycle panes.
+- **Drag a tab** along the strip to move it, onto another pane to move it there, onto a
+  pane's edge to split it with the tab in the new half, or out of the window to open its
+  folder in a new window. Ctrl copies instead. Middle-click closes a tab, and a pane's last
+  tab closes the pane, as `Ctrl+W` does.
 - **Ctrl+arrows** go to the pane that lies that way on screen, and left of the leftmost into
   the sidebar. `F6` goes into the sidebar and back: the arrows move through it, Enter opens
   a place and goes back to the pane, and F10 opens an entry's menu. Ctrl+Right from the
@@ -96,7 +100,7 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   again, drag a title to move its column. Type is there by default; Created,
   Accessed, Permissions, Owner, Group, Link target, Items, Dimensions, Duration, Pages, Git
   state and a Usage bar can be added (`columns`), and with `folderSizes` the Size column adds
-  up what is in each folder. Wider than the pane, the list scrolls sideways (Shift and the
+  up what is in each folder. Right-click a title to tick columns on and off. Wider than the pane, the list scrolls sideways (Shift and the
   wheel). In the trash, where each item came from and when it was trashed.
 - **Motion that shows what happened**: folders slide in, the sidebar and the preview slide
   out, panes grow from their divider, tabs and menus grow in, the preview fades from one file
@@ -107,6 +111,9 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
 
 - Type to filter the current folder; tick **Search subfolders** to walk the tree. Results
   carry their path relative to the folder, so two files with the same name stay distinct.
+  The filter also finds names by the letters their words begin with ("vet" finds "Vanta
+  Explorer Test"), and its buttons narrow the list to folders, images, videos, audio,
+  documents, archives or code.
 - Rubber-band selection from empty space, `Ctrl+A` for everything visible, and click-to-rename
   on an already selected name, held long enough that a double-click still opens the file.
 
@@ -144,6 +151,10 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   letters find it ("spl" for the splits), and what cannot run right now is grayed out.
   Start with `/` or `~` to go to a folder instead: the one typed, its subfolders as you type
   them (Tab fills one in), and the open tabs, the sidebar's places and the folders visited.
+  The commands used most come first. Settings show a check mark when they are on. The
+  right-click menu's actions are here too (Extract here, Compress to, New file, Add to the
+  sidebar, Restore), and a few open a second list: Sort by, Open with, Compress to, and
+  Reopen a closed tab for any tab closed in the pane. Backspace goes back from one.
 - **Dialogs from the keyboard**: Left, Right or Tab choose a button, Enter picks it and Escape
   cancels, in every question Explorer asks. In Open with, Up and Down choose the application
   and Ctrl+D makes it the default.

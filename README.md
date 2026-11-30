@@ -53,7 +53,7 @@ how to make it the file chooser other programs get.
 Settings live in `~/.config/vanta/`. Every key is in [docs/config.md](docs/config.md) (the
 Explorer section, and `colors.jsonc` for colors and font). Changes are picked up within a second.
 
-## Licence
+## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 

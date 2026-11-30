@@ -16,7 +16,61 @@ pub enum Fire {
     /// Split the pane you are in, however many there are, as the buttons do. F3 splits only
     /// a single pane; with more, it closes the one you are in.
     Split(crate::panes::SplitDir),
+    /// Opens a second list in the palette (`Step`).
+    Step(Step),
+    /// One of the right-click menu's actions, done by main.rs as it is picked.
+    Menu(Menu),
 }
+
+/// A second list, for commands that need one more choice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    SortBy,
+    OpenWith,
+    CompressTo,
+    AddToSidebar,
+    ClosedTabs,
+    FilterType,
+    Columns,
+}
+
+impl Step {
+    fn title(self) -> &'static str {
+        match self {
+            Step::SortBy => "Sort by",
+            Step::OpenWith => "Open with",
+            Step::CompressTo => "Compress to",
+            Step::AddToSidebar => "Add to the sidebar",
+            Step::ClosedTabs => "Reopen a closed tab",
+            Step::FilterType => "Show only",
+            Step::Columns => "Columns",
+        }
+    }
+}
+
+/// The right-click menu's actions that have no key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Menu {
+    ExtractHere,
+    ExtractToFolder,
+    NewFile,
+    Restore,
+    EmptyTrash,
+}
+
+/// A setting a command turns on and off, shown with a check mark when it is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Check {
+    No,
+    Hidden,
+    Preview,
+    Sidebar,
+    List,
+    Grid,
+}
+
+/// The formats "Compress to" offers, as the menu does.
+pub const COMPRESS_FORMATS: &[&str] = &["tar.zst", "tar.gz", "zip", "7z"];
 
 /// When a command makes sense; otherwise it is shown grayed out.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +86,14 @@ pub enum When {
     Panes,
     Undo,
     Redo,
+    /// Only files are marked, none of them in the trash.
+    Files,
+    /// One archive is marked.
+    Archive,
+    /// A tab has been closed in this pane.
+    Closed,
+    /// Something in the trash is marked.
+    Trashed,
 }
 
 pub struct Command {
@@ -40,6 +102,7 @@ pub struct Command {
     pub keys: &'static str,
     pub fire: Fire,
     pub when: When,
+    pub check: Check,
 }
 
 const NONE: Modifiers = Modifiers::NONE;
@@ -49,7 +112,12 @@ const ALT: Modifiers = Modifiers::ALT;
 const SHIFT: Modifiers = Modifiers::SHIFT;
 
 const fn cmd(label: &'static str, keys: &'static str, fire: Fire, when: When) -> Command {
-    Command { label, keys, fire, when }
+    Command { label, keys, fire, when, check: Check::No }
+}
+
+/// A command that turns a setting on and off.
+const fn toggle(label: &'static str, keys: &'static str, fire: Fire, check: Check) -> Command {
+    Command { label, keys, fire, when: When::Always, check }
 }
 
 const fn key(k: Key, m: Modifiers) -> Fire {
@@ -64,32 +132,44 @@ pub const COMMANDS: &[Command] = &[
     cmd("Home folder", "Alt+Home", key(Key::Home, ALT), When::Always),
     cmd("Type a path", "Ctrl+L", key(Key::L, CTRL), When::Always),
     cmd("Reload", "F5", key(Key::F5, NONE), When::Always),
+    cmd("Sort by...", "", Fire::Step(Step::SortBy), When::Always),
+    cmd("Columns...", "", Fire::Step(Step::Columns), When::Always),
     cmd("Search the subfolders too", "Ctrl+F", key(Key::F, CTRL), When::Always),
+    cmd("Filter by type...", "", Fire::Step(Step::FilterType), When::Always),
     cmd("Copy", "Ctrl+C", Fire::Copy, When::Marked),
     cmd("Cut", "Ctrl+X", Fire::Cut, When::Marked),
     cmd("Paste", "Ctrl+V", Fire::Paste, When::Clipboard),
     cmd("Copy the path as text", "Ctrl+Alt+C", Fire::CopyPath, When::Marked),
     cmd("Select all", "Ctrl+A", key(Key::A, CTRL), When::Always),
-    cmd("Rename", "F2", key(Key::F2, NONE), When::One),
+    cmd("Rename", "F2", key(Key::F2, NONE), When::Marked),
     cmd("New folder", "Ctrl+Shift+N", key(Key::N, CTRL_SHIFT), When::Always),
     cmd("Move to the trash", "Delete", key(Key::Delete, NONE), When::Marked),
     cmd("Delete for good", "Shift+Delete", key(Key::Delete, SHIFT), When::Marked),
+    cmd("Open with...", "", Fire::Step(Step::OpenWith), When::Files),
+    cmd("Compress to...", "", Fire::Step(Step::CompressTo), When::Marked),
+    cmd("Extract here", "", Fire::Menu(Menu::ExtractHere), When::Archive),
+    cmd("Extract to a new folder", "", Fire::Menu(Menu::ExtractToFolder), When::Archive),
+    cmd("New file", "", Fire::Menu(Menu::NewFile), When::Always),
+    cmd("Restore from the trash", "", Fire::Menu(Menu::Restore), When::Trashed),
+    cmd("Empty the trash", "", Fire::Menu(Menu::EmptyTrash), When::Always),
+    cmd("Add to the sidebar...", "", Fire::Step(Step::AddToSidebar), When::Always),
     cmd("Undo", "Ctrl+Z", key(Key::Z, CTRL), When::Undo),
     cmd("Redo", "Ctrl+Y", key(Key::Y, CTRL), When::Redo),
     cmd("Properties", "Alt+Enter", key(Key::Enter, ALT), When::Always),
     cmd("Menu", "F10", key(Key::F10, NONE), When::Always),
     cmd("Edit the text file in the preview", "Ctrl+E", key(Key::E, CTRL), When::One),
-    cmd("Show or hide the preview", "Space", key(Key::Space, NONE), When::Always),
-    cmd("Show hidden files", "Ctrl+H", key(Key::H, CTRL), When::Always),
-    cmd("List view", "Ctrl+1", key(Key::Num1, CTRL), When::Always),
-    cmd("Grid view", "Ctrl+2", key(Key::Num2, CTRL), When::Always),
+    toggle("Show or hide the preview", "Space", key(Key::Space, NONE), Check::Preview),
+    toggle("Show hidden files", "Ctrl+H", key(Key::H, CTRL), Check::Hidden),
+    toggle("List view", "Ctrl+1", key(Key::Num1, CTRL), Check::List),
+    toggle("Grid view", "Ctrl+2", key(Key::Num2, CTRL), Check::Grid),
     cmd("Bigger", "Ctrl+Plus", key(Key::Plus, CTRL), When::Always),
     cmd("Smaller", "Ctrl+Minus", key(Key::Minus, CTRL), When::Always),
     cmd("Default size", "Ctrl+0", key(Key::Num0, CTRL), When::Always),
-    cmd("Show or hide the sidebar", "F9", key(Key::F9, NONE), When::Always),
+    toggle("Show or hide the sidebar", "F9", key(Key::F9, NONE), Check::Sidebar),
     cmd("New tab", "Ctrl+T", key(Key::T, CTRL), When::Always),
     cmd("Close tab", "Ctrl+W", key(Key::W, CTRL), When::Always),
-    cmd("Reopen the last closed tab", "Ctrl+Shift+T", key(Key::T, CTRL_SHIFT), When::Always),
+    cmd("Reopen the last closed tab", "Ctrl+Shift+T", key(Key::T, CTRL_SHIFT), When::Closed),
+    cmd("Reopen a closed tab...", "", Fire::Step(Step::ClosedTabs), When::Closed),
     cmd("Next tab", "Ctrl+Page Down", key(Key::PageDown, CTRL), When::Always),
     cmd("Previous tab", "Ctrl+Page Up", key(Key::PageUp, CTRL), When::Always),
     cmd("Next pane", "Ctrl+Tab", key(Key::Tab, CTRL), When::Panes),
@@ -111,6 +191,25 @@ pub struct State {
     pub redo: bool,
     /// Folders to go to, best known first: the open tabs', the sidebar's, the ones visited.
     pub places: Vec<(std::path::PathBuf, &'static str)>,
+    pub files: bool,
+    pub archive: bool,
+    pub trashed: bool,
+    /// The tabs closed in this pane, latest first.
+    pub closed: Vec<std::path::PathBuf>,
+    /// The settings the check marks show.
+    pub hidden: bool,
+    pub preview: bool,
+    pub sidebar: bool,
+    pub grid: bool,
+    /// What the list can be sorted by, with each one's title, and how it is sorted now.
+    pub sorts: Vec<(&'static str, crate::model::SortKey)>,
+    pub sort: crate::model::SortSpec,
+    /// The sidebar's sections: title, index, and whether the folder is in it already.
+    pub sections: Vec<(String, usize, bool)>,
+    /// The kind of entry the list is narrowed to.
+    pub kind: Option<crate::filter::Kind>,
+    /// The optional columns shown.
+    pub shown: Vec<crate::columns::Column>,
 }
 
 /// What a row of the palette does when it is picked.
@@ -119,6 +218,20 @@ pub enum Pick {
     Fire(Fire),
     /// Go to this folder in the pane you are in.
     Go(std::path::PathBuf),
+    /// Sort by this; picked again, the other way round.
+    Sort(crate::model::SortKey),
+    /// Open the marked files with this application.
+    Launch(crate::apps::AppEntry),
+    /// The dialog with every installed application.
+    OtherApp,
+    Compress(&'static str),
+    /// Put the folder in this sidebar section.
+    Sidebar(usize),
+    Reopen(std::path::PathBuf),
+    /// Narrow the list to this kind; `None`, everything.
+    Kind(Option<crate::filter::Kind>),
+    /// Show or hide this column.
+    Column(crate::columns::Column),
 }
 
 /// A row of the palette.
@@ -128,6 +241,8 @@ struct Row {
     right: String,
     ok: bool,
     pick: Pick,
+    /// A setting: whether it is on.
+    check: Option<bool>,
 }
 
 impl When {
@@ -141,6 +256,10 @@ impl When {
             When::Panes => "there is only one pane",
             When::Undo => "nothing to undo",
             When::Redo => "nothing to redo",
+            When::Files => "mark files first",
+            When::Archive => "mark an archive first",
+            When::Closed => "no tab closed here",
+            When::Trashed => "mark something in the trash",
         }
     }
 }
@@ -155,6 +274,21 @@ impl State {
             When::Panes => self.panes > 1,
             When::Undo => self.undo,
             When::Redo => self.redo,
+            When::Files => self.files,
+            When::Archive => self.archive,
+            When::Closed => !self.closed.is_empty(),
+            When::Trashed => self.trashed,
+        }
+    }
+
+    fn checked(&self, c: Check) -> Option<bool> {
+        match c {
+            Check::No => None,
+            Check::Hidden => Some(self.hidden),
+            Check::Preview => Some(self.preview),
+            Check::Sidebar => Some(self.sidebar),
+            Check::List => Some(!self.grid),
+            Check::Grid => Some(self.grid),
         }
     }
 }
@@ -166,6 +300,66 @@ pub struct Palette {
     cursor: usize,
     /// A folder's subfolders, read once while its path is being typed.
     children: Option<(std::path::PathBuf, Vec<std::path::PathBuf>)>,
+    /// The second list a command opened; Backspace on an empty query goes back.
+    step: Option<Step>,
+    /// The applications for the marked files, looked up once "Open with" is opened.
+    apps: Option<Vec<crate::apps::AppEntry>>,
+}
+
+impl Palette {
+    /// "Open with" is open and its applications are not looked up yet (main.rs does it, as it
+    /// knows the files).
+    pub fn wants_apps(&self) -> bool {
+        self.step == Some(Step::OpenWith) && self.apps.is_none()
+    }
+
+    pub fn set_apps(&mut self, apps: Vec<crate::apps::AppEntry>) {
+        self.apps = Some(apps);
+    }
+}
+
+/// How often each command has been picked, kept in the state folder so the ones used most
+/// come first.
+mod uses {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static USES: RefCell<Option<HashMap<String, u32>>> = const { RefCell::new(None) };
+    }
+
+    fn file() -> Option<std::path::PathBuf> {
+        crate::model::state_dir().map(|d| d.join("palette.json"))
+    }
+
+    fn read() -> HashMap<String, u32> {
+        file()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn get() -> HashMap<String, u32> {
+        USES.with(|u| u.borrow_mut().get_or_insert_with(read).clone())
+    }
+
+    /// Counted on disk too, at once: picks are few, and another window may have counted since.
+    pub fn count(label: &str) {
+        let mut all = read();
+        *all.entry(label.to_string()).or_default() += 1;
+        if let Some(path) = file() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(text) = serde_json::to_string_pretty(&all) {
+                let tmp = path.with_extension("json.tmp");
+                if std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+                    log::warn!("could not write {}", path.display());
+                }
+            }
+        }
+        USES.with(|u| *u.borrow_mut() = Some(all));
+    }
 }
 
 /// `~` for the home folder, as a person writes it.
@@ -199,7 +393,7 @@ fn folder_rows(query: &str, state: &State, children: &mut Option<(std::path::Pat
     let mut seen = std::collections::HashSet::new();
     let mut push = |rows: &mut Vec<Row>, path: std::path::PathBuf, kind: &str| {
         if seen.insert(path.clone()) {
-            rows.push(Row { label: contract(&path), right: kind.to_string(), ok: true, pick: Pick::Go(path) });
+            rows.push(Row { label: contract(&path), right: kind.to_string(), ok: true, pick: Pick::Go(path), check: None });
         }
     };
     let typed = expand(q);
@@ -281,16 +475,24 @@ fn score(query: &str, text: &str) -> Option<i32> {
     Some(points)
 }
 
+/// What being picked `n` times adds to a command's match: enough to lift the ones used most
+/// above others that match about as well, not above a clearly better match.
+fn use_bonus(n: u32) -> i32 {
+    ((n as f32 + 1.0).log2() * 2.0).min(8.0) as i32
+}
+
 /// The commands matching `query`, best first, those that can run before those that cannot.
-fn matches(query: &str, state: &State) -> Vec<(&'static Command, bool)> {
+/// With nothing typed, the ones used most come first, the rest in the list's order.
+fn matches(query: &str, state: &State, uses: &std::collections::HashMap<String, u32>) -> Vec<(&'static Command, bool)> {
+    let used = |c: &Command| uses.get(c.label).copied().unwrap_or(0);
     let mut found: Vec<(i32, &'static Command, bool)> = COMMANDS
         .iter()
         .filter_map(|c| {
             let s = if query.trim().is_empty() {
-                Some(0)
+                Some(used(c).min(i32::MAX as u32) as i32)
             } else {
                 // The keys count too, below the name: "f3" finds the splits.
-                score(query, c.label).or_else(|| score(query, c.keys).map(|s| s - 20))
+                score(query, c.label).or_else(|| score(query, c.keys).map(|s| s - 20)).map(|s| s + use_bonus(used(c)))
             }?;
             Some((s, c, state.allows(c.when)))
         })
@@ -300,50 +502,122 @@ fn matches(query: &str, state: &State) -> Vec<(&'static Command, bool)> {
     found.into_iter().map(|(_, c, ok)| (c, ok)).collect()
 }
 
+/// The rows of a second list, those matching `query` (all, with nothing typed) in its order.
+fn step_rows(step: Step, query: &str, state: &State, apps: Option<&[crate::apps::AppEntry]>) -> Vec<Row> {
+    let row = |label: String, right: &str, ok: bool, pick: Pick, check: Option<bool>| Row { label, right: right.to_string(), ok, pick, check };
+    let mut rows: Vec<Row> = match step {
+        Step::SortBy => state
+            .sorts
+            .iter()
+            .map(|&(title, key)| {
+                let now = state.sort.key == key;
+                let right = match (now, state.sort.ascending) {
+                    (false, _) => "",
+                    (true, true) => "ascending, again to reverse",
+                    (true, false) => "descending, again to reverse",
+                };
+                row(title.to_string(), right, true, Pick::Sort(key), Some(now))
+            })
+            .collect(),
+        Step::OpenWith => {
+            let mut rows: Vec<Row> = apps.unwrap_or_default().iter().map(|a| row(a.name.clone(), "", true, Pick::Launch(a.clone()), None)).collect();
+            rows.push(row("Other application...".into(), "every installed one", true, Pick::OtherApp, None));
+            rows
+        }
+        Step::CompressTo => COMPRESS_FORMATS.iter().map(|f| row(f.to_string(), "", true, Pick::Compress(f), None)).collect(),
+        Step::AddToSidebar => state
+            .sections
+            .iter()
+            .map(|(title, index, there)| row(title.clone(), if *there { "already there" } else { "" }, !there, Pick::Sidebar(*index), None))
+            .collect(),
+        Step::ClosedTabs => state.closed.iter().map(|p| row(contract(p), "closed tab", true, Pick::Reopen(p.clone()), None)).collect(),
+        Step::FilterType => std::iter::once(row("Everything".into(), "", true, Pick::Kind(None), Some(state.kind.is_none())))
+            .chain(crate::filter::Kind::ALL.iter().map(|&k| row(k.title().into(), "", true, Pick::Kind(Some(k)), Some(state.kind == Some(k)))))
+            .collect(),
+        Step::Columns => crate::columns::Column::OPTIONAL
+            .iter()
+            .map(|&c| row(c.title().into(), "", true, Pick::Column(c), Some(state.shown.contains(&c))))
+            .collect(),
+    };
+    if !query.trim().is_empty() {
+        let mut scored: Vec<(i32, Row)> = rows.into_iter().filter_map(|r| Some((score(query, &r.label)?, r))).collect();
+        scored.sort_by_key(|(s, r)| (!r.ok, -s));
+        rows = scored.into_iter().map(|(_, r)| r).collect();
+    }
+    rows
+}
+
+/// A check mark, drawn so it does not hang on the font having one.
+fn check_mark(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    let pts = [center + egui::vec2(-4.5, 0.0), center + egui::vec2(-1.5, 3.5), center + egui::vec2(4.5, -3.5)];
+    painter.line(pts.to_vec(), egui::Stroke::new(1.6, color));
+}
+
 /// Draws the palette. Returns what was picked, and whether it is to close.
 pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Option<Pick>, bool) {
     let id = egui::Id::new("palette");
     let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0));
     let mut pick = None;
+    // The label of the row picked, to count it.
+    let mut picked: Option<String> = None;
     let mut close = false;
     let resp = egui::Modal::new(id).area(area).show(ctx, |ui| {
         ui.set_width(560.0);
-        let (down, up, enter, escape, tab) = ui.input_mut(|i| {
+        let empty = palette.query.is_empty();
+        let (down, up, enter, escape, tab, back) = ui.input_mut(|i| {
             (
                 i.consume_key(NONE, Key::ArrowDown),
                 i.consume_key(NONE, Key::ArrowUp),
                 i.consume_key(NONE, Key::Enter),
                 i.consume_key(NONE, Key::Escape),
                 i.consume_key(NONE, Key::Tab),
+                empty && palette.step.is_some() && i.consume_key(NONE, Key::Backspace),
             )
         });
+        let mut snap = false;
+        if back {
+            palette.step = None;
+            palette.apps = None;
+            palette.cursor = 0;
+            snap = true;
+        }
+        let hint = match palette.step {
+            Some(step) => format!("{}: type to narrow, Backspace to go back", step.title()),
+            None => "Type a command, or / or ~ for a folder".to_string(),
+        };
         let edit_id = egui::Id::new("palette-query");
         let mut edit = ui.add(
             egui::TextEdit::singleline(&mut palette.query)
                 .id(edit_id)
-                .hint_text("Type a command, or / or ~ for a folder")
+                .hint_text(hint)
                 .desired_width(f32::INFINITY),
         );
         edit.request_focus();
         // New contents, not the keys, moved the marking: it is put in place, not glided.
-        let mut snap = edit.changed();
+        snap |= edit.changed();
         if edit.changed() {
             palette.cursor = 0;
         }
-        let folders = is_folder_query(palette.query.trim());
-        let rows: Vec<Row> = if folders {
+        let folders = palette.step.is_none() && is_folder_query(palette.query.trim());
+        let rows: Vec<Row> = if let Some(step) = palette.step {
+            step_rows(step, &palette.query, state, palette.apps.as_deref())
+        } else if folders {
             folder_rows(&palette.query, state, &mut palette.children)
         } else {
-            matches(&palette.query, state)
+            let uses = uses::get();
+            matches(&palette.query, state, &uses)
                 .into_iter()
                 .map(|(c, ok)| Row {
                     label: c.label.to_string(),
                     right: if ok { c.keys } else { c.when.why_not() }.to_string(),
                     ok,
                     pick: Pick::Fire(c.fire.clone()),
+                    check: state.checked(c.check),
                 })
                 .collect()
         };
+        // Room at the left for the check marks, when the list has any.
+        let gutter = if rows.iter().any(|r| r.check.is_some()) { 20.0 } else { 0.0 };
         let runnable = rows.iter().filter(|r| r.ok).count();
         let moved = down || up;
         if runnable > 0 {
@@ -375,7 +649,13 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
         egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
             let mut glider = crate::browser::Glider::begin(ui);
             if rows.is_empty() {
-                let none = if folders { "No folder by that name" } else { "No command by that name" };
+                let none = if folders {
+                    "No folder by that name"
+                } else if palette.step.is_some() {
+                    "Nothing by that name"
+                } else {
+                    "No command by that name"
+                };
                 ui.label(egui::RichText::new(none).color(text.gamma_multiply(0.5)));
             }
             for (i, row) in rows.iter().enumerate() {
@@ -394,20 +674,43 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
                 }
                 let ink = if current { ui.visuals().selection.stroke.color } else if row.ok { text } else { text.gamma_multiply(0.4) };
                 let right_w = ui.painter().layout_no_wrap(row.right.clone(), font.clone(), ink).size().x;
-                let label = crate::text::elide_start(ui, &row.label, (rect.width() - right_w - 32.0).max(40.0));
-                ui.painter().text(rect.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), ink);
+                let label = crate::text::elide_start(ui, &row.label, (rect.width() - right_w - 32.0 - gutter).max(40.0));
+                if row.check == Some(true) {
+                    check_mark(ui.painter(), rect.left_center() + egui::vec2(8.0 + gutter * 0.5, 0.0), ink);
+                }
+                ui.painter().text(rect.left_center() + egui::vec2(8.0 + gutter, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), ink);
                 ui.painter().text(rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, &row.right, font.clone(), ink.gamma_multiply(if row.ok { 0.6 } else { 1.0 }));
                 if resp.clicked() {
                     pick = Some(row.pick.clone());
+                    picked = Some(row.label.clone());
                 }
             }
             let fill = ui.visuals().selection.bg_fill;
             glider.finish(ui, egui::Id::new("palette-glide"), crate::browser::animations(ui.ctx()), snap, 4.0, fill);
         });
         if enter {
-            pick = rows.get(palette.cursor).filter(|r| r.ok).map(|r| r.pick.clone());
+            if let Some(r) = rows.get(palette.cursor).filter(|r| r.ok) {
+                pick = Some(r.pick.clone());
+                picked = Some(r.label.clone());
+            }
         }
-        if escape || pick.is_some() {
+        // A command picked from the first list is counted; one that opens a second list opens
+        // it here, the palette staying.
+        if palette.step.is_none() {
+            if let (Some(Pick::Fire(fire)), Some(label)) = (&pick, &picked) {
+                uses::count(label);
+                if let Fire::Step(step) = fire {
+                    palette.step = Some(*step);
+                    palette.query.clear();
+                    palette.cursor = 0;
+                    pick = None;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        // A column is ticked where it is, the list staying open for the next.
+        let keep_open = matches!(pick, Some(Pick::Column(_)));
+        if escape || (pick.is_some() && !keep_open) {
             edit.surrender_focus();
             close = true;
         }
@@ -443,8 +746,8 @@ pub fn press(fire: Fire, raw: &mut egui::RawInput, ctx: &egui::Context) -> Optio
             ctx.data_mut(|d| d.insert_temp(egui::Id::new(crate::browser::COPY_PATH_KEY), true));
             return None;
         }
-        // Done by main.rs as it is chosen.
-        Fire::Split(_) => return None,
+        // Done by main.rs, or the palette itself, as it is chosen.
+        Fire::Split(_) | Fire::Step(_) | Fire::Menu(_) => return None,
     };
     raw.events.push(event);
     None
@@ -460,11 +763,31 @@ mod tests {
     use super::*;
 
     fn state() -> State {
-        State { marked: 0, clipboard: false, panes: 1, undo: false, redo: false, places: Vec::new() }
+        State {
+            marked: 0,
+            clipboard: false,
+            panes: 1,
+            undo: false,
+            redo: false,
+            places: Vec::new(),
+            files: false,
+            archive: false,
+            trashed: false,
+            closed: Vec::new(),
+            hidden: false,
+            preview: false,
+            sidebar: true,
+            grid: false,
+            sorts: Vec::new(),
+            sort: crate::model::SortSpec::default(),
+            sections: Vec::new(),
+            kind: None,
+            shown: Vec::new(),
+        }
     }
 
     fn first(query: &str) -> &'static str {
-        matches(query, &state()).first().map(|(c, _)| c.label).unwrap_or("")
+        matches(query, &state(), &Default::default()).first().map(|(c, _)| c.label).unwrap_or("")
     }
 
     #[test]
@@ -480,7 +803,7 @@ mod tests {
 
     #[test]
     fn what_cannot_run_comes_last() {
-        let found = matches("", &state());
+        let found = matches("", &state(), &Default::default());
         let first_off = found.iter().position(|(_, ok)| !ok).unwrap();
         assert!(found[first_off..].iter().all(|(_, ok)| !ok));
         // One pane: closing it cannot run, splitting can.
@@ -488,7 +811,7 @@ mod tests {
         assert!(found.iter().any(|(c, ok)| c.label == "Split side by side" && *ok));
         // Several: splitting still can.
         let several = State { panes: 3, ..state() };
-        assert!(matches("split", &several).iter().all(|(_, ok)| *ok));
+        assert!(matches("split", &several, &Default::default()).iter().all(|(_, ok)| *ok));
     }
 
     #[test]
@@ -514,5 +837,34 @@ mod tests {
         assert!(names(folder_rows("/sha", &state, &mut None)).contains(&"/usr/share".to_string()));
         assert!(is_folder_query("~/x") && is_folder_query("/x") && !is_folder_query("x"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_most_used_come_first() {
+        let mut uses = std::collections::HashMap::new();
+        uses.insert("Reload".to_string(), 3);
+        // Nothing typed: the one used most first.
+        assert_eq!(matches("", &state(), &uses)[0].0.label, "Reload");
+        // Typed: a small lift, not above a clearly better match.
+        uses.insert("Show or hide the sidebar".to_string(), 50);
+        assert_eq!(matches("spl", &state(), &uses)[0].0.label, "Split side by side");
+    }
+
+    #[test]
+    fn second_lists() {
+        use crate::model::SortKey;
+        let st = State {
+            sorts: vec![("Name", SortKey::Name), ("Size", SortKey::Size), ("Modified", SortKey::Modified)],
+            closed: vec![std::path::PathBuf::from("/tmp")],
+            ..state()
+        };
+        let rows = step_rows(Step::SortBy, "", &st, None);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].check, Some(true));
+        assert_eq!(step_rows(Step::SortBy, "mod", &st, None)[0].label, "Modified");
+        // Open with always offers the full list at the end.
+        assert_eq!(step_rows(Step::OpenWith, "", &st, Some(&[])).last().unwrap().label, "Other application...");
+        assert_eq!(step_rows(Step::ClosedTabs, "", &st, None)[0].label, "/tmp");
+        assert_eq!(step_rows(Step::CompressTo, "zip", &st, None)[0].label, "zip");
     }
 }

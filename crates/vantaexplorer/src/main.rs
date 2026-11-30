@@ -21,6 +21,7 @@ mod docs;
 mod drives;
 mod editor;
 mod fileops;
+mod filter;
 mod glyph;
 mod hdrmon;
 mod icons;
@@ -208,7 +209,7 @@ fn main() -> Result<()> {
     icons.set_outline_folders(prefs.outline_folders);
     fileops::set_keep_dates(prefs.keep_dates);
     model::set_folders_first(prefs.folders_first);
-    columns::set_fill_sizes(prefs.folder_sizes || prefs.columns.contains(&columns::Column::Usage), prefs.folder_sizes);
+    columns::update_fill(prefs.folder_sizes, &prefs.columns);
     office::set_number_locale(&prefs.number_locale);
     let mut app = App {
         probe,
@@ -824,7 +825,7 @@ impl ApplicationHandler for App {
                 // A sheet on screen is read again with the new separators.
                 self.ops_state.refresh_preview = true;
             }
-            columns::set_fill_sizes(s.folder_sizes || s.columns.contains(&columns::Column::Usage), s.folder_sizes);
+            columns::update_fill(s.folder_sizes, &s.columns);
             if model::set_folders_first(s.folders_first) {
                 for tab in self.ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
                     tab.listing.apply_sort();
@@ -1587,6 +1588,19 @@ fn draw(
                     }
                 }
             }
+            browser::Action::NewWindow(folder) => {
+                // A window of its own on the folder, as `vantaexplorer <folder>` opens one.
+                let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(&folder).spawn());
+                match started {
+                    // Waited for on the side, so it does not linger as a zombie once closed.
+                    Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+                    Err(e) => {
+                        let msg = format!("Could not open a new window: {e}");
+                        log::error!("{msg}");
+                        app_ops.toast = Some((msg, std::time::Instant::now()));
+                    }
+                }
+            }
             browser::Action::CalculateDirSize(path) => {
                 dir_size.start(path);
             }
@@ -2173,7 +2187,49 @@ fn app_ui(
     }
     help::show(root.ctx(), theme, &settings.date_format);
     if let Some(p) = app_ops.palette.as_mut() {
+        let (preview_open, sidebar_shown) = (ws.preview_open, !ws.sidebar_hidden);
+        let grid = ws.active_pane().zoom >= panes::GRID_THRESHOLD;
+        let hidden = ws.active_pane().show_hidden;
+        let closed: Vec<std::path::PathBuf> = ws.active_pane().closed_tabs.iter().rev().filter(|p| p.is_dir()).cloned().collect();
+        let tab = ws.active_pane().tab_ref();
+        let marked = browser::selected_entries(tab);
+        let in_trash = fileops::in_trash(tab.path());
+        // The folder "Add to the sidebar" adds: the one marked, or this one.
+        let folder = match marked.as_slice() {
+            [(p, true)] => p.clone(),
+            _ => tab.path().to_path_buf(),
+        };
+        let sorts = {
+            use model::SortKey;
+            let mut sorts = vec![("Name", SortKey::Name)];
+            for c in columns::for_folder(&colstate::shown(&settings.columns), tab.path(), &colstate::order()) {
+                let key = match c {
+                    columns::Column::Size => SortKey::Size,
+                    columns::Column::Modified => SortKey::Modified,
+                    c if c.sortable() && c != columns::Column::Usage => SortKey::Extra(c),
+                    _ => continue,
+                };
+                sorts.push((c.title(), key));
+            }
+            sorts
+        };
         let state = palette::State {
+            files: !marked.is_empty() && !in_trash && marked.iter().all(|(_, d)| !d),
+            archive: !in_trash && matches!(marked.as_slice(), [(p, false)] if fileops::is_archive(p)),
+            trashed: in_trash && !marked.is_empty(),
+            closed,
+            hidden,
+            preview: preview_open,
+            sidebar: sidebar_shown,
+            grid,
+            sorts,
+            sort: tab.listing.sort,
+            sections: sidebar.targets().into_iter().map(|t| {
+                let there = t.paths.contains(&folder);
+                (t.title, t.index, there)
+            }).collect(),
+            kind: tab.kind,
+            shown: colstate::shown(&settings.columns),
             marked: ws.active_pane().tab_ref().selection.len(),
             clipboard: clipboard_filled_flag,
             panes: ws.panes.len(),
@@ -2198,6 +2254,10 @@ fn app_ui(
                 places
             },
         };
+        if p.wants_apps() {
+            let files: Vec<std::path::PathBuf> = marked.iter().map(|(p, _)| p.clone()).collect();
+            p.set_apps(apps::candidates_for(&files));
+        }
         let (pick, close) = palette::show(root.ctx(), p, &state);
         if close {
             app_ops.palette = None;
@@ -2208,17 +2268,84 @@ fn app_ui(
         }
         match pick {
             Some(palette::Pick::Fire(palette::Fire::Split(dir))) => ws.split(ws.active, dir),
+            Some(palette::Pick::Fire(palette::Fire::Menu(m))) => palette_menu(m, ws, actions_out),
             Some(palette::Pick::Fire(f)) => {
                 app_ops.palette_fire = Some(f);
                 root.ctx().request_repaint();
             }
             Some(palette::Pick::Go(path)) => ws.active_pane().tab().navigate(path),
+            Some(palette::Pick::Sort(key)) => {
+                let tab = ws.active_pane().tab();
+                let spec = &mut tab.listing.sort;
+                if spec.key == key {
+                    spec.ascending = !spec.ascending;
+                } else {
+                    spec.key = key;
+                    spec.ascending = true;
+                }
+                tab.listing.apply_sort();
+            }
+            Some(palette::Pick::Launch(app)) => {
+                for (t, _) in &marked {
+                    model::log_recent(t);
+                }
+                apps::launch_many(&app, &marked.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>());
+            }
+            Some(palette::Pick::OtherApp) => {
+                actions_out.borrow_mut().push(browser::Action::OpenWith(marked.iter().map(|(p, _)| p.clone()).collect()));
+            }
+            Some(palette::Pick::Compress(format)) => {
+                let paths: Vec<std::path::PathBuf> = marked.iter().map(|(p, _)| p.clone()).collect();
+                let parent = paths[0].parent().map(|p| p.to_path_buf()).unwrap_or_else(|| ws.active_pane().tab_ref().path().to_path_buf());
+                let mut req = fileops::Request::new(fileops::OpKind::Compress, paths, Some(parent));
+                req.format = Some(format.to_string());
+                actions_out.borrow_mut().push(browser::Action::Submit(req));
+            }
+            Some(palette::Pick::Sidebar(index)) => {
+                actions_out.borrow_mut().push(browser::Action::AddToSidebar { index, path: folder });
+            }
+            Some(palette::Pick::Kind(k)) => ws.active_pane().tab().kind = k,
+            Some(palette::Pick::Column(c)) => {
+                let mut shown = colstate::shown(&settings.columns);
+                if shown.contains(&c) {
+                    shown.retain(|x| *x != c);
+                } else {
+                    shown.push(c);
+                }
+                colstate::set_shown(&settings.columns, Some(&shown));
+                columns::update_fill(settings.folder_sizes, &settings.columns);
+            }
+            Some(palette::Pick::Reopen(path)) => {
+                let pane = ws.active_pane();
+                if let Some(i) = pane.closed_tabs.iter().rposition(|p| *p == path) {
+                    pane.closed_tabs.remove(i);
+                }
+                pane.open_tab(path);
+            }
             None => {}
         }
     }
     if let Some(c) = chooser.as_mut() {
         c.show_replace(root.ctx(), theme);
     }
+}
+
+/// The right-click menu's actions picked in the palette, on what is marked in the pane you are in.
+fn palette_menu(m: palette::Menu, ws: &mut panes::Workspace, actions: &std::cell::RefCell<Vec<browser::Action>>) {
+    let tab = ws.active_pane().tab();
+    let paths = browser::selected_paths(tab);
+    let action = match m {
+        palette::Menu::ExtractHere | palette::Menu::ExtractToFolder => {
+            let Some(archive) = paths.first().cloned() else { return };
+            let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| tab.path().to_path_buf());
+            let dest = if m == palette::Menu::ExtractHere { parent } else { parent.join(fileops::extract_dir_name(&archive)) };
+            browser::Action::Submit(fileops::Request::new(fileops::OpKind::Extract, vec![archive], Some(dest)))
+        }
+        palette::Menu::NewFile => browser::create_here(tab, false),
+        palette::Menu::Restore => browser::Action::Restore(paths),
+        palette::Menu::EmptyTrash => browser::Action::EmptyTrash,
+    };
+    actions.borrow_mut().push(action);
 }
 
 /// Returns true when the preview toggle was clicked. The toggle lives here because the
@@ -2280,7 +2407,7 @@ fn status_bar(
             if settled { "" } else { "..." }
         ));
     } else {
-        let visible = tab.listing.entries.iter().filter(|e| browser::entry_visible(e, pane.show_hidden, "", chooser)).count();
+        let visible = tab.listing.entries.iter().filter(|e| browser::entry_visible(e, pane.show_hidden, "", None, chooser)).count();
         ui.label(format!("{visible} items"));
     }
 

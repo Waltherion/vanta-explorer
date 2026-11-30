@@ -36,6 +36,24 @@ pub enum Column {
 }
 
 impl Column {
+    /// The ones that can be ticked, in the order the titles' menu lists them.
+    pub const OPTIONAL: [Column; 14] = [
+        Column::Type,
+        Column::Extension,
+        Column::Created,
+        Column::Accessed,
+        Column::Permissions,
+        Column::Owner,
+        Column::Group,
+        Column::Target,
+        Column::Items,
+        Column::Dimensions,
+        Column::Duration,
+        Column::Pages,
+        Column::Git,
+        Column::Usage,
+    ];
+
     /// The column a setting names (`"type"`, `"permissions"` ...). The trash's own are not
     /// set: the trash shows them by itself.
     pub fn parse(id: &str) -> Option<Self> {
@@ -274,6 +292,12 @@ static SHOW_FOLDER_SIZES: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 pub fn set_fill_sizes(fill: bool, show: bool) {
     FILL_SIZES.store(fill, std::sync::atomic::Ordering::Relaxed);
     SHOW_FOLDER_SIZES.store(show, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `set_fill_sizes` for the `folderSizes` setting and the columns shown (`colstate::shown`).
+pub fn update_fill(folder_sizes: bool, setting: &[Column]) {
+    let usage = crate::colstate::shown(setting).contains(&Column::Usage);
+    set_fill_sizes(folder_sizes || usage, folder_sizes);
 }
 
 /// A listing just read: the folder sizes already known go in before it is drawn, so sorting by

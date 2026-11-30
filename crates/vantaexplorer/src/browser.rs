@@ -49,6 +49,8 @@ pub enum Action {
     Activate(Vec<PathBuf>),
     /// Put this folder in sidebar section `index` (see `sidebar::Sidebar::targets`).
     AddToSidebar { index: usize, path: PathBuf },
+    /// A tab dragged out of the window: its folder in a window of its own.
+    NewWindow(PathBuf),
 }
 #[derive(Clone, Default)]
 pub struct DragPayload { 
@@ -605,8 +607,14 @@ fn folder_view_menu(ui: &mut egui::Ui, folder: &std::path::Path, view: &View) {
 
 /// Whether an entry is listed: not hidden (unless asked for), matching what is typed, and let
 /// through by the chooser's filter when there is one. `typed` is already lower case.
-pub fn entry_visible(e: &crate::model::Entry, show_hidden: bool, typed: &str, chooser: Option<&crate::chooser::State>) -> bool {
-    (show_hidden || !e.hidden) && (typed.is_empty() || e.name.to_lowercase().contains(typed)) && chooser.is_none_or(|c| c.passes(&e.name, e.is_dir))
+/// Whether `e` is listed: hidden ones only when shown, names matching what is typed (as it is,
+/// or by the letters beginning its words, `filter::rank`), of the kind picked, and what the
+/// chooser lets through.
+pub fn entry_visible(e: &crate::model::Entry, show_hidden: bool, typed: &str, kind: Option<crate::filter::Kind>, chooser: Option<&crate::chooser::State>) -> bool {
+    (show_hidden || !e.hidden)
+        && kind.is_none_or(|k| k.holds(e))
+        && crate::filter::rank(&e.name, typed).is_some()
+        && chooser.is_none_or(|c| c.passes(&e.name, e.is_dir))
 }
 
 pub struct Theme {
@@ -839,6 +847,113 @@ pub fn show_workspace(
             PaneAction::Close(i) => ws.close(i),
         }
     }
+    tab_drag(ui, ws, view);
+}
+
+/// A tab being dragged: which, from which pane, and what it says.
+#[derive(Clone, Default)]
+struct TabDrag {
+    pane: usize,
+    tab: usize,
+    title: String,
+}
+const TAB_DRAG: &str = "vx-tab-drag";
+/// Each pane's tab strip and its tabs' places, as drawn last (`None` while one grows or shrinks).
+const TAB_STRIP: &str = "vx-tab-strip";
+
+/// How far into a pane, as a share of its width or height, a tab dropped splits it there
+/// instead of joining its tabs.
+const TAB_EDGE: f32 = 0.25;
+
+/// Where a tab dropped at `p` goes, and the rectangle that shows it. Outside the window: a
+/// window of its own. On a strip: among its tabs. In a pane: near an edge, a new pane there;
+/// otherwise the last of its tabs. Elsewhere (the sidebar, the status bar): nowhere.
+fn tab_target(ctx: &egui::Context, ws: &Workspace, p: egui::Pos2) -> Option<(crate::panes::TabDrop, egui::Rect)> {
+    use crate::panes::TabDrop;
+    if !ctx.content_rect().contains(p) {
+        return Some((TabDrop::Window, egui::Rect::NOTHING));
+    }
+    for &(idx, r) in &ws.pane_boxes {
+        if idx >= ws.panes.len() || !r.contains(p) {
+            continue;
+        }
+        let strip: Option<(egui::Rect, Option<Vec<egui::Rect>>)> = ctx.data(|d| d.get_temp(egui::Id::new((TAB_STRIP, idx))));
+        if let Some((strip, rects)) = strip.filter(|(s, _)| s.contains(p)) {
+            let rects = rects?;
+            let at = rects.iter().filter(|t| t.center().x < p.x).count();
+            let x = match rects.get(at) {
+                Some(t) => t.left() - 2.0,
+                None => rects.last().map_or(strip.left(), |t| t.right() + 2.0),
+            };
+            let mark = egui::Rect::from_x_y_ranges(x - 1.5..=x + 1.5, strip.y_range());
+            return Some((TabDrop::Strip(idx, at), mark));
+        }
+        let fx = (p.x - r.min.x) / r.width().max(1.0);
+        let fy = (p.y - r.min.y) / r.height().max(1.0);
+        let edges = [(fx, SplitDir::Horizontal, true), (1.0 - fx, SplitDir::Horizontal, false), (fy, SplitDir::Vertical, true), (1.0 - fy, SplitDir::Vertical, false)];
+        let (near, dir, before) = edges.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
+        if near < TAB_EDGE {
+            let half = match (dir, before) {
+                (SplitDir::Horizontal, true) => egui::Rect::from_min_max(r.min, egui::pos2(r.center().x, r.max.y)),
+                (SplitDir::Horizontal, false) => egui::Rect::from_min_max(egui::pos2(r.center().x, r.min.y), r.max),
+                (SplitDir::Vertical, true) => egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.center().y)),
+                (SplitDir::Vertical, false) => egui::Rect::from_min_max(egui::pos2(r.min.x, r.center().y), r.max),
+            };
+            return Some((TabDrop::Split(idx, dir, before), half));
+        }
+        let last = ws.panes[idx].tabs.len();
+        return Some((TabDrop::Strip(idx, last), r));
+    }
+    None
+}
+
+/// Follows a dragged tab: shows where it would go, and moves it there when it is let go (a
+/// copy with Ctrl held). Out of the window it opens in a window of its own.
+fn tab_drag(ui: &egui::Ui, ws: &mut Workspace, view: &View) {
+    let ctx = ui.ctx();
+    let id = egui::Id::new(TAB_DRAG);
+    let Some(drag) = ctx.data(|d| d.get_temp::<TabDrag>(id)) else { return };
+    let (pos, down, ctrl) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.modifiers.ctrl));
+    let target = pos.and_then(|p| tab_target(ctx, ws, p));
+    if !down {
+        ctx.data_mut(|d| d.remove_temp::<TabDrag>(id));
+        if let Some((to, _)) = target {
+            if let Some(folder) = ws.drop_tab(drag.pane, drag.tab, to, ctrl) {
+                view.actions.borrow_mut().push(Action::NewWindow(folder));
+            }
+        }
+        return;
+    }
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tab-drag-layer")));
+    let accent = view.theme.accent;
+    let outside = matches!(target, Some((crate::panes::TabDrop::Window, _)));
+    match &target {
+        Some((crate::panes::TabDrop::Strip(..), mark)) if mark.width() < 10.0 => {
+            painter.rect_filled(*mark, 1.5, accent);
+        }
+        Some((crate::panes::TabDrop::Window, _)) | None => {}
+        Some((_, area)) => {
+            painter.rect_filled(*area, 6.0, accent.gamma_multiply(0.14));
+            painter.rect_stroke(*area, 6.0, egui::Stroke::new(1.5, accent.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+        }
+    }
+    // The tab itself follows the pointer; past the window's edge it stays at the edge and
+    // says where it is going.
+    if let Some(p) = pos {
+        let screen = ctx.content_rect();
+        let label = if outside { format!("{}  \u{2192} new window", drag.title) } else { drag.title.clone() };
+        let label = if ctrl && !outside { format!("{label}  (copy)") } else { label };
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let galley = painter.layout_no_wrap(label, font, view.theme.text);
+        let size = galley.size() + egui::vec2(16.0, 8.0);
+        let at = (p + egui::vec2(12.0, 10.0)).clamp(screen.min, (screen.max - size).max(screen.min));
+        let rect = egui::Rect::from_min_size(at, size);
+        painter.rect_filled(rect, 5.0, ui.visuals().window_fill.gamma_multiply(0.95));
+        painter.rect_stroke(rect, 5.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        painter.galley(rect.min + egui::vec2(8.0, 4.0), galley, view.theme.text);
+    }
+    ctx.request_repaint();
 }
 
 enum PaneAction {
@@ -968,6 +1083,7 @@ fn show_pane(
         };
         let mut moving = ghost.is_some();
         let tab_count = pane.tabs.len();
+        let mut tab_rects: Vec<egui::Rect> = Vec::new();
         for (i, tab) in pane.tabs.iter_mut().enumerate() {
             if ghost.as_ref().is_some_and(|g| g.0 == i) {
                 draw_ghost(ui);
@@ -979,12 +1095,25 @@ fn show_pane(
             } else {
                 moving = true;
             }
-            let resp = partial_tab(ui, selected, &tab.title(), shown);
+            // A tab is dragged to move it: along the strip, to another pane, to a pane's edge
+            // to split it, or out of the window (`tab_drag`).
+            let resp = partial_tab(ui, selected, &tab.title(), shown).interact(egui::Sense::drag());
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(TAB_DRAG), TabDrag { pane: idx, tab: i, title: tab.title() }));
+            }
+            if shown >= 1.0 {
+                tab_rects.push(resp.rect);
+            }
             if resp.clicked() {
                 select_tab = Some(i);
             }
-            if resp.middle_clicked() && tab_count > 1 {
-                close_tab = Some(i);
+            // As Ctrl+W: the last tab closes the pane (when there is another).
+            if resp.middle_clicked() {
+                if tab_count > 1 {
+                    close_tab = Some(i);
+                } else {
+                    action = Some(PaneAction::Close(idx));
+                }
             }
         }
         if ghost.as_ref().is_some_and(|g| g.0 >= pane.tabs.len()) {
@@ -993,6 +1122,11 @@ fn show_pane(
         if moving {
             ui.ctx().request_repaint();
         }
+        // Where the tabs are, for a dragged one to be dropped among them. Only while they
+        // stand still: one growing or shrinking has no place yet.
+        let strip = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), ui.min_rect().y_range());
+        let rects = if moving { None } else { Some(tab_rects) };
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new((TAB_STRIP, idx)), (strip, rects)));
         if ui.button("+").on_hover_text("New tab").clicked() {
             let path = pane.tab_ref().path().to_path_buf();
             pane.open_tab(path);
@@ -1388,6 +1522,7 @@ fn show_pane(
                 egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
                     tab.typeahead.clear();
                     tab.search_open = false;
+                    tab.kind = None;
                 }
                 // Backspace does double duty: erase from the filter while there is one, and
                 // go back a step when there is not, as in Dolphin and Windows Explorer (the
@@ -1412,13 +1547,14 @@ fn show_pane(
         pane.tab().reload();
     }
 
-    if !pane.tab_ref().typeahead.is_empty() || pane.tab_ref().search_open {
+    if !pane.tab_ref().typeahead.is_empty() || pane.tab_ref().search_open || pane.tab_ref().kind.is_some() {
         let mut toggled: Option<bool> = None;
-        ui.horizontal(|ui| {
+        let mut kind_picked: Option<Option<crate::filter::Kind>> = None;
+        ui.horizontal_wrapped(|ui| {
             let what = if pane.tab_ref().recursive { "Search:" } else { "Filter:" };
             ui.label(egui::RichText::new(what).color(theme.text.gamma_multiply(0.6)));
             if pane.tab_ref().typeahead.is_empty() {
-                ui.label(egui::RichText::new("type to search, Esc to close").color(theme.text.gamma_multiply(0.4)));
+                ui.label(egui::RichText::new("type to narrow, Esc to close").color(theme.text.gamma_multiply(0.4)));
             }
             ui.label(egui::RichText::new(&pane.tab_ref().typeahead).strong());
             let mut recursive = pane.tab_ref().recursive;
@@ -1429,7 +1565,21 @@ fn show_pane(
             {
                 toggled = Some(recursive);
             }
+            ui.separator();
+            // Narrowed to one kind of file; the one picked again lets everything through.
+            let now = pane.tab_ref().kind;
+            if ui.selectable_label(now.is_none(), "All").clicked() {
+                kind_picked = Some(None);
+            }
+            for k in crate::filter::Kind::ALL {
+                if ui.selectable_label(now == Some(k), k.title()).clicked() {
+                    kind_picked = Some(if now == Some(k) { None } else { Some(k) });
+                }
+            }
         });
+        if let Some(k) = kind_picked {
+            pane.tab().kind = k;
+        }
         if let Some(recursive) = toggled {
             let tab = pane.tab();
             tab.recursive = recursive;
@@ -1449,6 +1599,37 @@ fn show_pane(
     }
 
     action
+}
+
+/// The titles' right-click menu: a tick for each column that can be shown. What is ticked is
+/// kept (`colstate::set_shown`) until the `columns` setting is changed.
+fn column_menu(ui: &mut egui::Ui, settings: &crate::settings::Settings) {
+    let setting = &settings.columns;
+    let mut shown = crate::colstate::shown(setting);
+    let mut changed = false;
+    for c in crate::columns::Column::OPTIONAL {
+        let mut on = shown.contains(&c);
+        if ui.checkbox(&mut on, c.title()).changed() {
+            if on {
+                shown.push(c);
+            } else {
+                shown.retain(|x| *x != c);
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        crate::colstate::set_shown(setting, Some(&shown));
+        crate::columns::update_fill(settings.folder_sizes, setting);
+    }
+    if crate::colstate::ticked(setting) {
+        ui.separator();
+        if ui.button("As in the settings").on_hover_text("The columns set in explorer.local.jsonc").clicked() {
+            crate::colstate::set_shown(setting, None);
+            crate::columns::update_fill(settings.folder_sizes, setting);
+            ui.close();
+        }
+    }
 }
 
 /// One source of truth for column x-positions, used by header and rows alike so they can
@@ -2381,11 +2562,11 @@ fn select_range_to(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
 /// Selected entries as absolute paths, in listing order.
 /// The selected entries in the order listed, each with whether it is a folder, for renaming
 /// them together.
-fn selected_entries(tab: &crate::panes::Tab) -> Vec<(std::path::PathBuf, bool)> {
+pub fn selected_entries(tab: &crate::panes::Tab) -> Vec<(std::path::PathBuf, bool)> {
     tab.listing.entries.iter().filter(|e| tab.selection.contains(&e.name)).map(|e| (e.path.clone(), e.is_dir)).collect()
 }
 
-fn selected_paths(tab: &crate::panes::Tab) -> Vec<std::path::PathBuf> {
+pub fn selected_paths(tab: &crate::panes::Tab) -> Vec<std::path::PathBuf> {
     tab.listing
         .entries
         .iter()
@@ -2397,6 +2578,12 @@ fn selected_paths(tab: &crate::panes::Tab) -> Vec<std::path::PathBuf> {
 /// A new folder (or empty file) in the tab's folder, selected and straight into rename, recorded
 /// so Ctrl+Z trashes it again.
 fn create_in_place(tab: &mut crate::panes::Tab, view: &View, folder: bool) {
+    view.actions.borrow_mut().push(create_here(tab, folder));
+}
+
+/// Makes a new folder or file in the tab's folder and starts renaming it (the menu's New
+/// Folder and New File, the palette's New file). Returns what records it, or says why not.
+pub fn create_here(tab: &mut crate::panes::Tab, folder: bool) -> Action {
     let here = tab.path().to_path_buf();
     let result = if folder {
         crate::fileops::new_folder(&here).map_err(|e| format!("new folder: {e}"))
@@ -2411,11 +2598,11 @@ fn create_in_place(tab: &mut crate::panes::Tab, view: &View, folder: bool) {
             tab.selection.insert(name.clone());
             tab.select_anchor = Some(name.clone());
             tab.renaming = Some((name.clone(), name));
-            view.actions.borrow_mut().push(Action::RecordCreated(path));
+            Action::RecordCreated(path)
         }
         Err(e) => {
             log::error!("{e}");
-            view.actions.borrow_mut().push(Action::Toast(e));
+            Action::Toast(e)
         }
     }
 }
@@ -3145,7 +3332,7 @@ fn show_rows_view(
     let mut resort: Option<SortKey> = None;
     // The columns after Name: Size, Modified, the trash's own in the trash, the ones set, in the
     // order they were dragged into.
-    let columns = crate::columns::for_folder(&settings.columns, &tab.listing.path, &crate::colstate::order());
+    let columns = crate::columns::for_folder(&crate::colstate::shown(&settings.columns), &tab.listing.path, &crate::colstate::order());
     // Folders added up, for the Size column (`folderSizes`) or the Usage bars: what is known
     // goes into the listing, sorted again when that moves anything.
     let usage = columns.contains(&crate::columns::Column::Usage);
@@ -3219,9 +3406,12 @@ fn show_rows_view(
             let align = if c.right_aligned() { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER };
             titles.push((rect, c.title(), key, align, Some(c)));
         }
+        // Right-click on the titles, or beside them: which columns to show.
+        ui.interact(ui.clip_rect(), ui.id().with(("hdr-bg", pane_idx)), egui::Sense::click()).context_menu(|ui| column_menu(ui, settings));
         for (rect, label, key, align, column) in titles {
             let sense = if column.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() };
             let resp = ui.interact(rect, ui.id().with(("hdr", pane_idx, label)), sense);
+            resp.context_menu(|ui| column_menu(ui, settings));
             if resp.hovered() && moving.is_none() && key.is_some() {
                 ui.painter().rect_filled(rect, 2.0, theme.accent.gamma_multiply(0.18));
             }
@@ -3355,12 +3545,13 @@ fn show_rows_view(
 
     // Visible = filtered view; indices map into listing.entries.
     let filter = tab.typeahead.to_lowercase();
+    let kind = tab.kind;
     let visible: Vec<usize> = tab
         .listing
         .entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| entry_visible(e, show_hidden, &filter, view.chooser))
+        .filter(|(_, e)| entry_visible(e, show_hidden, &filter, kind, view.chooser))
         .map(|(i, _)| i)
         .collect();
 
@@ -3463,7 +3654,7 @@ fn show_rows_view(
     let mut motion = ListMotion::new(
         ui.ctx(),
         tab,
-        |e| entry_visible(e, show_hidden, &filter, view.chooser),
+        |e| entry_visible(e, show_hidden, &filter, kind, view.chooser),
         egui::vec2(0.0, row_h + ui.spacing().item_spacing.y),
         1,
         settings.animations,
@@ -3922,12 +4113,13 @@ fn show_grid(
     }
 
     let filter = tab.typeahead.to_lowercase();
+    let kind = tab.kind;
     let visible: Vec<usize> = tab
         .listing
         .entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| entry_visible(e, show_hidden, &filter, view.chooser))
+        .filter(|(_, e)| entry_visible(e, show_hidden, &filter, kind, view.chooser))
         .map(|(i, _)| i)
         .collect();
 
@@ -4008,7 +4200,7 @@ fn show_grid(
     let mut motion = ListMotion::new(
         ui.ctx(),
         tab,
-        |e| entry_visible(e, show_hidden, &filter, view.chooser),
+        |e| entry_visible(e, show_hidden, &filter, kind, view.chooser),
         egui::vec2(cell_w + spacing.x, cell_h + spacing.y),
         cols,
         view.settings.animations,

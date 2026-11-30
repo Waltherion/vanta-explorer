@@ -680,7 +680,8 @@ read a Microsoft calendar.
   // (where a link points). Read from the files in the background as they come into view:
   // "items" (in a folder), "dimensions" (images and video), "duration" (video and audio),
   // "pages" (PDF), "git" (the file's state in its repository). "usage": a bar for each entry's
-  // share of the folder, with folderSizes below. Drag a title to move its column; when the
+  // share of the folder, with folderSizes below. Right-click a title to tick columns on and
+  // off, kept until this setting is changed. Drag a title to move its column; when the
   // columns are wider than the pane, the list scrolls sideways (Shift and the wheel). The trash
   // shows where each item came from and when it was trashed by itself. [] for Name, Size and
   // Modified alone.

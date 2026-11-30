@@ -24,6 +24,20 @@ struct File {
     order: Vec<String>,
     #[serde(default)]
     folders: BTreeMap<PathBuf, BTreeMap<String, f32>>,
+    /// The columns ticked by right-clicking the titles, and the `columns` setting they were
+    /// ticked over: when the setting has changed since, it is the newer choice and wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shown: Option<Shown>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Shown {
+    setting: Vec<String>,
+    columns: Vec<String>,
+}
+
+fn ids(cols: &[Column]) -> Vec<String> {
+    cols.iter().map(|c| c.id().to_string()).collect()
 }
 
 #[derive(Default)]
@@ -32,6 +46,7 @@ struct State {
     loaded: bool,
     /// The order changed here, and the folders whose widths did, not yet written.
     order_touched: bool,
+    shown_touched: bool,
     touched: BTreeSet<PathBuf>,
     changed_at: Option<Instant>,
 }
@@ -71,6 +86,29 @@ pub fn set_order(order: &[Column]) {
     with(|s| {
         s.file.order = order.iter().map(|c| c.id().to_string()).collect();
         s.order_touched = true;
+        s.changed_at = Some(Instant::now());
+    });
+}
+
+/// The columns shown beyond Size and Modified: those ticked on the titles, unless `setting`
+/// (the `columns` setting) has changed since they were.
+pub fn shown(setting: &[Column]) -> Vec<Column> {
+    with(|s| match &s.file.shown {
+        Some(sh) if sh.setting == ids(setting) => sh.columns.iter().filter_map(|id| Column::parse(id)).collect(),
+        _ => setting.to_vec(),
+    })
+}
+
+/// Whether the columns shown are the ones ticked on the titles rather than the setting's.
+pub fn ticked(setting: &[Column]) -> bool {
+    with(|s| s.file.shown.as_ref().is_some_and(|sh| sh.setting == ids(setting)))
+}
+
+/// Ticked on the titles: these columns over `setting`; `None` goes back to the setting's.
+pub fn set_shown(setting: &[Column], columns: Option<&[Column]>) {
+    with(|s| {
+        s.file.shown = columns.map(|c| Shown { setting: ids(setting), columns: ids(c) });
+        s.shown_touched = true;
         s.changed_at = Some(Instant::now());
     });
 }
@@ -118,6 +156,9 @@ pub fn save() {
         let mut disk = read();
         if std::mem::take(&mut s.order_touched) {
             disk.order = s.file.order.clone();
+        }
+        if std::mem::take(&mut s.shown_touched) {
+            disk.shown = s.file.shown.clone();
         }
         for folder in std::mem::take(&mut s.touched) {
             match s.file.folders.get(&folder) {

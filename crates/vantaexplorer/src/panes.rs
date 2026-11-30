@@ -7,10 +7,22 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitDir {
     Horizontal, // side by side (vertical divider)
     Vertical,   // stacked (horizontal divider)
+}
+
+/// Where a dragged tab was dropped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TabDrop {
+    /// In pane `.0`'s tab strip, before its tab `.1` (or after the last).
+    Strip(usize, usize),
+    /// At an edge of pane `.0`: it splits there, the tab in the new pane, which comes first
+    /// (left or above) when `.2`.
+    Split(usize, SplitDir, bool),
+    /// Outside the window.
+    Window,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +66,8 @@ pub struct Tab {
     pub recursive: bool,
     /// Ctrl+F: the search bar shows, searching subfolders, before anything has been typed.
     pub search_open: bool,
+    /// Only this kind of entry is listed (the filter bar's buttons, the palette's Filter by type).
+    pub kind: Option<crate::filter::Kind>,
     /// Inline rename: (original name, edit buffer). Also used right after New Folder.
     pub renaming: Option<(String, String)>,
     /// A single click landed on the name of an already-selected file. Held for a moment
@@ -111,6 +125,7 @@ impl Tab {
             typeahead: String::new(),
             recursive: false,
             search_open: false,
+            kind: None,
             renaming: None,
             rename_armed: None,
             scroll_to: None,
@@ -195,6 +210,7 @@ impl Tab {
         // Latent bug: the filter used to survive navigation, so a new folder could open
         // looking half-empty for no visible reason.
         self.typeahead.clear();
+        self.kind = None;
         self.generation += 1;
         self.change = None;
         self.reloading = false;
@@ -374,6 +390,28 @@ impl Pane {
         self.active_tab = self.tabs.len() - 1;
     }
 
+    /// Takes tab `i` out, dragged somewhere else; it shrinks out of the strip where it stood.
+    /// The pane may be left without tabs: the caller closes it then.
+    pub fn take_tab(&mut self, i: usize) -> Tab {
+        let was_open = i == self.active_tab;
+        let t = self.tabs.remove(i);
+        if !self.tabs.is_empty() {
+            self.closing_tab = Some((i, t.title(), was_open, std::time::Instant::now()));
+        }
+        if self.active_tab > i || self.active_tab >= self.tabs.len() {
+            self.active_tab = self.active_tab.saturating_sub(1);
+        }
+        t
+    }
+
+    /// Puts `tab` in at place `at` and opens it; it grows into the strip.
+    pub fn insert_tab(&mut self, at: usize, mut tab: Tab) {
+        tab.opened_at = Some(std::time::Instant::now());
+        let at = at.min(self.tabs.len());
+        self.tabs.insert(at, tab);
+        self.active_tab = at;
+    }
+
     pub fn tab(&mut self) -> &mut Tab {
         &mut self.tabs[self.active_tab]
     }
@@ -527,6 +565,82 @@ impl Workspace {
         }
         self.active = new_idx;
         self.opening = Some((new_idx, std::time::Instant::now()));
+    }
+
+    /// Moves tab `t` of pane `from` where it was dropped, or with `copy` (Ctrl held) opens
+    /// its folder there in a new tab instead. A pane left without tabs closes. Returns the
+    /// folder to open in a new window, when it was dropped outside this one. Dragging a pane's
+    /// only tab onto itself, or the window's only tab out of it, does nothing.
+    pub fn drop_tab(&mut self, from: usize, t: usize, to: TabDrop, copy: bool) -> Option<PathBuf> {
+        if self.closing.is_some() || from >= self.panes.len() || t >= self.panes[from].tabs.len() {
+            return None;
+        }
+        let path = self.panes[from].tabs[t].path().to_path_buf();
+        let lone = self.panes[from].tabs.len() == 1;
+        let take = |ws: &mut Self| if copy { Tab::new(path.clone()) } else { ws.panes[from].take_tab(t) };
+        match to {
+            TabDrop::Window => {
+                if copy {
+                    return Some(path);
+                }
+                if lone && self.panes.len() == 1 {
+                    return None;
+                }
+                drop(take(self));
+                if self.panes[from].tabs.is_empty() {
+                    self.close_now(from);
+                }
+                Some(path)
+            }
+            TabDrop::Strip(p, at) if p == from && !copy => {
+                // Moved along its own strip: straight there, nothing shrinking or growing.
+                let pane = &mut self.panes[from];
+                let tab = pane.tabs.remove(t);
+                let at = if at > t { at - 1 } else { at }.min(pane.tabs.len());
+                pane.tabs.insert(at, tab);
+                pane.active_tab = at;
+                self.active = from;
+                None
+            }
+            TabDrop::Strip(p, at) => {
+                if p >= self.panes.len() {
+                    return None;
+                }
+                let tab = take(self);
+                self.panes[p].insert_tab(at, tab);
+                self.active = p;
+                if self.panes[from].tabs.is_empty() {
+                    self.close_now(from);
+                }
+                None
+            }
+            TabDrop::Split(p, dir, before) => {
+                if p >= self.panes.len() || (p == from && lone && !copy) {
+                    return None;
+                }
+                let tab = take(self);
+                let mut pane = Pane::new(path.clone());
+                pane.tabs = vec![tab];
+                pane.zoom = self.panes[from].zoom;
+                pane.show_hidden = self.panes[from].show_hidden;
+                let new_idx = self.panes.len();
+                self.panes.push(pane);
+                replace_leaf(&mut self.tree, p, |leaf| {
+                    let new = Node::Leaf(new_idx);
+                    let (a, b) = if before { (new, leaf) } else { (leaf, new) };
+                    Node::Split { dir, ratio: 0.5, a: Box::new(a), b: Box::new(b) }
+                });
+                self.active = new_idx;
+                // A pane grows out of the divider only as the second of its split.
+                if !before {
+                    self.opening = Some((new_idx, std::time::Instant::now()));
+                }
+                if self.panes[from].tabs.is_empty() {
+                    self.close_now(from);
+                }
+                None
+            }
+        }
     }
 
     /// Closes pane `idx` the way the keys and buttons do: it folds into the divider first
@@ -941,6 +1055,40 @@ pub fn home_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dropping_a_tab() {
+        use super::{SplitDir, TabDrop, Workspace};
+        let (a, b, c) = (std::path::PathBuf::from("/"), std::path::PathBuf::from("/tmp"), std::path::PathBuf::from("/usr"));
+        let paths = |ws: &Workspace, p: usize| ws.panes[p].tabs.iter().map(|t| t.path().to_path_buf()).collect::<Vec<_>>();
+        let mut ws = Workspace::single(a.clone());
+        ws.panes[0].open_tab(b.clone());
+        ws.panes[0].open_tab(c.clone());
+        // Along its own strip: /usr first.
+        assert_eq!(ws.drop_tab(0, 2, TabDrop::Strip(0, 0), false), None);
+        assert_eq!(paths(&ws, 0), [c.clone(), a.clone(), b.clone()]);
+        assert_eq!(ws.panes[0].active_tab, 0);
+        // To the left edge: a new pane before it, with the tab.
+        ws.drop_tab(0, 2, TabDrop::Split(0, SplitDir::Horizontal, true), false);
+        assert_eq!(ws.panes.len(), 2);
+        assert_eq!(paths(&ws, 1), [b.clone()]);
+        assert!(matches!(&ws.tree, super::Node::Split { a, .. } if matches!(**a, super::Node::Leaf(1))));
+        // Its only tab moved back: the pane closes.
+        ws.drop_tab(1, 0, TabDrop::Strip(0, 1), false);
+        assert_eq!(ws.panes.len(), 1);
+        assert_eq!(paths(&ws, 0), [c.clone(), b.clone(), a.clone()]);
+        // Out of the window: gone from here, its folder to open there; a copy stays.
+        assert_eq!(ws.drop_tab(0, 1, TabDrop::Window, false), Some(b.clone()));
+        assert_eq!(paths(&ws, 0), [c.clone(), a.clone()]);
+        assert_eq!(ws.drop_tab(0, 0, TabDrop::Window, true), Some(c.clone()));
+        assert_eq!(ws.panes[0].tabs.len(), 2);
+        // The window's only tab stays.
+        ws.panes[0].tabs.truncate(1);
+        ws.panes[0].active_tab = 0;
+        assert_eq!(ws.drop_tab(0, 0, TabDrop::Window, false), None);
+        assert_eq!(ws.drop_tab(0, 0, TabDrop::Split(0, SplitDir::Vertical, false), false), None);
+        assert_eq!(ws.panes[0].tabs.len(), 1);
+    }
+
     #[test]
     fn visual_order_is_reading_order_not_tree_order() {
         // A 2x2 grid built as a horizontal split of two vertical splits: tree order walks
