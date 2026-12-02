@@ -14,6 +14,7 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Arrows, Page Up/Down, Home/End", "Move the selection (with Shift: extend it)"),
             ("Enter", "Open"),
+            ("Ctrl+Enter", "Open the marked folder in a new tab"),
             ("Alt+Up", "Parent folder"),
             ("Right, Left (list)", "Into the marked folder, out to the parent"),
             ("Backspace, Alt+Left", "Back"),
@@ -60,6 +61,7 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+T, Ctrl+W", "New tab, close tab"),
             ("Ctrl+Shift+T", "Reopen the last closed tab"),
             ("Ctrl+Page Down, Ctrl+Page Up", "Next, previous tab"),
+            ("Ctrl+Shift+Page Up, Ctrl+Shift+Page Down", "Move the tab left, right"),
             ("Ctrl+Tab, Ctrl+Shift+Tab", "Next, previous pane"),
             ("Ctrl+arrows", "The pane that way; left of the leftmost: the sidebar"),
             ("F6", "Into the sidebar and back (there: arrows, Enter, F10, Escape)"),

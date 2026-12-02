@@ -145,6 +145,8 @@ impl Views {
         let subfolders = self.own(folder).is_some_and(|v| v.subfolders);
         self.file.folders.insert(folder.to_path_buf(), FolderView { zoom, subfolders });
         self.touch(Some(folder.to_path_buf()));
+        // Other open panes on this folder or inheriting subfolders pick up the change.
+        self.generation += 1;
     }
 
     /// Whether subfolders without a view of their own take this folder's.
@@ -352,5 +354,29 @@ mod tests {
         b.save();
         assert_eq!(read(&path).unwrap().folders.len(), 1, "a forgotten folder is removed from the file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subfolders_update_other_panes_on_zoom_change() {
+        let mut v = Views::in_memory(DEFAULT_ZOOM);
+        let parent = Path::new("/home/u/Docs");
+        let child = Path::new("/home/u/Docs/Sub");
+        let own_child = Path::new("/home/u/Docs/Own");
+        v.set(own_child, 20.0);
+        v.set(parent, 96.0);
+        v.set_subfolders(parent, true);
+        assert_eq!(v.effective(child), 96.0);
+        assert_eq!(v.effective(own_child), 20.0, "a subfolder's own view is kept");
+
+        // Another open pane showing an inheriting subfolder follows when the parent's zoom changes.
+        let mut pane_parent = Pane::new(parent.to_path_buf());
+        let mut pane_child = Pane::new(child.to_path_buf());
+        v.sync(&mut pane_parent, true);
+        v.sync(&mut pane_child, true);
+        assert_eq!(pane_child.zoom, 96.0);
+        pane_parent.zoom = 128.0;
+        v.sync(&mut pane_parent, true);
+        v.sync(&mut pane_child, true);
+        assert_eq!(pane_child.zoom, 128.0);
     }
 }

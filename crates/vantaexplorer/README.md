@@ -78,8 +78,9 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   a pure row or column of panes escalates to the root, so the new pane spans the window.
 - `F3` splits the pane you are in side by side and `Shift+F3` one above the other, and
   `Ctrl+Shift+W` closes it. `F9` hides the sidebar, as does the button in front of Back.
-- `Ctrl+T` / `Ctrl+W` for tabs, `Ctrl+PgUp` / `Ctrl+PgDn` between them, middle-click a folder
-  to open it in a new tab, `Ctrl+Tab` to cycle panes.
+- `Ctrl+T` / `Ctrl+W` for tabs, `Ctrl+PgUp` / `Ctrl+PgDn` between them, `Ctrl+Shift+PgUp` /
+  `Ctrl+Shift+PgDn` to move a tab along the strip, `Ctrl+Enter` or middle-click a folder to
+  open it in a new tab, `Ctrl+Tab` to cycle panes.
 - **Drag a tab** along the strip to move it, onto another pane to move it there, onto a
   pane's edge to split it with the tab in the new half, or out of the window to open its
   folder in a new window. Ctrl copies instead. Middle-click closes a tab, and a pane's last

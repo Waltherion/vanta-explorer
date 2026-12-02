@@ -18,6 +18,11 @@ pub enum Fire {
     Split(crate::panes::SplitDir),
     /// Opens a second list in the palette (`Step`).
     Step(Step),
+    /// Copies or moves the marked entries to another pane: straight away when there is only
+    /// one other pane, or through a second list to choose which pane when there are several.
+    Transfer { copy: bool },
+    /// Gives this folder's manually dragged column widths back to automatic or default sizing.
+    ResetColumnWidths,
     /// One of the right-click menu's actions, done by main.rs as it is picked.
     Menu(Menu),
 }
@@ -26,26 +31,44 @@ pub enum Fire {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
     SortBy,
+    SortByReverse,
     OpenWith,
     CompressTo,
     AddToSidebar,
     ClosedTabs,
     FilterType,
     Columns,
+    MoveTabTo,
+    CopyToPane,
+    MoveToPane,
+    FolderView,
 }
 
 impl Step {
     fn title(self) -> &'static str {
         match self {
             Step::SortBy => "Sort by",
+            Step::SortByReverse => "Sort by (reverse)",
             Step::OpenWith => "Open with",
             Step::CompressTo => "Compress to",
             Step::AddToSidebar => "Add to the sidebar",
             Step::ClosedTabs => "Reopen a closed tab",
             Step::FilterType => "Show only",
             Step::Columns => "Columns",
+            Step::MoveTabTo => "Move tab to",
+            Step::CopyToPane => "Copy to pane",
+            Step::MoveToPane => "Move to pane",
+            Step::FolderView => "Folder view",
         }
     }
+}
+
+/// Which per-folder view setting was picked from `Step::FolderView`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FolderViewPick {
+    Subfolders,
+    Default,
+    Forget,
 }
 
 /// The right-click menu's actions that have no key.
@@ -85,16 +108,30 @@ pub enum When {
     Clipboard,
     /// There is more than one pane.
     Panes,
+    /// This pane has more than one tab.
+    Tabs,
+    /// The active tab can leave its spot (another pane exists, or another tab in this pane).
+    MovableTab,
     Undo,
     Redo,
     /// Only files are marked, none of them in the trash.
     Files,
+    /// Exactly one folder (or archive that opens as one) is marked.
+    Folder,
     /// One archive is marked.
     Archive,
     /// A tab has been closed in this pane.
     Closed,
     /// Something in the trash is marked.
     Trashed,
+    /// Something is marked and another pane exists to copy it to.
+    CopyToPane,
+    /// Something outside the trash is marked and another pane exists to move it to.
+    MoveToPane,
+    /// Column widths in this folder can be reset back to automatic or default.
+    CustomWidths,
+    /// Per-folder views are enabled and this folder is not the trash.
+    FolderView,
 }
 
 pub struct Command {
@@ -127,6 +164,7 @@ const fn key(k: Key, m: Modifiers) -> Fire {
 
 pub const COMMANDS: &[Command] = &[
     cmd("Open", "Enter", key(Key::Enter, NONE), When::Marked),
+    cmd("Open in new tab", "Ctrl+Enter", key(Key::Enter, CTRL), When::Folder),
     cmd("Parent folder", "Alt+Up", key(Key::ArrowUp, ALT), When::Always),
     cmd("Back", "Alt+Left", key(Key::ArrowLeft, ALT), When::Always),
     cmd("Forward", "Alt+Right", key(Key::ArrowRight, ALT), When::Always),
@@ -134,12 +172,17 @@ pub const COMMANDS: &[Command] = &[
     cmd("Type a path", "Ctrl+L", key(Key::L, CTRL), When::Always),
     cmd("Reload", "F5", key(Key::F5, NONE), When::Always),
     cmd("Sort by...", "", Fire::Step(Step::SortBy), When::Always),
+    cmd("Sort by (reverse)...", "", Fire::Step(Step::SortByReverse), When::Always),
     cmd("Columns...", "", Fire::Step(Step::Columns), When::Always),
+    cmd("Reset column widths", "", Fire::ResetColumnWidths, When::CustomWidths),
     cmd("Search the subfolders too", "Ctrl+F", key(Key::F, CTRL), When::Always),
     cmd("Filter by type...", "", Fire::Step(Step::FilterType), When::Always),
+    cmd("Folder view...", "", Fire::Step(Step::FolderView), When::FolderView),
     cmd("Copy", "Ctrl+C", Fire::Copy, When::Marked),
     cmd("Cut", "Ctrl+X", Fire::Cut, When::Marked),
     cmd("Paste", "Ctrl+V", Fire::Paste, When::Clipboard),
+    cmd("Copy to...", "", Fire::Transfer { copy: true }, When::CopyToPane),
+    cmd("Move to...", "", Fire::Transfer { copy: false }, When::MoveToPane),
     cmd("Copy the path as text", "Ctrl+Alt+C", Fire::CopyPath, When::Marked),
     cmd("Select all", "Ctrl+A", key(Key::A, CTRL), When::Always),
     cmd("Rename", "F2", key(Key::F2, NONE), When::Marked),
@@ -174,6 +217,9 @@ pub const COMMANDS: &[Command] = &[
     cmd("Reopen a closed tab...", "", Fire::Step(Step::ClosedTabs), When::Closed),
     cmd("Next tab", "Ctrl+Page Down", key(Key::PageDown, CTRL), When::Always),
     cmd("Previous tab", "Ctrl+Page Up", key(Key::PageUp, CTRL), When::Always),
+    cmd("Move tab left", "Ctrl+Shift+Page Up", key(Key::PageUp, CTRL_SHIFT), When::Tabs),
+    cmd("Move tab right", "Ctrl+Shift+Page Down", key(Key::PageDown, CTRL_SHIFT), When::Tabs),
+    cmd("Move tab to...", "", Fire::Step(Step::MoveTabTo), When::MovableTab),
     cmd("Next pane", "Ctrl+Tab", key(Key::Tab, CTRL), When::Panes),
     cmd("Previous pane", "Ctrl+Shift+Tab", key(Key::Tab, CTRL_SHIFT), When::Panes),
     cmd("Go to the sidebar", "F6", key(Key::F6, NONE), When::Always),
@@ -189,13 +235,16 @@ pub struct State {
     pub marked: usize,
     pub clipboard: bool,
     pub panes: usize,
+    pub tabs: usize,
     pub undo: bool,
     pub redo: bool,
     /// Folders to go to, best known first: the open tabs', the sidebar's, the ones visited.
     pub places: Vec<(std::path::PathBuf, &'static str)>,
     pub files: bool,
+    pub folder: bool,
     pub archive: bool,
     pub trashed: bool,
+    pub in_trash: bool,
     /// The tabs closed in this pane, latest first.
     pub closed: Vec<std::path::PathBuf>,
     /// The settings the check marks show.
@@ -214,6 +263,16 @@ pub struct State {
     pub kind: Option<crate::filter::Kind>,
     /// The optional columns shown.
     pub shown: Vec<crate::columns::Column>,
+    /// Other panes in visual reading order: pane index, 1-based visual number, current folder.
+    pub other_panes: Vec<(usize, usize, std::path::PathBuf)>,
+    /// Whether this folder has manually dragged column widths that can be reset.
+    pub custom_widths: bool,
+    /// Whether columns were ticked on the titles and differ from `explorer.local.jsonc`.
+    pub columns_ticked: bool,
+    /// Per-folder view state for the active folder.
+    pub per_folder_view: bool,
+    pub view_own: bool,
+    pub view_subfolders: bool,
 }
 
 /// What a row of the palette does when it is picked.
@@ -222,8 +281,8 @@ pub enum Pick {
     Fire(Fire),
     /// Go to this folder in the pane you are in.
     Go(std::path::PathBuf),
-    /// Sort by this; picked again, the other way round.
-    Sort(crate::model::SortKey),
+    /// Sort by this column, ascending (`true`) or descending (`false`).
+    Sort(crate::model::SortKey, bool),
     /// Open the marked files with this application.
     Launch(crate::apps::AppEntry),
     /// The dialog with every installed application.
@@ -236,6 +295,16 @@ pub enum Pick {
     Kind(Option<crate::filter::Kind>),
     /// Show or hide this column.
     Column(crate::columns::Column),
+    /// Reset ticked columns back to the ones in `explorer.local.jsonc`.
+    ResetColumns,
+    /// Move the active tab to the end of `pane`'s tab strip.
+    MoveTabToPane(usize),
+    /// Move the active tab out into a new Explorer window.
+    MoveTabNewWindow,
+    /// Copy (`copy = true`) or move (`copy = false`) the marked entries to `pane`'s folder.
+    Transfer { pane: usize, copy: bool },
+    /// Change this folder's saved view setting.
+    FolderView(FolderViewPick),
 }
 
 /// A row of the palette.
@@ -249,26 +318,51 @@ struct Row {
     check: Option<bool>,
 }
 
-impl When {
+impl State {
     /// Said in place of the key when the command cannot run, so the gray is explained.
-    fn why_not(self) -> &'static str {
-        match self {
+    fn why_not(&self, w: When) -> &'static str {
+        match w {
             When::Always => "",
             When::Marked => "mark something first",
             When::One => "mark one thing first",
             When::Clipboard => "nothing to paste",
             When::Panes => "there is only one pane",
+            When::Tabs => "there is only one tab",
+            When::MovableTab => "this is the only tab",
             When::Undo => "nothing to undo",
             When::Redo => "nothing to redo",
             When::Files => "mark files first",
+            When::Folder => "mark a folder first",
             When::Archive => "mark an archive first",
             When::Closed => "no tab closed here",
             When::Trashed => "mark something in the trash",
+            When::CopyToPane => {
+                if self.panes <= 1 {
+                    "there is only one pane"
+                } else {
+                    "mark something first"
+                }
+            }
+            When::MoveToPane => {
+                if self.panes <= 1 {
+                    "there is only one pane"
+                } else if self.in_trash {
+                    "cannot move from the trash"
+                } else {
+                    "mark something first"
+                }
+            }
+            When::CustomWidths => "already automatic",
+            When::FolderView => {
+                if self.in_trash {
+                    "not in the trash"
+                } else {
+                    "viewPer is set to pane"
+                }
+            }
         }
     }
-}
 
-impl State {
     fn allows(&self, w: When) -> bool {
         match w {
             When::Always => true,
@@ -276,12 +370,19 @@ impl State {
             When::One => self.marked == 1,
             When::Clipboard => self.clipboard,
             When::Panes => self.panes > 1,
+            When::Tabs => self.tabs > 1,
+            When::MovableTab => self.panes > 1 || self.tabs > 1,
             When::Undo => self.undo,
             When::Redo => self.redo,
             When::Files => self.files,
+            When::Folder => self.folder,
             When::Archive => self.archive,
             When::Closed => !self.closed.is_empty(),
             When::Trashed => self.trashed,
+            When::CopyToPane => self.marked > 0 && !self.other_panes.is_empty(),
+            When::MoveToPane => self.marked > 0 && !self.other_panes.is_empty() && !self.in_trash,
+            When::CustomWidths => self.custom_widths,
+            When::FolderView => self.per_folder_view && !self.in_trash,
         }
     }
 
@@ -510,20 +611,30 @@ fn matches(query: &str, state: &State, uses: &std::collections::HashMap<String, 
 /// The rows of a second list, those matching `query` (all, with nothing typed) in its order.
 fn step_rows(step: Step, query: &str, state: &State, apps: Option<&[crate::apps::AppEntry]>) -> Vec<Row> {
     let row = |label: String, right: &str, ok: bool, pick: Pick, check: Option<bool>| Row { label, right: right.to_string(), ok, pick, check };
+    let pane_label = |n: usize| {
+        if state.other_panes.len() == 1 {
+            "Other pane".to_string()
+        } else {
+            format!("Pane {n}")
+        }
+    };
     let mut rows: Vec<Row> = match step {
-        Step::SortBy => state
-            .sorts
-            .iter()
-            .map(|&(title, key)| {
-                let now = state.sort.key == key;
-                let right = match (now, state.sort.ascending) {
-                    (false, _) => "",
-                    (true, true) => "ascending, again to reverse",
-                    (true, false) => "descending, again to reverse",
-                };
-                row(title.to_string(), right, true, Pick::Sort(key), Some(now))
-            })
-            .collect(),
+        Step::SortBy | Step::SortByReverse => {
+            let ascending = step == Step::SortBy;
+            state
+                .sorts
+                .iter()
+                .map(|&(title, key)| {
+                    let now = state.sort.key == key && state.sort.ascending == ascending;
+                    let right = if now {
+                        if ascending { "ascending" } else { "descending" }
+                    } else {
+                        ""
+                    };
+                    row(title.to_string(), right, true, Pick::Sort(key, ascending), Some(now))
+                })
+                .collect()
+        }
         Step::OpenWith => {
             let mut rows: Vec<Row> = apps.unwrap_or_default().iter().map(|a| row(a.name.clone(), "", true, Pick::Launch(a.clone()), None)).collect();
             rows.push(row("Other application...".into(), "every installed one", true, Pick::OtherApp, None));
@@ -539,10 +650,44 @@ fn step_rows(step: Step, query: &str, state: &State, apps: Option<&[crate::apps:
         Step::FilterType => std::iter::once(row("Everything".into(), "", true, Pick::Kind(None), Some(state.kind.is_none())))
             .chain(crate::filter::Kind::ALL.iter().map(|&k| row(k.title().into(), "", true, Pick::Kind(Some(k)), Some(state.kind == Some(k)))))
             .collect(),
-        Step::Columns => crate::columns::Column::OPTIONAL
-            .iter()
-            .map(|&c| row(c.title().into(), "", true, Pick::Column(c), Some(state.shown.contains(&c))))
-            .collect(),
+        Step::Columns => {
+            let mut rows: Vec<Row> = crate::columns::Column::OPTIONAL
+                .iter()
+                .map(|&c| row(c.title().into(), "", true, Pick::Column(c), Some(state.shown.contains(&c))))
+                .collect();
+            if state.columns_ticked {
+                rows.push(row("As in the settings".into(), "from explorer.local.jsonc", true, Pick::ResetColumns, None));
+            }
+            rows
+        }
+        Step::MoveTabTo => {
+            let mut rows: Vec<Row> = state
+                .other_panes
+                .iter()
+                .map(|(idx, n, path)| row(pane_label(*n), &contract(path), true, Pick::MoveTabToPane(*idx), None))
+                .collect();
+            rows.push(row("New window".into(), "", true, Pick::MoveTabNewWindow, None));
+            rows
+        }
+        Step::CopyToPane | Step::MoveToPane => {
+            let copy = step == Step::CopyToPane;
+            state
+                .other_panes
+                .iter()
+                .map(|(idx, n, path)| row(pane_label(*n), &contract(path), true, Pick::Transfer { pane: *idx, copy }, None))
+                .collect()
+        }
+        Step::FolderView => vec![
+            row("Use this view in subfolders".into(), "", true, Pick::FolderView(FolderViewPick::Subfolders), Some(state.view_subfolders)),
+            row("Use this view as the default".into(), "every folder without its own", true, Pick::FolderView(FolderViewPick::Default), None),
+            row(
+                "Forget this folder's view".into(),
+                if state.view_own { "" } else { "no view saved here" },
+                state.view_own,
+                Pick::FolderView(FolderViewPick::Forget),
+                None,
+            ),
+        ],
     };
     if !query.trim().is_empty() {
         let mut scored: Vec<(i32, Row)> = rows.into_iter().filter_map(|r| Some((score(query, &r.label)?, r))).collect();
@@ -614,7 +759,7 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
                 .into_iter()
                 .map(|(c, ok)| Row {
                     label: c.label.to_string(),
-                    right: if ok { c.keys } else { c.when.why_not() }.to_string(),
+                    right: if ok { c.keys } else { state.why_not(c.when) }.to_string(),
                     ok,
                     pick: Pick::Fire(c.fire.clone()),
                     check: state.checked(c.check),
@@ -651,7 +796,9 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
         ui.add_space(4.0);
         let text = ui.visuals().strong_text_color();
         let font = egui::TextStyle::Body.resolve(ui.style());
-        egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+        // Keep the scroll area tall enough for its rows after a narrower query shrinks the modal.
+        let list_h = ((rows.len().max(1) as f32) * (26.0 + ui.spacing().item_spacing.y)).min(360.0);
+        egui::ScrollArea::vertical().min_scrolled_height(list_h).max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
             let mut glider = crate::browser::Glider::begin(ui);
             if rows.is_empty() {
                 let none = if folders {
@@ -704,17 +851,31 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
         if palette.step.is_none() {
             if let (Some(Pick::Fire(fire)), Some(label)) = (&pick, &picked) {
                 uses::count(label);
-                if let Fire::Step(step) = fire {
-                    palette.step = Some(*step);
-                    palette.query.clear();
-                    palette.cursor = 0;
-                    pick = None;
-                    ui.ctx().request_repaint();
+                match fire {
+                    Fire::Step(step) => {
+                        palette.step = Some(*step);
+                        palette.query.clear();
+                        palette.cursor = 0;
+                        pick = None;
+                        ui.ctx().request_repaint();
+                    }
+                    Fire::Transfer { copy } => {
+                        if state.other_panes.len() == 1 {
+                            pick = Some(Pick::Transfer { pane: state.other_panes[0].0, copy: *copy });
+                        } else {
+                            palette.step = Some(if *copy { Step::CopyToPane } else { Step::MoveToPane });
+                            palette.query.clear();
+                            palette.cursor = 0;
+                            pick = None;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         // A column is ticked where it is, the list staying open for the next.
-        let keep_open = matches!(pick, Some(Pick::Column(_)));
+        let keep_open = matches!(pick, Some(Pick::Column(_) | Pick::ResetColumns));
         if escape || (pick.is_some() && !keep_open) {
             edit.surrender_focus();
             close = true;
@@ -752,7 +913,7 @@ pub fn press(fire: Fire, raw: &mut egui::RawInput, ctx: &egui::Context) -> Optio
             return None;
         }
         // Done by main.rs, or the palette itself, as it is chosen.
-        Fire::Split(_) | Fire::Step(_) | Fire::Menu(_) => return None,
+        Fire::Split(_) | Fire::Step(_) | Fire::Transfer { .. } | Fire::ResetColumnWidths | Fire::Menu(_) => return None,
     };
     raw.events.push(event);
     None
@@ -772,12 +933,15 @@ mod tests {
             marked: 0,
             clipboard: false,
             panes: 1,
+            tabs: 1,
             undo: false,
             redo: false,
             places: Vec::new(),
             files: false,
+            folder: false,
             archive: false,
             trashed: false,
+            in_trash: false,
             closed: Vec::new(),
             hidden: false,
             preview: false,
@@ -789,6 +953,12 @@ mod tests {
             sections: Vec::new(),
             kind: None,
             shown: Vec::new(),
+            other_panes: Vec::new(),
+            custom_widths: false,
+            columns_ticked: false,
+            per_folder_view: true,
+            view_own: false,
+            view_subfolders: false,
         }
     }
 
@@ -868,9 +1038,57 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].check, Some(true));
         assert_eq!(step_rows(Step::SortBy, "mod", &st, None)[0].label, "Modified");
+        // Reverse sort checks descending, so ascending Name is not ticked there.
+        let rev = step_rows(Step::SortByReverse, "", &st, None);
+        assert_eq!(rev.len(), 3);
+        assert_eq!(rev[0].check, Some(false));
+        assert!(matches!(rev[2].pick, Pick::Sort(SortKey::Modified, false)));
         // Open with always offers the full list at the end.
         assert_eq!(step_rows(Step::OpenWith, "", &st, Some(&[])).last().unwrap().label, "Other application...");
         assert_eq!(step_rows(Step::ClosedTabs, "", &st, None)[0].label, "/tmp");
         assert_eq!(step_rows(Step::CompressTo, "zip", &st, None)[0].label, "zip");
+    }
+
+    #[test]
+    fn tabs_panes_and_columns_lists() {
+        let two = State {
+            panes: 2,
+            marked: 1,
+            other_panes: vec![(1, 2, std::path::PathBuf::from("/tmp"))],
+            columns_ticked: true,
+            view_own: true,
+            view_subfolders: true,
+            ..state()
+        };
+        let mv = step_rows(Step::MoveTabTo, "", &two, None);
+        assert_eq!(mv.len(), 2);
+        assert_eq!(mv[0].label, "Other pane");
+        assert_eq!(mv[1].label, "New window");
+        assert!(matches!(mv[0].pick, Pick::MoveTabToPane(1)));
+        assert!(matches!(mv[1].pick, Pick::MoveTabNewWindow));
+
+        let three = State {
+            panes: 3,
+            marked: 2,
+            other_panes: vec![
+                (1, 2, std::path::PathBuf::from("/tmp")),
+                (2, 3, std::path::PathBuf::from("/var")),
+            ],
+            ..state()
+        };
+        let cp = step_rows(Step::CopyToPane, "", &three, None);
+        assert_eq!(cp.len(), 2);
+        assert_eq!(cp[0].label, "Pane 2");
+        assert_eq!(cp[1].label, "Pane 3");
+        assert!(matches!(cp[1].pick, Pick::Transfer { pane: 2, copy: true }));
+
+        let cols = step_rows(Step::Columns, "", &two, None);
+        assert_eq!(cols.last().unwrap().label, "As in the settings");
+        assert!(matches!(cols.last().unwrap().pick, Pick::ResetColumns));
+
+        let fv = step_rows(Step::FolderView, "", &two, None);
+        assert_eq!(fv.len(), 3);
+        assert_eq!(fv[0].check, Some(true));
+        assert!(fv[2].ok);
     }
 }

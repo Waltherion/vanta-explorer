@@ -51,6 +51,8 @@ pub enum Action {
     AddToSidebar { index: usize, path: PathBuf },
     /// A tab dragged out of the window: its folder in a window of its own.
     NewWindow(PathBuf),
+    /// Open this folder in a new tab of the active pane (Ctrl+Enter, menu, palette).
+    OpenInNewTab(PathBuf),
     /// This folder as the disk map, in the active pane.
     DiskMap(PathBuf),
 }
@@ -1146,12 +1148,14 @@ fn show_pane(
             action = Some(PaneAction::Focus(idx));
         }
 
-        if is_active {
-            let (new_tab, close_tab, next_tab, prev_tab, reopen_tab) = ui.input(|i| (
+        if is_active && !ui.ctx().text_edit_focused() && !view.modal_open {
+            let (new_tab, close_tab, next_tab, prev_tab, move_tab_left, move_tab_right, reopen_tab) = ui.input(|i| (
                 i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::T),
                 i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::W),
-                (i.modifiers.ctrl && i.key_pressed(egui::Key::PageDown)) || (i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab)),
-                (i.modifiers.ctrl && i.key_pressed(egui::Key::PageUp)) || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab)),
+                (i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::PageDown)) || (i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab)),
+                (i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::PageUp)) || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab)),
+                i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::PageUp),
+                i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::PageDown),
                 i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::T),
             ));
             if new_tab {
@@ -1172,6 +1176,10 @@ fn show_pane(
                 } else {
                     action = Some(PaneAction::Close(idx));
                 }
+            } else if move_tab_left {
+                pane.move_tab(-1);
+            } else if move_tab_right {
+                pane.move_tab(1);
             } else if next_tab {
                 pane.active_tab = (pane.active_tab + 1) % pane.tabs.len();
             } else if prev_tab {
@@ -1536,6 +1544,10 @@ fn show_pane(
                     tab.typeahead.clear();
                     tab.search_open = false;
                     tab.kind = None;
+                    if tab.recursive {
+                        tab.recursive = false;
+                        tab.reload();
+                    }
                 }
                 // Backspace does double duty: erase from the filter while there is one, and
                 // go back a step when there is not, as in Dolphin and Windows Explorer (the
@@ -1568,8 +1580,10 @@ fn show_pane(
             ui.label(egui::RichText::new(what).color(theme.text.gamma_multiply(0.6)));
             if pane.tab_ref().typeahead.is_empty() {
                 ui.label(egui::RichText::new("type to narrow, Esc to close").color(theme.text.gamma_multiply(0.4)));
+            } else {
+                // An empty label in horizontal_wrapped resets the cursor to x = 0 without advancing y.
+                ui.label(egui::RichText::new(&pane.tab_ref().typeahead).strong());
             }
-            ui.label(egui::RichText::new(&pane.tab_ref().typeahead).strong());
             let mut recursive = pane.tab_ref().recursive;
             if ui
                 .checkbox(&mut recursive, "Search subfolders")
@@ -2672,6 +2686,12 @@ fn entry_context_menu(
         }
         return;
     }
+    if single && (entry_is_dir || crate::archive::opens_as_folder(&paths[0]))
+        && ui.button("Open in new tab").on_hover_text("Ctrl+Enter").clicked()
+    {
+        push(Action::OpenInNewTab(paths[0].clone()));
+        ui.close();
+    }
     // Files only: a folder is opened here. One file or many, of one type or several; for
     // several, only the applications that take all of them are offered.
     let files_only = if single { !entry_is_dir } else { paths.iter().all(|p| tab.listing.entries.iter().find(|e| e.path == *p).is_some_and(|e| !e.is_dir)) };
@@ -3077,6 +3097,17 @@ fn handle_shortcuts(
         let what = if paths.is_empty() { vec![tab.path().to_path_buf()] } else { paths.clone() };
         if !crate::fileops::in_trash(tab.path()) || !paths.is_empty() {
             push(Action::Properties(what));
+        }
+        return true;
+    }
+    // Ctrl+Enter: open the marked folder (or archive) in a new tab of this pane.
+    if !choosing && ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::Enter)) {
+        if tab.selection.len() == 1 && !paths.is_empty() {
+            let folder = tab.listing.entries.iter().any(|e| e.path == paths[0] && e.is_dir)
+                || crate::archive::opens_as_folder(&paths[0]);
+            if folder {
+                push(Action::OpenInNewTab(paths[0].clone()));
+            }
         }
         return true;
     }

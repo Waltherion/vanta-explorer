@@ -1455,6 +1455,11 @@ fn draw(
             browser::Action::EmptyTrash => {
                 app_ops.pending_delete = Some((Confirm::EmptyTrash, false));
             }
+            browser::Action::OpenInNewTab(folder) => {
+                if chooser.is_none() {
+                    ws.active_pane().open_tab(folder);
+                }
+            }
             browser::Action::DiskMap(folder) => {
                 let pane = ws.active_pane();
                 pane.tab().navigate(folder);
@@ -2206,9 +2211,32 @@ fn app_ui(
         let map = ws.active_pane().map.is_some();
         let hidden = ws.active_pane().show_hidden;
         let closed: Vec<std::path::PathBuf> = ws.active_pane().closed_tabs.iter().rev().filter(|p| p.is_dir()).cloned().collect();
+        let tabs = ws.active_pane().tabs.len();
+        let other_panes: Vec<(usize, usize, std::path::PathBuf)> = ws
+            .visual_order()
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, idx)| idx != ws.active)
+            .map(|(pos, idx)| (idx, pos + 1, ws.panes[idx].tab_ref().path().to_path_buf()))
+            .collect();
+        let custom_widths = {
+            let p = ws.active_pane();
+            match settings.column_widths {
+                settings::ColumnWidths::Auto => colstate::has_widths(p.tab_ref().path()),
+                settings::ColumnWidths::Manual => {
+                    p.col_name_w != panes::DEFAULT_COL_NAME_W
+                        || p.col_size_w != panes::DEFAULT_COL_SIZE_W
+                        || p.col_modified_w != 0.0
+                        || !p.col_extra_w.is_empty()
+                }
+            }
+        };
         let tab = ws.active_pane().tab_ref();
         let marked = browser::selected_entries(tab);
         let in_trash = fileops::in_trash(tab.path());
+        let is_folder = matches!(marked.as_slice(), [(p, d)] if *d || archive::opens_as_folder(p));
+        let per_folder_view = settings.view_per == settings::ViewPer::Folder;
+        let view_own = app_ops.views.own(tab.path());
         // The folder "Add to the sidebar" adds: the one marked, or this one.
         let folder = match marked.as_slice() {
             [(p, true)] => p.clone(),
@@ -2230,8 +2258,10 @@ fn app_ui(
         };
         let state = palette::State {
             files: !marked.is_empty() && !in_trash && marked.iter().all(|(_, d)| !d),
+            folder: is_folder,
             archive: !in_trash && matches!(marked.as_slice(), [(p, false)] if fileops::is_archive(p)),
             trashed: in_trash && !marked.is_empty(),
+            in_trash,
             closed,
             hidden,
             preview: preview_open,
@@ -2246,9 +2276,16 @@ fn app_ui(
             }).collect(),
             kind: tab.kind,
             shown: colstate::shown(&settings.columns),
+            other_panes,
+            custom_widths,
+            columns_ticked: colstate::ticked(&settings.columns),
+            per_folder_view,
+            view_own: view_own.is_some(),
+            view_subfolders: view_own.is_some_and(|v| v.subfolders),
             marked: ws.active_pane().tab_ref().selection.len(),
             clipboard: clipboard_filled_flag,
             panes: ws.panes.len(),
+            tabs,
             undo: !app_ops.undo.is_empty(),
             redo: !app_ops.redo.is_empty(),
             places: {
@@ -2284,21 +2321,27 @@ fn app_ui(
         }
         match pick {
             Some(palette::Pick::Fire(palette::Fire::Split(dir))) => ws.split(ws.active, dir),
+            Some(palette::Pick::Fire(palette::Fire::ResetColumnWidths)) => {
+                let pane = ws.active_pane();
+                match settings.column_widths {
+                    settings::ColumnWidths::Auto => colstate::clear_widths(pane.tab_ref().path()),
+                    settings::ColumnWidths::Manual => {
+                        pane.col_name_w = panes::DEFAULT_COL_NAME_W;
+                        pane.col_size_w = panes::DEFAULT_COL_SIZE_W;
+                        pane.col_modified_w = 0.0;
+                        pane.col_extra_w.clear();
+                    }
+                }
+            }
             Some(palette::Pick::Fire(palette::Fire::Menu(m))) => palette_menu(m, ws, actions_out),
             Some(palette::Pick::Fire(f)) => {
                 app_ops.palette_fire = Some(f);
                 root.ctx().request_repaint();
             }
             Some(palette::Pick::Go(path)) => ws.active_pane().tab().navigate(path),
-            Some(palette::Pick::Sort(key)) => {
+            Some(palette::Pick::Sort(key, ascending)) => {
                 let tab = ws.active_pane().tab();
-                let spec = &mut tab.listing.sort;
-                if spec.key == key {
-                    spec.ascending = !spec.ascending;
-                } else {
-                    spec.key = key;
-                    spec.ascending = true;
-                }
+                tab.listing.sort = model::SortSpec { key, ascending };
                 tab.listing.apply_sort();
             }
             Some(palette::Pick::Launch(app)) => {
@@ -2330,6 +2373,54 @@ fn app_ui(
                 }
                 colstate::set_shown(&settings.columns, Some(&shown));
                 columns::update_fill(settings.folder_sizes, &settings.columns);
+            }
+            Some(palette::Pick::ResetColumns) => {
+                colstate::set_shown(&settings.columns, None);
+                columns::update_fill(settings.folder_sizes, &settings.columns);
+            }
+            Some(palette::Pick::MoveTabToPane(dest)) => {
+                if dest < ws.panes.len() && dest != ws.active {
+                    let from = ws.active;
+                    let t = ws.panes[from].active_tab;
+                    let at = ws.panes[dest].tabs.len();
+                    ws.drop_tab(from, t, panes::TabDrop::Strip(dest, at), false);
+                }
+            }
+            Some(palette::Pick::MoveTabNewWindow) => {
+                let from = ws.active;
+                let t = ws.panes[from].active_tab;
+                if let Some(folder) = ws.drop_tab(from, t, panes::TabDrop::Window, false) {
+                    actions_out.borrow_mut().push(browser::Action::NewWindow(folder));
+                }
+            }
+            Some(palette::Pick::Transfer { pane: dest_pane, copy }) => {
+                if dest_pane < ws.panes.len() && dest_pane != ws.active {
+                    let sources = browser::selected_paths(ws.active_pane().tab_ref());
+                    let dest = ws.panes[dest_pane].tab_ref().path().to_path_buf();
+                    if !sources.is_empty() {
+                        if copy && fileops::in_trash(&dest) {
+                            actions_out.borrow_mut().push(browser::Action::Toast("Cannot copy into the trash".into()));
+                        } else {
+                            actions_out.borrow_mut().push(browser::Action::Drop { sources, dest, copy });
+                        }
+                    }
+                }
+            }
+            Some(palette::Pick::FolderView(choice)) => {
+                let here = ws.active_pane().tab_ref().path().to_path_buf();
+                match choice {
+                    palette::FolderViewPick::Subfolders => {
+                        let on = !app_ops.views.own(&here).is_some_and(|v| v.subfolders);
+                        app_ops.views.set_subfolders(&here, on);
+                    }
+                    palette::FolderViewPick::Default => {
+                        let zoom = app_ops.views.effective(&here);
+                        app_ops.views.set_default(zoom);
+                    }
+                    palette::FolderViewPick::Forget => {
+                        app_ops.views.forget(&here);
+                    }
+                }
             }
             Some(palette::Pick::Reopen(path)) => {
                 let pane = ws.active_pane();

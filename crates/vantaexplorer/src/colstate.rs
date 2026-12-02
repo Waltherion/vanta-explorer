@@ -118,6 +118,21 @@ pub fn widths(folder: &Path) -> BTreeMap<String, f32> {
     with(|s| s.file.folders.get(folder).cloned().unwrap_or_default())
 }
 
+/// Whether `folder` has any column widths dragged by hand.
+pub fn has_widths(folder: &Path) -> bool {
+    with(|s| s.file.folders.get(folder).is_some_and(|w| !w.is_empty()))
+}
+
+/// Drops every dragged column width for `folder`, giving all of its columns back to automatic sizing.
+pub fn clear_widths(folder: &Path) {
+    with(|s| {
+        if s.file.folders.remove(folder).is_some() {
+            s.touched.insert(folder.to_path_buf());
+            s.changed_at = Some(Instant::now());
+        }
+    });
+}
+
 /// A column dragged to `width` in `folder`, or with `None` given back to the automatic width.
 pub fn set_width(folder: &Path, column: &str, width: Option<f32>) {
     with(|s| {

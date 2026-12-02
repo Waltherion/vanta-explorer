@@ -211,6 +211,8 @@ impl Tab {
         // looking half-empty for no visible reason.
         self.typeahead.clear();
         self.kind = None;
+        self.recursive = false;
+        self.search_open = false;
         self.generation += 1;
         self.change = None;
         self.reloading = false;
@@ -414,6 +416,23 @@ impl Pane {
         let at = at.min(self.tabs.len());
         self.tabs.insert(at, tab);
         self.active_tab = at;
+    }
+
+    /// Moves the active tab one place left (`-1`) or right (`1`) along the strip, stopping at
+    /// either end. Returns whether it moved.
+    pub fn move_tab(&mut self, delta: isize) -> bool {
+        let n = self.tabs.len();
+        if n <= 1 {
+            return false;
+        }
+        let to = self.active_tab as isize + delta;
+        if to < 0 || to as usize >= n {
+            return false;
+        }
+        let to = to as usize;
+        self.tabs.swap(self.active_tab, to);
+        self.active_tab = to;
+        true
     }
 
     pub fn tab(&mut self) -> &mut Tab {
@@ -1285,5 +1304,37 @@ mod tests {
             ws.split(i, SplitDir::Horizontal);
         }
         assert_eq!(ws.panes.len(), 8);
+    }
+
+    #[test]
+    fn moving_a_tab_along_the_strip() {
+        let mut pane = Pane::new(PathBuf::from("/a"));
+        assert!(!pane.move_tab(-1));
+        assert!(!pane.move_tab(1));
+        pane.open_tab(PathBuf::from("/b"));
+        pane.open_tab(PathBuf::from("/c"));
+        // Active tab is /c at index 2.
+        assert!(!pane.move_tab(1));
+        assert!(pane.move_tab(-1));
+        assert_eq!(pane.active_tab, 1);
+        assert!(pane.move_tab(-1));
+        assert_eq!(pane.active_tab, 0);
+        assert!(!pane.move_tab(-1));
+        let paths: Vec<_> = pane.tabs.iter().map(|t| t.path()).collect();
+        assert_eq!(paths, [Path::new("/c"), Path::new("/a"), Path::new("/b")]);
+        assert!(pane.move_tab(1));
+        assert_eq!(pane.active_tab, 1);
+    }
+
+    #[test]
+    fn navigation_ends_a_search() {
+        let mut tab = Tab::new(PathBuf::from("/a"));
+        tab.typeahead = "note".into();
+        tab.recursive = true;
+        tab.search_open = true;
+        tab.navigate(PathBuf::from("/b"));
+        assert!(tab.typeahead.is_empty());
+        assert!(!tab.recursive);
+        assert!(!tab.search_open);
     }
 }
