@@ -85,9 +85,9 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   pane's edge to split it with the tab in the new half, or out of the window to open its
   folder in a new window. Ctrl copies instead. Middle-click closes a tab, and a pane's last
   tab closes the pane, as `Ctrl+W` does.
-- **Ctrl+arrows** go to the pane that lies that way on screen, and left of the leftmost into
+- **Ctrl+Alt+arrows** go to the pane that lies that way on screen, and left of the leftmost into
   the sidebar. `F6` goes into the sidebar and back: the arrows move through it, Enter opens
-  a place and goes back to the pane, and F10 opens an entry's menu. Ctrl+Right from the
+  a place and goes back to the pane, and F10 opens an entry's menu. Ctrl+Alt+Right from the
   rightmost pane goes into the preview, where the arrows and Page Up/Down scroll and
   Ctrl+Page Up/Down turn the pages of a PDF and the sheets of a workbook.
 - A breadcrumb that **drops leading components** when the path is long, so the tail stays
@@ -122,8 +122,10 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   The filter also finds names by the letters their words begin with ("vet" finds "Vanta
   Explorer Test"), and its buttons narrow the list to folders, images, videos, audio,
   documents, archives or code.
-- Rubber-band selection from empty space, `Ctrl+A` for everything visible, and click-to-rename
-  on an already selected name, held long enough that a double-click still opens the file.
+- Rubber-band selection from empty space, `Ctrl+A` for everything visible, `Ctrl+arrows` (or
+  `Ctrl+Home`/`Ctrl+End`), `Ctrl+Shift+arrows` and `Ctrl+Space` to pick non-contiguous items
+  and ranges from the keyboard, and click-to-rename on an already selected name, held long
+  enough that a double-click still opens the file.
 
 ### Working with files
 

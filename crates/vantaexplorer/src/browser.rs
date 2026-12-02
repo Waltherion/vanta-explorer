@@ -1526,16 +1526,16 @@ fn show_pane(
             }
         }
 
-        let events = ui.input(|i| i.events.clone());
+        let (events, ctrl_held) = ui.input(|i| (i.events.clone(), i.modifiers.ctrl));
         let tab = pane.tab();
         for event in events {
             match event {
                 // Space with nothing typed shows or hides the preview; once a filter has begun,
-                // it is part of the name being looked for.
-                egui::Event::Text(s) if s == " " && tab.typeahead.is_empty() && !tab.search_open => {
+                // it is part of the name being looked for. Ignored with Ctrl (Ctrl+Space marks).
+                egui::Event::Text(s) if !ctrl_held && s == " " && tab.typeahead.is_empty() && !tab.search_open => {
                     view.actions.borrow_mut().push(Action::TogglePreview);
                 }
-                egui::Event::Text(s) => {
+                egui::Event::Text(s) if !ctrl_held => {
                     if s.chars().all(|c| !c.is_control()) {
                         tab.typeahead.push_str(&s);
                     }
@@ -2502,6 +2502,15 @@ impl Glider {
 /// for the grid. Returns the visible-index to move to, if any, and whether Shift was held (the
 /// range from the anchor grows or shrinks to it instead of the selection moving).
 ///
+/// What an arrow or page key does to the selection.
+#[derive(Clone, Copy, PartialEq)]
+enum NavMode {
+    Select,
+    Range,
+    ExtendRange,
+    Focus,
+}
+
 /// Gated on wants_keyboard_input so typing in the path field or a rename box never moves the
 /// selection underneath the cursor.
 fn keyboard_nav(
@@ -2511,19 +2520,21 @@ fn keyboard_nav(
     current: Option<usize>,
     columns: usize,
     page: usize,
-) -> Option<(usize, bool)> {
+) -> Option<(usize, NavMode)> {
     if !is_active || visible_len == 0 || ui.ctx().text_edit_focused() {
         return None;
     }
-    let (up, down, left, right, page_up, page_down, shift) = ui.input(|i| {
+    let (up, down, left, right, page_up, page_down, shift, ctrl) = ui.input(|i| {
+        let no_alt = !i.modifiers.alt;
         (
-            !i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp),
-            !i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown),
-            !i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
-            !i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight),
+            no_alt && i.key_pressed(egui::Key::ArrowUp),
+            no_alt && i.key_pressed(egui::Key::ArrowDown),
+            no_alt && i.key_pressed(egui::Key::ArrowLeft),
+            no_alt && i.key_pressed(egui::Key::ArrowRight),
             !i.modifiers.ctrl && i.key_pressed(egui::Key::PageUp),
             !i.modifiers.ctrl && i.key_pressed(egui::Key::PageDown),
             i.modifiers.shift,
+            i.modifiers.ctrl,
         )
     });
     // A page is what the view shows, and stops at the first or last entry rather than not
@@ -2532,7 +2543,8 @@ fn keyboard_nav(
         let from = current.unwrap_or(0) as isize;
         let step = (page.max(1) * columns) as isize;
         let to = if page_down { from + step } else { from - step };
-        return Some((to.clamp(0, visible_len as isize - 1) as usize, shift && current.is_some()));
+        let mode = if shift && current.is_some() { NavMode::Range } else { NavMode::Select };
+        return Some((to.clamp(0, visible_len as isize - 1) as usize, mode));
     }
     let step: isize = if down {
         columns as isize
@@ -2556,16 +2568,26 @@ fn keyboard_nav(
         // Nothing selected yet: the first press lands on the first entry.
         None => 0,
     };
-    Some((next, shift && current.is_some()))
+    let mode = match (ctrl, shift) {
+        (true, true) => NavMode::ExtendRange,
+        (true, false) => NavMode::Focus,
+        (false, true) if current.is_some() => NavMode::Range,
+        _ => NavMode::Select,
+    };
+    Some((next, mode))
 }
 
-/// Where the keyboard is in the visible order: the moving end of a Shift range when there is
-/// one for the current anchor, else the anchor.
+/// Where the keyboard is in the visible order: the independent focus frame when active, else
+/// the moving end of a Shift range for the current anchor, else the anchor.
 fn keyboard_position(tab: &crate::panes::Tab, visible: &[usize]) -> Option<usize> {
-    let at = match (&tab.select_cursor, &tab.select_anchor) {
-        (Some((anchor, cursor)), Some(a)) if anchor == a => cursor,
-        (_, Some(a)) => a,
-        _ => return None,
+    let at = if let Some(f) = &tab.focus_cursor {
+        f
+    } else {
+        match (&tab.select_cursor, &tab.select_anchor) {
+            (Some((anchor, cursor)), Some(a)) if anchor == a => cursor,
+            (_, Some(a)) => a,
+            _ => return None,
+        }
     };
     visible.iter().position(|&i| tab.listing.entries[i].name == *at)
 }
@@ -2589,6 +2611,44 @@ fn select_range_to(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
     let anchor = tab.select_anchor.clone().unwrap_or_else(|| name.clone());
     tab.select_anchor = Some(anchor.clone());
     tab.select_cursor = Some((anchor, name));
+    tab.focus_cursor = None;
+    tab.scroll_to = Some(vi);
+}
+
+/// Adds the range from the anchor to `vi` onto the existing selection (Ctrl+Shift+arrows,
+/// Ctrl+Shift+Home/End). Starting from an independent focus frame re-anchors the new range there.
+fn extend_range_to(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
+    let Some(name) = visible.get(vi).and_then(|&ei| tab.listing.entries.get(ei)).map(|e| e.name.clone()) else { return };
+    let anchor_name = if let Some(f) = tab.focus_cursor.take() {
+        tab.select_cursor = None;
+        f
+    } else {
+        tab.select_anchor.clone().unwrap_or_else(|| name.clone())
+    };
+    let anchor_vi = visible.iter().position(|&i| tab.listing.entries[i].name == anchor_name).unwrap_or(vi);
+    let prev_vi = match &tab.select_cursor {
+        Some((a, c)) if *a == anchor_name => visible.iter().position(|&i| tab.listing.entries[i].name == *c),
+        _ => None,
+    };
+    let (lo, hi) = if anchor_vi <= vi { (anchor_vi, vi) } else { (vi, anchor_vi) };
+    // Unmark entries dropped when shrinking the active range back toward its anchor.
+    if let Some(pvi) = prev_vi {
+        let (plo, phi) = if anchor_vi <= pvi { (anchor_vi, pvi) } else { (pvi, anchor_vi) };
+        for idx in plo..=phi {
+            if idx < lo || idx > hi {
+                if let Some(e) = visible.get(idx).and_then(|&ei| tab.listing.entries.get(ei)) {
+                    tab.selection.remove(&e.name);
+                }
+            }
+        }
+    }
+    for &i in &visible[lo..=hi] {
+        if let Some(e) = tab.listing.entries.get(i) {
+            tab.selection.insert(e.name.clone());
+        }
+    }
+    tab.select_anchor = Some(anchor_name.clone());
+    tab.select_cursor = Some((anchor_name, name));
     tab.scroll_to = Some(vi);
 }
 
@@ -2630,6 +2690,8 @@ pub fn create_here(tab: &mut crate::panes::Tab, folder: bool) -> Action {
             tab.selection.clear();
             tab.selection.insert(name.clone());
             tab.select_anchor = Some(name.clone());
+            tab.select_cursor = None;
+            tab.focus_cursor = None;
             tab.renaming = Some((name.clone(), name));
             Action::RecordCreated(path)
         }
@@ -2647,6 +2709,8 @@ fn fix_selection_for_context(tab: &mut crate::panes::Tab, name: &str) {
         tab.selection.clear();
         tab.selection.insert(name.to_string());
         tab.select_anchor = Some(name.to_string());
+        tab.select_cursor = None;
+        tab.focus_cursor = None;
     }
 }
 
@@ -3120,15 +3184,29 @@ fn handle_shortcuts(
         create_in_place(tab, view, true);
         return true;
     }
-    // Home and End (Alt+Home is the home folder, handled with the navigation keys); with Shift
-    // the range from the anchor reaches the first or last entry.
-    let (home, end, shift) = ui.input(|i| (!i.modifiers.alt && i.key_pressed(egui::Key::Home), !i.modifiers.alt && i.key_pressed(egui::Key::End), i.modifiers.shift));
+    // Ctrl+Space: mark or unmark the entry under the focus frame without moving it.
+    if ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::Space)) {
+        if !visible.is_empty() {
+            let vi = keyboard_position(tab, visible).unwrap_or(0);
+            toggle_index(tab, visible, vi);
+        }
+        return true;
+    }
+    // Home and End (Alt+Home is the home folder, handled with the navigation keys); Ctrl moves
+    // only the focus frame, and Shift extends the range from the anchor.
+    let (home, end, shift, ctrl) = ui.input(|i| (
+        !i.modifiers.alt && i.key_pressed(egui::Key::Home),
+        !i.modifiers.alt && i.key_pressed(egui::Key::End),
+        i.modifiers.shift,
+        i.modifiers.ctrl,
+    ));
     if !visible.is_empty() && (home || end) {
         let vi = if home { 0 } else { visible.len() - 1 };
-        if shift {
-            select_range_to(tab, visible, vi);
-        } else {
-            select_index(tab, visible, vi);
+        match (ctrl, shift) {
+            (true, true) => extend_range_to(tab, visible, vi),
+            (true, false) => focus_index(tab, visible, vi),
+            (false, true) => select_range_to(tab, visible, vi),
+            (false, false) => select_index(tab, visible, vi),
         }
         return true;
     }
@@ -3148,6 +3226,8 @@ fn handle_shortcuts(
             .last()
             .and_then(|&ei| tab.listing.entries.get(ei))
             .map(|e| e.name.clone());
+        tab.select_cursor = None;
+        tab.focus_cursor = None;
     } else if copy_path && !paths.is_empty() {
         publish_paths(ui.ctx(), &paths);
     } else if copy && !paths.is_empty() {
@@ -3222,6 +3302,8 @@ fn rename_editor(
                     tab.selection.clear();
                     tab.selection.insert(new_name.clone());
                     tab.select_anchor = Some(new_name);
+                    tab.select_cursor = None;
+                    tab.focus_cursor = None;
                 }
                 Err(e) => {
                     // Now that a click commits, a failure is no longer something the user
@@ -3356,6 +3438,39 @@ fn select_index(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
     tab.selection.clear();
     tab.selection.insert(name.clone());
     tab.select_anchor = Some(name);
+    tab.select_cursor = None;
+    tab.focus_cursor = None;
+    tab.scroll_to = Some(vi);
+}
+
+/// Moves only the focus frame to `vi`, leaving the selection and anchor untouched.
+fn focus_index(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
+    let Some(name) = visible
+        .get(vi)
+        .and_then(|&ei| tab.listing.entries.get(ei))
+        .map(|e| e.name.clone())
+    else {
+        return;
+    };
+    tab.focus_cursor = Some(name);
+    tab.scroll_to = Some(vi);
+}
+
+/// Marks or unmarks `vi` and keeps the focus frame on it (Ctrl+Space).
+fn toggle_index(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
+    let Some(name) = visible
+        .get(vi)
+        .and_then(|&ei| tab.listing.entries.get(ei))
+        .map(|e| e.name.clone())
+    else {
+        return;
+    };
+    if !tab.selection.remove(&name) {
+        tab.selection.insert(name.clone());
+    }
+    tab.select_anchor = Some(name.clone());
+    tab.select_cursor = None;
+    tab.focus_cursor = Some(name);
     tab.scroll_to = Some(vi);
 }
 
@@ -3628,6 +3743,8 @@ fn show_rows_view(
             tab.selection.clear();
             tab.selection.insert(name.clone());
             tab.select_anchor = Some(name);
+            tab.select_cursor = None;
+            tab.focus_cursor = None;
             tab.scroll_to = Some(vi);
             tab.pending_reveal = None;
         }
@@ -3636,11 +3753,12 @@ fn show_rows_view(
     let folder_menu_key = is_active && menu_key(ui, tab, &visible, view);
     let current_vi = keyboard_position(tab, &visible);
     let page = (ui.available_height() / row_h).floor().max(1.0) as usize;
-    if let Some((vi, shift)) = keyboard_nav(ui, is_active && !view.modal_open, visible.len(), current_vi, 1, page) {
-        if shift {
-            select_range_to(tab, &visible, vi);
-        } else {
-            select_index(tab, &visible, vi);
+    if let Some((vi, mode)) = keyboard_nav(ui, is_active && !view.modal_open, visible.len(), current_vi, 1, page) {
+        match mode {
+            NavMode::Range => select_range_to(tab, &visible, vi),
+            NavMode::ExtendRange => extend_range_to(tab, &visible, vi),
+            NavMode::Focus => focus_index(tab, &visible, vi),
+            NavMode::Select => select_index(tab, &visible, vi),
         }
         interacted = true;
     }
@@ -3780,6 +3898,9 @@ fn show_rows_view(
                 if let Some(bg) = bg {
                     ui.painter().rect_filled(rect, 2.0, bg);
                 }
+                if is_active && tab.focus_cursor.as_deref() == Some(entry.name.as_str()) {
+                    ui.painter().rect_stroke(rect.shrink(0.5), 2.0, egui::Stroke::new(1.5, theme.accent), egui::StrokeKind::Inside);
+                }
 
                 // icon + name | size | modified, same Cols geometry as the header
                 let cols = Cols::layout(rect.min.x, widths.name, &widths.cells);
@@ -3859,6 +3980,8 @@ fn show_rows_view(
                         tab.selection.clear();
                         tab.selection.insert(entry_name.clone());
                         tab.select_anchor = Some(entry_name.clone());
+                        tab.select_cursor = None;
+                        tab.focus_cursor = None;
                     }
                     for name in &tab.selection {
                         if let Some(e) = tab.listing.entries.iter().find(|e| &e.name == name) {
@@ -3957,6 +4080,8 @@ fn show_rows_view(
                             tab.selection.insert(entry_name.clone());
                         }
                         tab.select_anchor = Some(entry_name.clone());
+                        tab.select_cursor = None;
+                        tab.focus_cursor = None;
                     } else if mods.shift {
                         // Range from the anchor to here within the visible order.
                         select_range_to(tab, &visible, vi);
@@ -3964,6 +4089,8 @@ fn show_rows_view(
                         tab.selection.clear();
                         tab.selection.insert(entry_name.clone());
                         tab.select_anchor = Some(entry_name.clone());
+                        tab.select_cursor = None;
+                        tab.focus_cursor = None;
                     }
                 }
             }
@@ -4049,10 +4176,12 @@ fn show_rows_view(
         // beside a row would throw away the selection it was meant to extend.
         if bg.clicked()
             && !ui.input(|i| i.modifiers.ctrl || i.modifiers.shift)
-            && !tab.selection.is_empty()
+            && (!tab.selection.is_empty() || tab.focus_cursor.is_some())
         {
             tab.selection.clear();
             tab.select_anchor = None;
+            tab.select_cursor = None;
+            tab.focus_cursor = None;
             interacted = true;
         }
     }
@@ -4203,6 +4332,8 @@ fn show_grid(
             tab.selection.clear();
             tab.selection.insert(name.clone());
             tab.select_anchor = Some(name);
+            tab.select_cursor = None;
+            tab.focus_cursor = None;
             tab.scroll_to = Some(vi);
             tab.pending_reveal = None;
         }
@@ -4211,11 +4342,12 @@ fn show_grid(
     let folder_menu_key = is_active && menu_key(ui, tab, &visible, view);
     let current_vi = keyboard_position(tab, &visible);
     let page = (ui.available_height() / cell_h).floor().max(1.0) as usize;
-    if let Some((vi, shift)) = keyboard_nav(ui, is_active && !view.modal_open, visible.len(), current_vi, cols, page) {
-        if shift {
-            select_range_to(tab, &visible, vi);
-        } else {
-            select_index(tab, &visible, vi);
+    if let Some((vi, mode)) = keyboard_nav(ui, is_active && !view.modal_open, visible.len(), current_vi, cols, page) {
+        match mode {
+            NavMode::Range => select_range_to(tab, &visible, vi),
+            NavMode::ExtendRange => extend_range_to(tab, &visible, vi),
+            NavMode::Focus => focus_index(tab, &visible, vi),
+            NavMode::Select => select_index(tab, &visible, vi),
         }
         interacted = true;
     }
@@ -4296,6 +4428,9 @@ fn show_grid(
                         };
                         if let Some(bg) = bg {
                             ui.painter().rect_filled(rect, 3.0, bg);
+                        }
+                        if is_active && tab.focus_cursor.as_deref() == Some(entry.name.as_str()) {
+                            ui.painter().rect_stroke(rect.shrink(0.5), 3.0, egui::Stroke::new(1.5, theme.accent), egui::StrokeKind::Inside);
                         }
 
                         let img_rect = egui::Rect::from_center_size(
@@ -4444,6 +4579,8 @@ fn show_grid(
                                 tab.selection.clear();
                                 tab.selection.insert(entry_name.clone());
                                 tab.select_anchor = Some(entry_name.clone());
+                                tab.select_cursor = None;
+                                tab.focus_cursor = None;
                             }
                             for name in &tab.selection {
                                 if let Some(e) = tab.listing.entries.iter().find(|e| &e.name == name) {
@@ -4505,6 +4642,8 @@ fn show_grid(
                                     tab.selection.insert(entry_name.clone());
                                 }
                                 tab.select_anchor = Some(entry_name.clone());
+                                tab.select_cursor = None;
+                                tab.focus_cursor = None;
                             } else if mods.shift {
                                 // Range from the anchor to here, as in the list view.
                                 select_range_to(tab, &visible, row * cols + col);
@@ -4512,6 +4651,8 @@ fn show_grid(
                                 tab.selection.clear();
                                 tab.selection.insert(entry_name.clone());
                                 tab.select_anchor = Some(entry_name.clone());
+                                tab.select_cursor = None;
+                                tab.focus_cursor = None;
                             }
                         }
                     }
@@ -4580,10 +4721,12 @@ fn show_grid(
         // beside a row would throw away the selection it was meant to extend.
         if bg.clicked()
             && !ui.input(|i| i.modifiers.ctrl || i.modifiers.shift)
-            && !tab.selection.is_empty()
+            && (!tab.selection.is_empty() || tab.focus_cursor.is_some())
         {
             tab.selection.clear();
             tab.select_anchor = None;
+            tab.select_cursor = None;
+            tab.focus_cursor = None;
             interacted = true;
         }
     }
@@ -5196,5 +5339,64 @@ mod submenu_key_tests {
     fn right_and_left_open_and_close_a_submenu_every_time() {
         steer(false);
         steer(true);
+    }
+
+    #[test]
+    fn focus_cursor_moves_without_changing_selection_and_ctrl_space_toggles() {
+        let mut tab = crate::panes::Tab::new(std::path::PathBuf::from("/tmp"));
+        tab.listing.entries = (1..=10)
+            .map(|n| crate::model::Entry {
+                name: format!("file-{n:02}.txt"),
+                path: std::path::PathBuf::from(format!("/tmp/file-{n:02}.txt")),
+                is_dir: false,
+                is_symlink: false,
+                hidden: false,
+                size: 0,
+                modified: None,
+                meta: Default::default(),
+            })
+            .collect();
+        let visible: Vec<usize> = (0..10).collect();
+
+        // Select all, then unmark 9, 7 and 4 via the independent focus frame.
+        for e in &tab.listing.entries {
+            tab.selection.insert(e.name.clone());
+        }
+        tab.select_anchor = Some("file-10.txt".into());
+        assert_eq!(super::keyboard_position(&tab, &visible), Some(9));
+
+        super::focus_index(&mut tab, &visible, 8);
+        assert_eq!(tab.selection.len(), 10);
+        assert_eq!(tab.focus_cursor.as_deref(), Some("file-09.txt"));
+        super::toggle_index(&mut tab, &visible, 8);
+        assert!(!tab.selection.contains("file-09.txt"));
+
+        super::focus_index(&mut tab, &visible, 6);
+        super::toggle_index(&mut tab, &visible, 6);
+        super::focus_index(&mut tab, &visible, 3);
+        super::toggle_index(&mut tab, &visible, 3);
+
+        let mut kept: Vec<&str> = tab.selection.iter().map(String::as_str).collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            ["file-01.txt", "file-02.txt", "file-03.txt", "file-05.txt", "file-06.txt", "file-08.txt", "file-10.txt"]
+        );
+
+        // Plain arrow selection collapses back to one entry and clears the focus frame.
+        super::select_index(&mut tab, &visible, 0);
+        assert_eq!(tab.selection.len(), 1);
+        assert!(tab.selection.contains("file-01.txt"));
+        assert!(tab.focus_cursor.is_none());
+
+        // Additive range (Ctrl+Shift+arrows): select 1-3, jump focus to 7, add 7-9, shrink back to 7-8.
+        super::select_range_to(&mut tab, &visible, 2);
+        super::focus_index(&mut tab, &visible, 6);
+        super::extend_range_to(&mut tab, &visible, 7);
+        super::extend_range_to(&mut tab, &visible, 8);
+        super::extend_range_to(&mut tab, &visible, 7);
+        let mut kept: Vec<&str> = tab.selection.iter().map(String::as_str).collect();
+        kept.sort();
+        assert_eq!(kept, ["file-01.txt", "file-02.txt", "file-03.txt", "file-07.txt", "file-08.txt"]);
     }
 }

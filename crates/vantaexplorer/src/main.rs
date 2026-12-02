@@ -1830,12 +1830,11 @@ fn app_ui(
         }
         (next, prev)
     });
-    // Ctrl+arrows: the pane that lies that way on screen; left of the leftmost, the sidebar,
-    // and right of the sidebar, the pane again. F6: into the sidebar and back. Not while a
-    // text field has the keys, where Ctrl+arrows go by word.
+    // Ctrl+Alt+arrows: the pane that lies that way on screen; left of the leftmost, the sidebar,
+    // and right of the sidebar, the pane again. F6: into the sidebar and back.
     let keys_free = !modal_open && !root.ctx().text_edit_focused() && !egui::Popup::is_any_open(root.ctx());
     let (to, f6) = root.input_mut(|i| {
-        let ctrl = i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
+        let ctrl_alt = i.modifiers.ctrl && i.modifiers.alt && !i.modifiers.shift;
         let to = [
             (egui::Key::ArrowLeft, panes::Dir::Left),
             (egui::Key::ArrowRight, panes::Dir::Right),
@@ -1843,7 +1842,7 @@ fn app_ui(
             (egui::Key::ArrowDown, panes::Dir::Down),
         ]
         .into_iter()
-        .find(|(k, _)| ctrl && keys_free && i.key_pressed(*k))
+        .find(|(k, _)| ctrl_alt && keys_free && i.key_pressed(*k))
         .map(|(k, d)| {
             i.events.retain(|e| !matches!(e, egui::Event::Key { key, .. } if *key == k));
             d

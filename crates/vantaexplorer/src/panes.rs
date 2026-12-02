@@ -47,6 +47,8 @@ pub struct Tab {
     /// The moving end of a Shift range (Shift+arrow, Shift+click), with the anchor it was made
     /// from: once the anchor changes, it no longer counts.
     pub select_cursor: Option<(String, String)>,
+    /// The entry under the keyboard focus frame when moved independently of the selection.
+    pub focus_cursor: Option<String>,
     pub generation: u64,
     /// A reload's rows as they arrive, shown only once all of them are in and sorted. Swapping
     /// them in chunk by chunk made a big folder shrink to its first chunk, jump its scroll and
@@ -117,6 +119,7 @@ impl Tab {
             selection: HashSet::new(),
             select_anchor: None,
             select_cursor: None,
+            focus_cursor: None,
             generation: 0,
             incoming: Vec::new(),
             swap_whole: false,
@@ -203,6 +206,8 @@ impl Tab {
     fn open(&mut self, path: PathBuf) {
         self.selection.clear();
         self.select_anchor = None;
+        self.select_cursor = None;
+        self.focus_cursor = None;
         self.path_edit = None;
         self.pending_reveal = None;
         self.mark_first = true;
@@ -463,7 +468,7 @@ pub struct Workspace {
     /// Last frame's pane geometry (index, left, top), written by the layout pass.
     /// Runtime-only; used to cycle panes in VISUAL reading order (see visual_order).
     pub visual_rects: Vec<(usize, f32, f32)>,
-    /// Last frame's pane rectangles, for Ctrl+arrows (`neighbor`). Runtime-only.
+    /// Last frame's pane rectangles, for Ctrl+Alt+arrows (`neighbor`). Runtime-only.
     pub pane_boxes: Vec<(usize, egui::Rect)>,
     /// A pane just split off, growing out of the divider, and since when. Runtime-only.
     pub opening: Option<(usize, std::time::Instant)>,

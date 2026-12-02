@@ -185,6 +185,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("Move to...", "", Fire::Transfer { copy: false }, When::MoveToPane),
     cmd("Copy the path as text", "Ctrl+Alt+C", Fire::CopyPath, When::Marked),
     cmd("Select all", "Ctrl+A", key(Key::A, CTRL), When::Always),
+    cmd("Mark or unmark", "Ctrl+Space", key(Key::Space, CTRL), When::Always),
     cmd("Rename", "F2", key(Key::F2, NONE), When::Marked),
     cmd("New folder", "Ctrl+Shift+N", key(Key::N, CTRL_SHIFT), When::Always),
     cmd("Move to the trash", "Delete", key(Key::Delete, NONE), When::Marked),
