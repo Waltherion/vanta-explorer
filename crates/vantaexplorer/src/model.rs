@@ -34,7 +34,7 @@ pub struct Meta {
     pub target: Option<PathBuf>,
     /// In the trash: where it was, and when it was trashed.
     pub trashed: Option<(PathBuf, SystemTime)>,
-    /// In Recent Files: when it was last opened.
+    /// In Recent Files: when it was last opened, or came into Downloads.
     pub used: Option<SystemTime>,
 }
 

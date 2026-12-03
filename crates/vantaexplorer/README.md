@@ -184,7 +184,8 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
 - **Remote** for FUSE and cloud mounts, **Special Folders** from XDG with **Recent Files**
   and the **Trash** among them, and your own **Places** sections. Recent Files is what you
   opened, here and in other programs (`recently-used.xbel`, which Vanta Explorer also writes
-  to), newest first with the folder each file is in. The Trash holds what was trashed on
+  to), and what came into Downloads the last 30 days, newest first with the folder each file
+  is in. The Trash holds what was trashed on
   every drive (each has a trash of its own) in one place.
 - **Right-click to arrange it**: move a section or an entry up or down, rename or remove a
   section of your own, and remove any entry, special folders included. Right-click a folder in

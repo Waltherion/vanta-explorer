@@ -35,7 +35,7 @@ pub enum Column {
     DeletedOn,
     /// In Recent Files: the folder a file is in.
     Location,
-    /// In Recent Files: when it was last opened.
+    /// In Recent Files: when it was last opened, or came into Downloads.
     Used,
 }
 
@@ -140,7 +140,7 @@ impl Column {
             Column::DeletedFrom => "Deleted from",
             Column::DeletedOn => "Deleted",
             Column::Location => "Folder",
-            Column::Used => "Opened",
+            Column::Used => "When",
         }
     }
 

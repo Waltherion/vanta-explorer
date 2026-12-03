@@ -1,6 +1,6 @@
 //! Recent Files: what was opened from Explorer (`recent.jsonl` in its state folder) together
 //! with the desktop's own list (`~/.local/share/recently-used.xbel`, which GTK programs and
-//! most others keep), newest first. A file opened here is written to both, so it shows up under
+//! most others keep) and what is new in Downloads, newest first. A file opened here is written to both, so it shows up under
 //! "Recent" in other programs' dialogs too. The chooser writes neither.
 
 use std::collections::HashMap;
@@ -16,6 +16,13 @@ const SHOWN: usize = 200;
 /// How many different files `recent.jsonl` keeps. It is only appended to, so once it holds
 /// twice as many lines it is written again with the newest of each.
 const KEPT: usize = 300;
+
+/// How far back what came into Downloads is taken in.
+const NEW_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// What browsers call a download until it is done, and then rename.
+const PARTIAL: [&str; 5] = ["part", "crdownload", "download", "partial", "tmp"];
+/// FUSE mounts (cloud drives, sshfs): never looked through.
+const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 
 /// One writer at a time, for the two files.
 static WRITING: Mutex<()> = Mutex::new(());
@@ -49,11 +56,44 @@ pub fn list() -> Vec<(PathBuf, SystemTime)> {
     let mut latest: HashMap<PathBuf, SystemTime> = HashMap::new();
     let jsonl = jsonl_path().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
     let xbel = xbel_path().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
-    for (p, t) in parse_jsonl(&jsonl).into_iter().chain(parse_xbel(&xbel)) {
+    for (p, t) in parse_jsonl(&jsonl).into_iter().chain(parse_xbel(&xbel)).chain(downloads()) {
         let at = latest.entry(p).or_insert(t);
         *at = (*at).max(t);
     }
     newest(latest.into_iter().filter(|(p, _)| p.exists()).collect(), SHOWN)
+}
+
+/// What came into Downloads in the last `NEW_FOR`, with when.
+fn downloads() -> Vec<(PathBuf, SystemTime)> {
+    let home = crate::panes::home_dir();
+    let dir = crate::panes::xdg_user_dir("DOWNLOAD").unwrap_or_else(|| home.join("Downloads"));
+    // xdg-user-dirs points a folder that is not there at $HOME itself: not a Downloads folder.
+    if dir == home || !dir.is_dir() || rustix::fs::statfs(&dir).is_ok_and(|s| s.f_type as u64 == FUSE_SUPER_MAGIC) {
+        return Vec::new();
+    }
+    new_in(&dir, SystemTime::now().checked_sub(NEW_FOR).unwrap_or(SystemTime::UNIX_EPOCH))
+}
+
+/// The entries straight in `dir` that came in (or changed) since `since`: files, and folders
+/// such as an archive unpacked there. Hidden ones and downloads not yet done are left out.
+fn new_in(dir: &Path, since: SystemTime) -> Vec<(PathBuf, SystemTime)> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = e.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                return None;
+            }
+            if path.extension().and_then(|x| x.to_str()).is_some_and(|x| PARTIAL.iter().any(|p| x.eq_ignore_ascii_case(p))) {
+                return None;
+            }
+            let m = e.metadata().ok()?;
+            // Created is when it landed here; a download may keep the server's modified time.
+            let t = m.created().ok().into_iter().chain(m.modified().ok()).max()?;
+            (t >= since).then_some((path, t))
+        })
+        .collect()
 }
 
 fn newest(mut all: Vec<(PathBuf, SystemTime)>, n: usize) -> Vec<(PathBuf, SystemTime)> {
@@ -298,6 +338,21 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn what_is_new_in_downloads() {
+        let dir = std::env::temp_dir().join(format!("vx-recent-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("unpacked")).unwrap();
+        for f in ["film.mkv", "half.mkv.part", ".hidden", "page.crdownload"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let mut found: Vec<String> = new_in(&dir, at(0)).into_iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        found.sort();
+        assert_eq!(found, ["film.mkv", "unpacked"]);
+        assert!(new_in(&dir, SystemTime::now() + Duration::from_secs(60)).is_empty(), "nothing that old");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1105,6 +1105,19 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// A folder xdg-user-dirs names (`key` as in `XDG_<key>_DIR`: "DOWNLOAD", "PICTURES" ...), read
+/// from `user-dirs.dirs`; None when it names none.
+pub fn xdg_user_dir(key: &str) -> Option<PathBuf> {
+    let home = home_dir();
+    let config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
+    let conf = std::fs::read_to_string(config_home.join("user-dirs.dirs")).ok()?;
+    let prefix = format!("XDG_{key}_DIR=");
+    conf.lines().find_map(|l| {
+        let val = l.trim().strip_prefix(&prefix)?.trim_matches('"');
+        Some(PathBuf::from(val.replace("$HOME", &home.to_string_lossy())))
+    })
+}
+
 /// Standard XDG Base Directory fallbacks when the environment leaves them unset.
 const XDG_DEFAULTS: &[(&str, &str)] = &[
     ("XDG_CONFIG_HOME", ".config"),

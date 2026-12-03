@@ -1028,18 +1028,8 @@ fn special_rows() -> Vec<Row> {
         ("TEMPLATES", "Templates", "folder-templates"),
         ("VIDEOS", "Videos", "folder-videos"),
     ];
-    let config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
-    let conf = std::fs::read_to_string(config_home.join("user-dirs.dirs")).unwrap_or_default();
     for (key, fallback_name, icon) in dirs {
-        let path = conf
-            .lines()
-            .find_map(|l| {
-                let l = l.trim();
-                let rest = l.strip_prefix(&format!("XDG_{key}_DIR="))?;
-                let val = rest.trim_matches('"');
-                Some(PathBuf::from(val.replace("$HOME", &home.to_string_lossy())))
-            })
-            .unwrap_or_else(|| home.join(fallback_name));
+        let path = crate::panes::xdg_user_dir(key).unwrap_or_else(|| home.join(fallback_name));
         // xdg-user-dirs points a folder that does not exist at $HOME itself (Omarchy, for one,
         // has no Desktop, Public or Templates), and two keys may share a folder: neither is a
         // row of its own, or Home shows up several times.
