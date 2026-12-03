@@ -45,6 +45,8 @@ pub struct Settings {
     /// after it, so a row is easy to follow to its size and date; true: Name takes the room
     /// left, the other columns at the right edge.
     pub name_fills: bool,
+    /// Tint every second row in the list view so a wide row is easier to follow across columns.
+    pub alternating_rows: bool,
 }
 
 /// How wide the list's columns are (`columnWidths`).
@@ -158,6 +160,7 @@ impl Default for Settings {
             folder_sizes: false,
             column_widths: ColumnWidths::Auto,
             name_fills: false,
+            alternating_rows: true,
         }
     }
 }

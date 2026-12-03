@@ -101,7 +101,8 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   again, drag a title to move its column. Type is there by default; Created,
   Accessed, Permissions, Owner, Group, Link target, Items, Dimensions, Duration, Pages, Git
   state and a Usage bar can be added (`columns`), and with `folderSizes` the Size column adds
-  up what is in each folder. Right-click a title to tick columns on and off. Wider than the pane, the list scrolls sideways (Shift and the
+  up what is in each folder. Right-click a title to tick columns on and off; every second row is
+  lightly tinted (`alternatingRows: false` turns it off). Wider than the pane, the list scrolls sideways (Shift and the
   wheel). In the trash, where each item came from and when it was trashed.
 - **A disk map** (Ctrl+3) shows what takes the room: the folder as rings, each folder as wide
   as its share and its subfolders in the ring outside it. The idea comes from KDE's

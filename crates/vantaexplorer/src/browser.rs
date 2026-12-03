@@ -660,6 +660,12 @@ impl Theme {
     }
 }
 
+/// Subtle tint for odd list rows when `alternatingRows` is on, derived from the text color so it
+/// adapts to both dark and light themes without a separate palette key.
+fn alternating_row_fill(theme: &Theme) -> egui::Color32 {
+    theme.text.gamma_multiply(if theme.is_dark() { 0.13 } else { 0.10 })
+}
+
 fn parse32(hex: &str) -> Option<egui::Color32> {
     let h = hex.trim().strip_prefix('#')?;
     let (r, g, b) = match h.len() {
@@ -3893,6 +3899,9 @@ fn show_rows_view(
                     (true, true) => Some(theme.accent.gamma_multiply(0.42)),
                     (true, false) => Some(theme.accent.gamma_multiply(0.30)),
                     (false, true) => Some(theme.accent.gamma_multiply(0.18)),
+                    (false, false) if !selected && settings.alternating_rows && vi % 2 == 1 => {
+                        Some(alternating_row_fill(theme))
+                    }
                     (false, false) => None,
                 };
                 if let Some(bg) = bg {
@@ -5398,5 +5407,20 @@ mod submenu_key_tests {
         let mut kept: Vec<&str> = tab.selection.iter().map(String::as_str).collect();
         kept.sort();
         assert_eq!(kept, ["file-01.txt", "file-02.txt", "file-03.txt", "file-07.txt", "file-08.txt"]);
+    }
+
+    #[test]
+    fn alternating_row_fill_stays_subtle_on_dark_and_light_themes() {
+        let dark = super::Theme::from_config(&crate::config::Config::from_value(&serde_json::json!({
+            "color": { "background": "#d1000000", "text": "#bd97f7", "accent": "#bd97f7" }
+        })));
+        let light = super::Theme::from_config(&crate::config::Config::from_value(&serde_json::json!({
+            "color": { "background": "#eff0f1", "text": "#232629", "accent": "#3daee9" }
+        })));
+        let hover_alpha = dark.accent.gamma_multiply(0.18).a();
+        let d = super::alternating_row_fill(&dark);
+        let l = super::alternating_row_fill(&light);
+        assert!(d.a() > 0 && d.a() < hover_alpha);
+        assert!(l.a() > 0 && l.a() < hover_alpha);
     }
 }

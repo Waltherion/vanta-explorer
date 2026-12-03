@@ -705,6 +705,10 @@ read a Microsoft calendar.
   // right after it, so a row is easy to follow to its size and date. true: Name takes the room
   // left in the pane, the other columns at its right edge.
   // "nameFills": false,
+
+  // Tint every second row in the list view so a wide row is easier to follow across columns.
+  // false: plain background on every row.
+  // "alternatingRows": true,
 }
 ```
 
