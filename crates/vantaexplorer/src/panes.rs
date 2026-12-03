@@ -666,26 +666,55 @@ impl Workspace {
                     return None;
                 }
                 let tab = take(self);
-                let mut pane = Pane::new(path.clone());
-                pane.tabs = vec![tab];
-                pane.zoom = self.panes[from].zoom;
-                pane.show_hidden = self.panes[from].show_hidden;
-                let new_idx = self.panes.len();
-                self.panes.push(pane);
-                replace_leaf(&mut self.tree, p, |leaf| {
-                    let new = Node::Leaf(new_idx);
-                    let (a, b) = if before { (new, leaf) } else { (leaf, new) };
-                    Node::Split { dir, ratio: 0.5, a: Box::new(a), b: Box::new(b) }
-                });
-                self.active = new_idx;
-                // A pane grows out of the divider only as the second of its split.
-                if !before {
-                    self.opening = Some((new_idx, std::time::Instant::now()));
-                }
+                self.split_with(p, dir, before, tab, from);
                 if self.panes[from].tabs.is_empty() {
                     self.close_now(from);
                 }
                 None
+            }
+        }
+    }
+
+    /// Splits pane `p` at its edge (`dir`, first when `before`) with a new pane holding `tab`,
+    /// looking as pane `like` does.
+    fn split_with(&mut self, p: usize, dir: SplitDir, before: bool, tab: Tab, like: usize) {
+        let mut pane = Pane::new(tab.path().to_path_buf());
+        pane.tabs = vec![tab];
+        if let Some(like) = self.panes.get(like) {
+            pane.zoom = like.zoom;
+            pane.show_hidden = like.show_hidden;
+        }
+        let new_idx = self.panes.len();
+        self.panes.push(pane);
+        replace_leaf(&mut self.tree, p, |leaf| {
+            let new = Node::Leaf(new_idx);
+            let (a, b) = if before { (new, leaf) } else { (leaf, new) };
+            Node::Split { dir, ratio: 0.5, a: Box::new(a), b: Box::new(b) }
+        });
+        self.active = new_idx;
+        // A pane grows out of the divider only as the second of its split.
+        if !before {
+            self.opening = Some((new_idx, std::time::Instant::now()));
+        }
+    }
+
+    /// A tab from another window, dropped here as `to` says (None, or outside: at the end of the
+    /// active pane), opened on `path`.
+    pub fn receive_tab(&mut self, path: PathBuf, to: Option<TabDrop>) {
+        if self.closing.is_some() {
+            return;
+        }
+        let tab = Tab::new(path);
+        match to {
+            Some(TabDrop::Strip(p, at)) if p < self.panes.len() => {
+                self.panes[p].insert_tab(at, tab);
+                self.active = p;
+            }
+            Some(TabDrop::Split(p, dir, before)) if p < self.panes.len() => self.split_with(p, dir, before, tab, p),
+            _ => {
+                let a = self.active.min(self.panes.len().saturating_sub(1));
+                let at = self.panes[a].tabs.len();
+                self.panes[a].insert_tab(at, tab);
             }
         }
     }

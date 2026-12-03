@@ -266,6 +266,8 @@ pub struct State {
     pub shown: Vec<crate::columns::Column>,
     /// Other panes in visual reading order: pane index, 1-based visual number, current folder.
     pub other_panes: Vec<(usize, usize, std::path::PathBuf)>,
+    /// The other Explorer windows: their process, and the folder each shows.
+    pub other_windows: Vec<(u32, std::path::PathBuf)>,
     /// Whether this folder has manually dragged column widths that can be reset.
     pub custom_widths: bool,
     /// Whether columns were ticked on the titles and differ from `explorer.local.jsonc`.
@@ -302,6 +304,8 @@ pub enum Pick {
     MoveTabToPane(usize),
     /// Move the active tab out into a new Explorer window.
     MoveTabNewWindow,
+    /// Move the active tab to the Explorer window of this process.
+    MoveTabToWindow(u32),
     /// Copy (`copy = true`) or move (`copy = false`) the marked entries to `pane`'s folder.
     Transfer { pane: usize, copy: bool },
     /// Change this folder's saved view setting.
@@ -372,7 +376,7 @@ impl State {
             When::Clipboard => self.clipboard,
             When::Panes => self.panes > 1,
             When::Tabs => self.tabs > 1,
-            When::MovableTab => self.panes > 1 || self.tabs > 1,
+            When::MovableTab => self.panes > 1 || self.tabs > 1 || !self.other_windows.is_empty(),
             When::Undo => self.undo,
             When::Redo => self.redo,
             When::Files => self.files,
@@ -679,6 +683,11 @@ fn step_rows(step: Step, query: &str, state: &State, apps: Option<&[crate::apps:
                 .iter()
                 .map(|(idx, n, path)| row(pane_label(*n), &contract(path), true, Pick::MoveTabToPane(*idx), None))
                 .collect();
+            let one = state.other_windows.len() == 1;
+            rows.extend(state.other_windows.iter().enumerate().map(|(i, (pid, folder))| {
+                let label = if one { "Other window".to_string() } else { format!("Window {}", i + 1) };
+                row(label, &contract(folder), true, Pick::MoveTabToWindow(*pid), None)
+            }));
             rows.push(row("New window".into(), "", true, Pick::MoveTabNewWindow, None));
             rows
         }
@@ -967,6 +976,7 @@ mod tests {
             kind: None,
             shown: Vec::new(),
             other_panes: Vec::new(),
+            other_windows: Vec::new(),
             custom_widths: false,
             columns_ticked: false,
             per_folder_view: true,

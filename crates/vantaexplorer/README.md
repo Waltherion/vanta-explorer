@@ -82,8 +82,9 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   `Ctrl+Shift+PgDn` to move a tab along the strip, `Ctrl+Enter` or middle-click a folder to
   open it in a new tab, `Ctrl+Tab` to cycle panes.
 - **Drag a tab** along the strip to move it, onto another pane to move it there, onto a
-  pane's edge to split it with the tab in the new half, or out of the window to open its
-  folder in a new window. Ctrl copies instead. Middle-click closes a tab, and a pane's last
+  pane's edge to split it with the tab in the new half, onto another Vanta Explorer window to
+  move it there (its strip, or a pane's edge, as in this one), or out of the window to open its
+  folder in a new window. "Move tab to..." in the palette lists the other windows too. Ctrl copies instead. Middle-click closes a tab, and a pane's last
   tab closes the pane, as `Ctrl+W` does.
 - **Ctrl+Alt+arrows** go to the pane that lies that way on screen, and left of the leftmost into
   the sidebar. `F6` goes into the sidebar and back: the arrows move through it, Enter opens

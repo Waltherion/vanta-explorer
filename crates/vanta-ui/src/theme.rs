@@ -54,16 +54,16 @@ pub fn legible(c: Color32, light: bool) -> Color32 {
 
 /// egui's own look, for its buttons, menus, fields, tooltips and windows, made from a palette.
 ///
-/// A dark palette gets egui's dark look exactly as it is: that is what every app had before
-/// this existed, and what the dark themes were chosen against. A light palette gets egui's light
-/// look recolored the way KDE's Breeze builds its widgets from a color scheme: the window in the
-/// background color, fields and buttons a step lighter, frames in the text color at a quarter of
-/// its strength, hover and press tinted with the accent, and the selection in the accent itself.
-/// Popups and menus are opaque however translucent the window is.
+/// A light palette gets egui's light look recolored the way KDE's Breeze builds its widgets from
+/// a color scheme: the window in the background color, fields and buttons a step lighter, frames
+/// in the text color at a quarter of its strength, hover and press tinted with the accent, and
+/// the selection in the accent itself. A dark palette the same from egui's dark look (`dark`).
+/// Popups and menus are opaque however translucent the window is: the same color as the window,
+/// told apart by their frame and shadow.
 pub fn visuals(colors: &Colors) -> Visuals {
     let text = Color32::from_rgb(colors.text.r, colors.text.g, colors.text.b);
     if !is_light(text) {
-        return Visuals::dark();
+        return dark(colors, text);
     }
     let accent = Color32::from_rgb(colors.accent.r, colors.accent.g, colors.accent.b);
     let bg = Color32::from_rgb(colors.background.r, colors.background.g, colors.background.b);
@@ -123,6 +123,72 @@ pub fn visuals(colors: &Colors) -> Visuals {
     v.code_bg_color = header;
     v.warn_fg_color = legible(v.warn_fg_color, true);
     v.error_fg_color = legible(color32(colors.error), true);
+    v.window_fill = bg;
+    v.window_stroke = Stroke::new(1.0, frame);
+    v.panel_fill = bg;
+    v.text_cursor.stroke = Stroke::new(2.0, text);
+    v
+}
+
+/// A dark palette's look: menus, fields and buttons in the window's own color (opaque), frames
+/// in the text color at low strength, hover, press and the selection tinted with the accent,
+/// lifted until it shows on the window (a deep green accent on brown would not).
+fn dark(colors: &Colors, text: Color32) -> Visuals {
+    let bg = Color32::from_rgb(colors.background.r, colors.background.g, colors.background.b);
+    // A dark theme that left the background light would put light text on light menus; egui's
+    // own dark gray stands in for it.
+    let bg = if luminance(bg) < luminance(text) && contrast(bg, text) >= 4.5 { bg } else { Color32::from_gray(27) };
+    // Lifted toward white until it stands out from this window, not only from black.
+    let on_bg = |c: Color32| (0..=20).map(|step| mix(c, Color32::WHITE, step as f32 / 20.0)).find(|m| contrast(*m, bg) >= 3.5).unwrap_or(Color32::WHITE);
+    let accent = on_bg(Color32::from_rgb(colors.accent.r, colors.accent.g, colors.accent.b));
+    let field = mix(bg, Color32::BLACK, 0.5);
+    let button = mix(bg, text, 0.10);
+    let header = mix(bg, text, 0.16);
+    // A quarter of the way to the text, more where that hardly shows on the window.
+    let frame = (0..=6).map(|step| mix(bg, text, 0.25 + step as f32 * 0.05)).find(|f| contrast(*f, bg) >= 1.5).unwrap_or(mix(bg, text, 0.55));
+    // The accent's tint as strong as `most`, weaker where the text would not read on it (pink
+    // text on a cyan tint, in Synthwave).
+    let tint = |most: f32| {
+        (0..=8)
+            .map(|step| mix(bg, accent, most * (1.0 - step as f32 / 10.0)))
+            .find(|fill| contrast(text, *fill) >= 3.5)
+            .unwrap_or(mix(bg, accent, most * 0.2))
+    };
+    let hover = tint(0.25);
+    let press = tint(0.40);
+    let selection = tint(0.55);
+
+    let mut v = Visuals::dark();
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = bg;
+    w.noninteractive.weak_bg_fill = bg;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, frame);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, mix(text, bg, 0.2));
+    w.inactive.bg_fill = header;
+    w.inactive.weak_bg_fill = button;
+    w.inactive.bg_stroke = Stroke::new(1.0, frame);
+    w.inactive.fg_stroke = Stroke::new(1.0, text);
+    w.hovered.bg_fill = hover;
+    w.hovered.weak_bg_fill = hover;
+    w.hovered.bg_stroke = Stroke::new(1.0, accent);
+    w.hovered.fg_stroke = Stroke::new(1.5, text);
+    w.active.bg_fill = press;
+    w.active.weak_bg_fill = press;
+    w.active.bg_stroke = Stroke::new(1.0, accent);
+    w.active.fg_stroke = Stroke::new(2.0, text);
+    w.open.bg_fill = bg;
+    w.open.weak_bg_fill = header;
+    w.open.bg_stroke = Stroke::new(1.0, frame);
+    w.open.fg_stroke = Stroke::new(1.0, text);
+
+    v.selection.bg_fill = selection;
+    v.selection.stroke = Stroke::new(1.0, text);
+    v.hyperlink_color = accent;
+    v.faint_bg_color = mix(bg, text, 0.04);
+    v.extreme_bg_color = field;
+    v.code_bg_color = header;
+    v.warn_fg_color = on_bg(v.warn_fg_color);
+    v.error_fg_color = on_bg(color32(colors.error));
     v.window_fill = bg;
     v.window_stroke = Stroke::new(1.0, frame);
     v.panel_fill = bg;
@@ -196,11 +262,48 @@ mod tests {
     }
 
     #[test]
-    fn breeze_dark_gives_egui_s_own_dark_look() {
+    fn a_dark_theme_s_menus_are_its_own_window_color_and_everything_reads() {
         let v = visuals(&breeze_dark());
         assert!(v.dark_mode);
-        assert_eq!(v, Visuals::dark());
-        assert!(visuals(&Palette::default().color).dark_mode, "and so does the Vanta theme");
+        assert_eq!(v.window_fill, Color32::from_rgb(0x20, 0x23, 0x26), "menus in the window's color, opaque");
+        assert!(visuals(&Palette::default().color).dark_mode, "and the default palette is dark too");
+        // Every dark theme Walther has, as background, text, accent: the text reads on every
+        // fill, and hover and the selection show on the menu.
+        for (bg, text, accent) in [
+            ("#000000", "#fef68a", "#fef68a"),
+            ("#202326", "#fcfcfc", "#3daee9"),
+            ("#0a1929", "#d4e7ff", "#1793d1"),
+            ("#0a1a1a", "#00ccff", "#00aa88"),
+            ("#000000", "#ffffff", "#ffffff"),
+            ("#2a1c10", "#cbb892", "#003e00"),
+            ("#0a1018", "#00b5f7", "#00b5f7"),
+            ("#000000", "#00ff41", "#00ff41"),
+            ("#000000", "#ffffff", "#1793d1"),
+            ("#2e3440", "#d8dee9", "#5e81ac"),
+            ("#000000", "#fe5c1d", "#ff8418"),
+            ("#40000000", "#bb86fc", "#bb86fc"),
+            ("#000000", "#ff2038", "#ff5560"),
+            ("#051c24", "#ff009a", "#1dfcff"),
+            ("#000000", "#bd97f7", "#bd97f7"),
+            ("#74386f", "#f0b8cd", "#b0d5f4"),
+        ] {
+            let v = visuals(&colors(bg, text, accent, "#da4453"));
+            assert!(v.dark_mode, "{bg} {text}");
+            for (what, fill, ink) in [
+                ("labels", v.window_fill, v.text_color()),
+                ("buttons", v.widgets.inactive.weak_bg_fill, v.widgets.inactive.fg_stroke.color),
+                ("hovered", v.widgets.hovered.weak_bg_fill, v.widgets.hovered.fg_stroke.color),
+                ("pressed", v.widgets.active.weak_bg_fill, v.widgets.active.fg_stroke.color),
+                ("fields", v.extreme_bg_color, v.text_color()),
+                ("selection", v.selection.bg_fill, v.selection.stroke.color),
+                ("errors", v.window_fill, v.error_fg_color),
+            ] {
+                assert!(contrast(fill, ink) >= 3.0, "{bg}/{text}: {what}, {ink:?} on {fill:?} does not read");
+            }
+            assert_ne!(v.widgets.hovered.weak_bg_fill, v.window_fill, "{bg}/{accent}: hover shows");
+            assert_ne!(v.selection.bg_fill, v.window_fill, "{bg}/{accent}: the selection shows");
+            assert!(contrast(v.window_stroke.color, v.window_fill) > 1.2, "{bg}/{text}: the menu's frame shows");
+        }
     }
 
     #[test]

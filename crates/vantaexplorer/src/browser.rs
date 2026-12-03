@@ -51,6 +51,8 @@ pub enum Action {
     AddToSidebar { index: usize, path: PathBuf },
     /// A tab dragged out of the window: its folder in a window of its own.
     NewWindow(PathBuf),
+    /// This window's last tab went to another window: the window closes.
+    CloseWindow,
     /// Open this folder in a new tab of the active pane (Ctrl+Enter, menu, palette).
     OpenInNewTab(PathBuf),
     /// This folder as the disk map, in the active pane.
@@ -882,7 +884,7 @@ const TAB_EDGE: f32 = 0.25;
 /// Where a tab dropped at `p` goes, and the rectangle that shows it. Outside the window: a
 /// window of its own. On a strip: among its tabs. In a pane: near an edge, a new pane there;
 /// otherwise the last of its tabs. Elsewhere (the sidebar, the status bar): nowhere.
-fn tab_target(ctx: &egui::Context, ws: &Workspace, p: egui::Pos2) -> Option<(crate::panes::TabDrop, egui::Rect)> {
+pub(crate) fn tab_target(ctx: &egui::Context, ws: &Workspace, p: egui::Pos2) -> Option<(crate::panes::TabDrop, egui::Rect)> {
     use crate::panes::TabDrop;
     if !ctx.content_rect().contains(p) {
         return Some((TabDrop::Window, egui::Rect::NOTHING));
@@ -921,16 +923,51 @@ fn tab_target(ctx: &egui::Context, ws: &Workspace, p: egui::Pos2) -> Option<(cra
     None
 }
 
+/// The other Explorer window under the pointer while a tab is dragged outside this one, asked of
+/// Hyprland now and then rather than every frame.
+fn window_under(ctx: &egui::Context) -> crate::windows::Under {
+    let id = egui::Id::new("vx-tab-drag-window");
+    let seen: Option<(std::time::Instant, crate::windows::Under)> = ctx.data(|d| d.get_temp(id));
+    match seen {
+        Some((at, found)) if at.elapsed() < std::time::Duration::from_millis(120) => found,
+        _ => {
+            let found = crate::windows::under_cursor();
+            ctx.data_mut(|d| d.insert_temp(id, (std::time::Instant::now(), found)));
+            found
+        }
+    }
+}
+
 /// Follows a dragged tab: shows where it would go, and moves it there when it is let go (a
-/// copy with Ctrl held). Out of the window it opens in a window of its own.
+/// copy with Ctrl held). Out of the window it goes to the Explorer window it is let go over, or
+/// opens in a window of its own.
 fn tab_drag(ui: &egui::Ui, ws: &mut Workspace, view: &View) {
     let ctx = ui.ctx();
     let id = egui::Id::new(TAB_DRAG);
     let Some(drag) = ctx.data(|d| d.get_temp::<TabDrag>(id)) else { return };
     let (pos, down, ctrl) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.modifiers.ctrl));
     let target = pos.and_then(|p| tab_target(ctx, ws, p));
+    let outside = matches!(target, Some((crate::panes::TabDrop::Window, _)));
+    let other = if outside { window_under(ctx) } else { None };
     if !down {
         ctx.data_mut(|d| d.remove_temp::<TabDrag>(id));
+        ctx.data_mut(|d| d.remove::<(std::time::Instant, crate::windows::Under)>(egui::Id::new("vx-tab-drag-window")));
+        // Asked again as it is let go: the pointer may have moved since.
+        let other = if outside { crate::windows::under_cursor() } else { None };
+        if let Some((pid, at)) = other {
+            let path = ws.panes.get(drag.pane).and_then(|p| p.tabs.get(drag.tab)).map(|t| t.path().to_path_buf());
+            if path.is_some_and(|p| crate::windows::send_tab(pid, Some(at), &p)) {
+                if !ctrl {
+                    let last = ws.panes.len() == 1 && ws.panes[drag.pane].tabs.len() == 1;
+                    if last {
+                        view.actions.borrow_mut().push(Action::CloseWindow);
+                    } else {
+                        let _ = ws.drop_tab(drag.pane, drag.tab, crate::panes::TabDrop::Window, false);
+                    }
+                }
+                return;
+            }
+        }
         if let Some((to, _)) = target {
             if let Some(folder) = ws.drop_tab(drag.pane, drag.tab, to, ctrl) {
                 view.actions.borrow_mut().push(Action::NewWindow(folder));
@@ -941,7 +978,6 @@ fn tab_drag(ui: &egui::Ui, ws: &mut Workspace, view: &View) {
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tab-drag-layer")));
     let accent = view.theme.accent;
-    let outside = matches!(target, Some((crate::panes::TabDrop::Window, _)));
     match &target {
         Some((crate::panes::TabDrop::Strip(..), mark)) if mark.width() < 10.0 => {
             painter.rect_filled(*mark, 1.5, accent);
@@ -956,8 +992,12 @@ fn tab_drag(ui: &egui::Ui, ws: &mut Workspace, view: &View) {
     // says where it is going.
     if let Some(p) = pos {
         let screen = ctx.content_rect();
-        let label = if outside { format!("{}  \u{2192} new window", drag.title) } else { drag.title.clone() };
-        let label = if ctrl && !outside { format!("{label}  (copy)") } else { label };
+        let label = match (outside, other.is_some()) {
+            (true, true) => format!("{}  \u{2192} that window", drag.title),
+            (true, false) => format!("{}  \u{2192} new window", drag.title),
+            _ => drag.title.clone(),
+        };
+        let label = if ctrl && (!outside || other.is_some()) { format!("{label}  (copy)") } else { label };
         let font = egui::TextStyle::Button.resolve(ui.style());
         let galley = painter.layout_no_wrap(label, font, view.theme.text);
         let size = galley.size() + egui::vec2(16.0, 8.0);

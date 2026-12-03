@@ -37,6 +37,7 @@ mod sidebar;
 mod text;
 mod thumbs;
 mod views;
+mod windows;
 mod vk;
 mod watch;
 
@@ -268,6 +269,7 @@ fn main() -> Result<()> {
         focused: true,
         last_session_save: Instant::now(),
         session_heir: (session.is_none() && start_folder.is_none() && chooser.is_none()).then(Instant::now),
+        windows: chooser.is_none().then(windows::Listener::new),
         session,
         chooser,
         chooser_prefs,
@@ -525,6 +527,8 @@ struct App {
     chooser_prefs: chooser::Prefs,
     /// What the process exits with once the event loop has ended.
     exit_code: i32,
+    /// Where other Explorer windows reach this one (`windows`). None in the chooser.
+    windows: Option<windows::Listener>,
 }
 
 impl ApplicationHandler for App {
@@ -798,6 +802,19 @@ impl ApplicationHandler for App {
         }
         dirty |= self.ws.poll();
         dirty |= self.drives.poll();
+        // What other Explorer windows ask: the folder this one shows, or to take a tab.
+        while let Some((req, asked)) = self.windows.as_ref().and_then(windows::Listener::poll) {
+            match asked {
+                Some(windows::Asked::Folder) => req.reply(self.ws.active_pane().tab_ref().path().to_string_lossy()),
+                Some(windows::Asked::Tab { at, path }) => {
+                    let to = at.and_then(|(x, y)| browser::tab_target(&gfx.egui_ctx, &self.ws, egui::pos2(x, y))).map(|(to, _)| to);
+                    self.ws.receive_tab(path, to);
+                    req.reply("ok");
+                    dirty = true;
+                }
+                None => req.reply("error: unknown request"),
+            }
+        }
         if let Some(done) = self.drives.take_eject_result() {
             let msg = match done {
                 Ok(dev) => format!("{dev} can be removed"),
@@ -1603,6 +1620,11 @@ fn draw(
                     }
                 }
             }
+            browser::Action::CloseWindow => {
+                if chooser.is_none() {
+                    app_ops.close_now = true;
+                }
+            }
             browser::Action::NewWindow(folder) => {
                 // A window of its own on the folder, as `vantaexplorer <folder>` opens one.
                 let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(&folder).spawn());
@@ -2277,6 +2299,7 @@ fn app_ui(
             kind: tab.kind,
             shown: colstate::shown(&settings.columns),
             other_panes,
+            other_windows: windows::others(root.ctx()),
             custom_widths,
             columns_ticked: colstate::ticked(&settings.columns),
             per_folder_view,
@@ -2384,6 +2407,20 @@ fn app_ui(
                     let t = ws.panes[from].active_tab;
                     let at = ws.panes[dest].tabs.len();
                     ws.drop_tab(from, t, panes::TabDrop::Strip(dest, at), false);
+                }
+            }
+            Some(palette::Pick::MoveTabToWindow(pid)) => {
+                let from = ws.active;
+                let t = ws.panes[from].active_tab;
+                let path = ws.panes[from].tab_ref().path().to_path_buf();
+                if windows::send_tab(pid, None, &path) {
+                    if ws.panes.len() == 1 && ws.panes[from].tabs.len() == 1 {
+                        actions_out.borrow_mut().push(browser::Action::CloseWindow);
+                    } else {
+                        let _ = ws.drop_tab(from, t, panes::TabDrop::Window, false);
+                    }
+                } else {
+                    actions_out.borrow_mut().push(browser::Action::Toast("That window did not answer".into()));
                 }
             }
             Some(palette::Pick::MoveTabNewWindow) => {
