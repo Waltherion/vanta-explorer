@@ -397,18 +397,55 @@ pub fn read(pkg: &mut Package) -> Result<RichDoc, String> {
     let mut blocks = Vec::new();
     r.body(body, &mut blocks);
     let note = (r.blocks > super::MAX_BLOCKS).then(|| "The rest of the document is not shown.".to_string());
-    let page = page_setup(body);
     let sect = body.children().rfind(|c| w(*c, "sectPr"));
+    let page = sections(&mut blocks, sect.map(section).unwrap_or_default());
     let header = sect.and_then(|s| r.running(s, "headerReference", &dir));
     let footer = sect.and_then(|s| r.running(s, "footerReference", &dir));
     Ok(RichDoc { blocks, images: r.pictures.images, sheets: None, note, page, base_pt: normal_pt, header, footer, slides: None })
 }
 
-/// The page of the document's last section, the one `w:body` ends with; a document with several
-/// is shown on the last one's pages throughout.
-fn page_setup(body: Node) -> PageSetup {
+/// A section as Word writes it (`w:sectPr`): its page, and whether it starts on the same page
+/// as the one before (`continuous`).
+#[derive(Clone, Copy, Default)]
+struct Sect {
+    page: PageSetup,
+    continuous: bool,
+}
+
+/// Word says what a section is at its END: in the last paragraph of each section, and in
+/// `w:body` itself for the last. `blocks` has a `Block::Section` where each ended, holding that
+/// one; they are turned round here to say what starts there, and the first section's page is
+/// returned. `last` is the body's own.
+fn sections(blocks: &mut [Block], last: Sect) -> PageSetup {
+    let mut ends: Vec<Sect> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Section { page, new_page } => Some(Sect { page: *page, continuous: !*new_page }),
+            _ => None,
+        })
+        .collect();
+    ends.push(last);
+    let mut next = ends.iter().skip(1);
+    for b in blocks.iter_mut() {
+        if let Block::Section { page, new_page } = b {
+            let starts = next.next().copied().unwrap_or(last);
+            let ending = *page;
+            *page = starts.page;
+            // A continuous section runs on on the same page only when the page stays the same.
+            *new_page = !(starts.continuous && starts.page == ending);
+        }
+    }
+    ends[0].page
+}
+
+/// What a `w:sectPr` says.
+fn section(sect: Node) -> Sect {
+    Sect { page: page_setup(sect), continuous: child(sect, "type").and_then(val).is_some_and(|t| t == "continuous") }
+}
+
+/// The page a `w:sectPr` sets up.
+fn page_setup(sect: Node) -> PageSetup {
     let mut page = PageSetup::default();
-    let Some(sect) = body.children().rfind(|c| w(*c, "sectPr")) else { return page };
     let twips = |n: Node, name: &str| attr(n, name).and_then(|v| v.parse::<f32>().ok()).map(|t| t / 20.0);
     if let Some(sz) = child(sect, "pgSz") {
         page.width = twips(sz, "w").unwrap_or(page.width);
@@ -558,6 +595,10 @@ impl Reader<'_> {
         self.inline(p, &rpr, &mut para.inlines, &mut extra, &mut page_break);
         out.push(Block::Para(para));
         out.extend(extra);
+        // The last paragraph of a section says what the section was (`sections`).
+        if let Some(s) = ppr.and_then(|pp| child(pp, "sectPr")).map(section) {
+            out.push(Block::Section { page: s.page, new_page: !s.continuous });
+        }
         if page_break {
             out.push(Block::PageBreak);
         }

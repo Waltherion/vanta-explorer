@@ -37,7 +37,7 @@ pub struct RichDoc {
     pub sheets: Option<Vec<String>>,
     /// Said under the document, e.g. that it was cut short.
     pub note: Option<String>,
-    /// The page the text is set on.
+    /// The page the text is set on, in the first section (`Block::Section` starts the others).
     pub page: PageSetup,
     /// The size of the document's normal text, in points.
     pub base_pt: f32,
@@ -177,6 +177,9 @@ pub enum Block {
     Table(Table),
     Sheet(Sheet),
     PageBreak,
+    /// A section of its own from here, on pages set up so (a landscape table in a portrait
+    /// report). `new_page` false: it carries on where the last one ended, on the same page.
+    Section { page: PageSetup, new_page: bool },
 }
 
 #[derive(Clone, Default)]
@@ -261,6 +264,43 @@ pub struct Sheet {
     pub cols: usize,
     pub more_rows: bool,
     pub more_cols: bool,
+    /// Pictures over the cells (a logo on an invoice).
+    pub pictures: Vec<SheetPicture>,
+}
+
+/// A picture on a sheet: the cell it hangs from (0-based), how far into that cell it starts, and
+/// its size, in pixels as spreadsheets count them (96 to the inch, a row 20 high, a column 64 wide).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetPicture {
+    pub image: usize,
+    pub col: usize,
+    pub row: usize,
+    pub dx: f32,
+    pub dy: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// A spreadsheet's usual row height and column width, in pixels.
+const SHEET_ROW_PX: f32 = 20.0;
+const SHEET_COL_PX: f32 = 64.0;
+
+impl Sheet {
+    /// Takes `pictures` in, with rows and columns enough to show them: one over empty cells
+    /// below the last row with something in it would otherwise not be reached.
+    fn with_pictures(mut self, pictures: Vec<SheetPicture>) -> Self {
+        for p in &pictures {
+            let last_row = (p.row + ((p.dy + p.h) / SHEET_ROW_PX).ceil() as usize).min(MAX_ROWS);
+            while self.rows.len() < last_row {
+                let n = self.rows.len() as u32 + 1;
+                self.rows.push((n, Vec::new()));
+            }
+            let last_col = (p.col + ((p.dx + p.w) / SHEET_COL_PX).ceil() as usize).min(MAX_COLS);
+            self.cols = self.cols.max(last_col);
+        }
+        self.pictures = pictures.into_iter().filter(|p| p.row < MAX_ROWS && p.col < MAX_COLS).collect();
+        self
+    }
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]

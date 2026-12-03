@@ -155,6 +155,8 @@ struct ListLevel {
 #[derive(Default)]
 struct Styles {
     styles: HashMap<String, (Option<String>, Props)>,
+    /// Paragraph and table styles that start a new page on a master page of their own.
+    masters: HashMap<String, String>,
     lists: HashMap<String, HashMap<u8, ListLevel>>,
     normal_pt: f32,
 }
@@ -172,6 +174,9 @@ impl Styles {
                 } else if is(n, "style", "style") {
                     if let Some(name) = attr(n, "style", "name") {
                         s.styles.insert(name.to_string(), (attr(n, "style", "parent-style-name").map(str::to_string), read_props(n)));
+                        if let Some(master) = attr(n, "style", "master-page-name").filter(|m| !m.is_empty()) {
+                            s.masters.insert(name.to_string(), master.to_string());
+                        }
                     }
                 } else if is(n, "text", "list-style") {
                     let Some(name) = attr(n, "style", "name") else { continue };
@@ -228,6 +233,10 @@ struct Reader<'p> {
     base: Props,
     /// In a slide's outline: its master's name, whose `-outlineN` styles give each list level.
     outline: Option<String>,
+    /// The page of each master page, for a paragraph or table that starts one (`Styles::masters`).
+    pages: HashMap<String, PageSetup>,
+    /// How deep in tables the text being read is: a page starts only outside them.
+    in_table: u32,
 }
 
 fn read_both(pkg: &mut Package) -> Result<(String, Option<String>), String> {
@@ -246,7 +255,8 @@ pub fn text(pkg: &mut Package) -> Result<RichDoc, String> {
     docs.push(&doc);
     let styles = Styles::read(&docs);
     let body = doc.descendants().find(|n| is(*n, "office", "text")).ok_or("no text in the document")?;
-    let mut r = Reader { pkg, styles, pictures: Pictures::default(), blocks: 0, counters: Vec::new(), base: Props::default(), outline: None };
+    let mut r = Reader { pkg, styles, pictures: Pictures::default(), blocks: 0, counters: Vec::new(), base: Props::default(), outline: None, pages: HashMap::new(), in_table: 0 };
+    r.pages = styles_doc.as_ref().map(master_pages).unwrap_or_default();
     let mut blocks = Vec::new();
     r.body(body, &mut blocks, None, 0);
     let note = (r.blocks > super::MAX_BLOCKS).then(|| "The rest of the document is not shown.".to_string());
@@ -275,6 +285,16 @@ pub fn text(pkg: &mut Package) -> Result<RichDoc, String> {
                 page.margin[2] += h + gap;
             }
             page = page.sane();
+        }
+    }
+    // A section on the first master page is on the page worked out above, with room for its
+    // header and footer.
+    let first = styles_doc.as_ref().map(page_setup).unwrap_or_default();
+    for b in &mut blocks {
+        if let Block::Section { page: p, .. } = b {
+            if *p == first {
+                *p = page;
+            }
         }
     }
     Ok(RichDoc { blocks, images: r.pictures.images, sheets: None, note, page, base_pt, header, footer, slides: None })
@@ -410,7 +430,7 @@ pub fn presentation(pkg: &mut Package) -> Result<RichDoc, String> {
     let body = doc.descendants().find(|n| is(*n, "office", "presentation")).ok_or("no slides in the presentation")?;
     let mut page = styles_doc.as_ref().map(page_setup).unwrap_or(PageSetup { width: 793.7, height: 446.5, ..PageSetup::default() });
     (page.margin, page.header, page.footer) = ([0.0; 4], 0.0, 0.0);
-    let mut r = Reader { pkg, styles, pictures: Pictures::default(), blocks: 0, counters: Vec::new(), base: Props::default(), outline: None };
+    let mut r = Reader { pkg, styles, pictures: Pictures::default(), blocks: 0, counters: Vec::new(), base: Props::default(), outline: None, pages: HashMap::new(), in_table: 0 };
     let pages: Vec<Node> = body.children().filter(|c| is(*c, "draw", "page")).collect();
     let mut slides = Vec::new();
     for pg in pages.iter().take(MAX_SLIDES) {
@@ -569,7 +589,25 @@ impl Reader<'_> {
 
 /// The page of the master page called Standard (the one a document starts on), or of the first.
 fn page_setup(styles: &roxmltree::Document) -> PageSetup {
-    let Some(layout) = page_layout(styles) else { return PageSetup::default() };
+    page_layout(styles).map(layout_setup).unwrap_or_default()
+}
+
+/// Every master page's page, by the master page's name.
+fn master_pages(styles: &roxmltree::Document) -> HashMap<String, PageSetup> {
+    styles
+        .descendants()
+        .filter(|m| is(*m, "style", "master-page"))
+        .filter_map(|m| {
+            let name = attr(m, "style", "name")?;
+            let layout = attr(m, "style", "page-layout-name")?;
+            let layout = styles.descendants().find(|l| is(*l, "style", "page-layout") && attr(*l, "style", "name") == Some(layout))?;
+            Some((name.to_string(), layout_setup(layout)))
+        })
+        .collect()
+}
+
+/// What a `style:page-layout` sets up.
+fn layout_setup(layout: Node) -> PageSetup {
     let Some(props) = layout.children().find(|c| is(*c, "style", "page-layout-properties")) else { return PageSetup::default() };
     let mut page = PageSetup::default();
     let len = |name: &str| attr(props, "fo", name).and_then(length_pt);
@@ -621,6 +659,7 @@ impl Reader<'_> {
                 self.list(c, out, style.as_deref(), depth + 1);
             } else if is(c, "table", "table") {
                 self.blocks += 1;
+                self.page_start(attr(c, "table", "style-name"), out);
                 let t = self.table(c);
                 out.push(Block::Table(t));
             } else if is(c, "text", "section") || is(c, "text", "index-body") || is(c, "text", "table-of-content") || is(c, "text", "alphabetical-index") {
@@ -672,6 +711,7 @@ impl Reader<'_> {
 
     fn paragraph(&mut self, p: Node, out: &mut Vec<Block>, marker: Option<String>, depth: u8) {
         self.blocks += 1;
+        self.page_start(attr(p, "text", "style-name"), out);
         let mut props = self.base.clone();
         if let Some(master) = self.outline.as_deref().filter(|_| depth > 1) {
             props.over(&self.styles.props(Some(&format!("{master}-outline{depth}"))));
@@ -768,8 +808,22 @@ impl Reader<'_> {
     fn table(&mut self, t: Node) -> Table {
         let mut widths = Vec::new();
         let mut rows = Vec::new();
+        self.in_table += 1;
         self.table_rows(t, &mut widths, &mut rows);
+        self.in_table -= 1;
         Table { widths, rows }
+    }
+
+    /// A paragraph or table in style `style` that puts itself on a master page of its own starts
+    /// a new section there, on that page.
+    fn page_start(&self, style: Option<&str>, out: &mut Vec<Block>) {
+        if self.in_table > 0 {
+            return;
+        }
+        let page = style.and_then(|s| self.styles.masters.get(s)).and_then(|m| self.pages.get(m));
+        if let Some(page) = page {
+            out.push(Block::Section { page: *page, new_page: true });
+        }
     }
 
     fn table_rows(&mut self, t: Node, widths: &mut Vec<f32>, rows: &mut Vec<Vec<Cell>>) {
@@ -811,10 +865,44 @@ pub fn sheet(pkg: &mut Package, page: u32) -> Result<RichDoc, String> {
     }
     let names = tables.iter().enumerate().map(|(i, t)| attr(*t, "table", "name").map(str::to_string).unwrap_or_else(|| format!("Sheet{}", i + 1))).collect();
     let t = tables[(page as usize).min(tables.len() - 1)];
-    Ok(RichDoc { blocks: vec![Block::Sheet(calc_sheet(t))], images: Vec::new(), sheets: Some(names), note: None, page: PageSetup::default(), base_pt: 11.0, header: None, footer: None, slides: None })
+    let (sheet, wanted) = calc_sheet(t);
+    let mut pictures = Pictures::default();
+    let placed = wanted
+        .into_iter()
+        .filter_map(|(href, mut at)| {
+            at.image = pictures.get(pkg, href.trim_start_matches("./")).ok()?;
+            Some(at)
+        })
+        .collect();
+    Ok(RichDoc { blocks: vec![Block::Sheet(sheet.with_pictures(placed))], images: pictures.images, sheets: Some(names), note: None, page: PageSetup::default(), base_pt: 11.0, header: None, footer: None, slides: None })
 }
 
-fn calc_sheet(t: Node) -> Sheet {
+/// A picture in a Calc sheet (`draw:frame` with an image), at the cell `col`, `row` it is
+/// anchored to, or (`None`) at its own place on the sheet: the image it shows, and where.
+fn calc_picture(frame: Node, cell: Option<(usize, usize)>) -> Option<(String, super::SheetPicture)> {
+    let href = frame.children().find(|c| is(*c, "draw", "image")).and_then(|i| attr(i, "xlink", "href"))?;
+    let px = |name: &str| attr(frame, "svg", name).and_then(length_pt).map(|pt| pt * 96.0 / 72.0);
+    let (w, h) = (px("width")?, px("height")?);
+    let (x, y) = (px("x").unwrap_or(0.0), px("y").unwrap_or(0.0));
+    let (col, dx, row, dy) = match cell {
+        Some((col, row)) => (col, x, row, y),
+        None => {
+            let (col, row) = ((x / super::SHEET_COL_PX) as usize, (y / super::SHEET_ROW_PX) as usize);
+            (col, x - col as f32 * super::SHEET_COL_PX, row, y - row as f32 * super::SHEET_ROW_PX)
+        }
+    };
+    Some((href.to_string(), super::SheetPicture { image: 0, col, row, dx, dy, w, h }))
+}
+
+/// The sheet `t`, and the pictures on it with the images they want.
+fn calc_sheet(t: Node) -> (Sheet, Vec<(String, super::SheetPicture)>) {
+    // Pictures placed on the sheet itself rather than in a cell.
+    let mut wanted: Vec<(String, super::SheetPicture)> = t
+        .children()
+        .filter(|c| is(*c, "table", "shapes"))
+        .flat_map(|s| s.children().filter(|c| is(*c, "draw", "frame")))
+        .filter_map(|f| calc_picture(f, None))
+        .collect();
     let mut rows: Vec<(u32, Vec<SheetCell>)> = Vec::new();
     let (mut more_rows, mut more_cols) = (false, false);
     let mut num = 1u32;
@@ -831,6 +919,9 @@ fn calc_sheet(t: Node) -> Sheet {
             let text: Vec<String> = cell.children().filter(|c| is(*c, "text", "p")).map(|p| p.descendants().filter(|d| d.is_text()).filter_map(|d| d.text()).collect()).collect();
             let text = text.join("\n");
             let right = matches!(attr(cell, "office", "value-type"), Some("float" | "percentage" | "currency" | "date" | "time"));
+            for f in cell.children().filter(|c| is(*c, "draw", "frame")) {
+                wanted.extend(calc_picture(f, Some((cells.len(), num.saturating_sub(1) as usize))));
+            }
             for _ in 0..rep {
                 if cells.len() >= super::MAX_COLS {
                     if !text.is_empty() {
@@ -871,7 +962,7 @@ fn calc_sheet(t: Node) -> Sheet {
         dense.push((n, cells));
         expect = n + 1;
     }
-    Sheet { rows: dense, cols, more_rows, more_cols }
+    (Sheet { rows: dense, cols, more_rows, more_cols, pictures: Vec::new() }, wanted)
 }
 
 fn collect_rows<'a, 'i>(n: Node<'a, 'i>, out: &mut Vec<Node<'a, 'i>>) {

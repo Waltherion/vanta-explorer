@@ -523,3 +523,102 @@ fn an_impress_presentation_has_its_slides_over_its_master_page() {
     let ShapeContent::Text(t) = &shape.content else { panic!() };
     assert_eq!((t.anchor, paras(&t.blocks)[0].align), (VAnchor::Middle, Align::Center), "text in a drawn shape sits in its middle");
 }
+
+#[test]
+fn a_landscape_section_in_a_word_document_gets_its_own_pages() {
+    let sect = |w: u32, h: u32, kind: &str| format!(r#"<w:sectPr>{kind}<w:pgSz w:w="{w}" w:h="{h}"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/></w:sectPr>"#);
+    let document = format!(
+        r#"<w:document {W}><w:body>
+        <w:p><w:r><w:t>portrait</w:t></w:r></w:p>
+        <w:p><w:pPr>{}</w:pPr><w:r><w:t>end of the first</w:t></w:r></w:p>
+        <w:p><w:r><w:t>landscape</w:t></w:r></w:p>
+        <w:p><w:pPr>{}</w:pPr></w:p>
+        <w:p><w:r><w:t>portrait again</w:t></w:r></w:p>
+        {}
+        </w:body></w:document>"#,
+        sect(11906, 16838, ""),
+        sect(16838, 11906, ""),
+        sect(11906, 16838, r#"<w:type w:val="continuous"/>"#),
+    );
+    let path = package("sections.docx", &[("word/document.xml", s(&document))]);
+    let doc = render(&path, "docx", 0).unwrap();
+    assert!(doc.page.height > doc.page.width, "the first section is portrait");
+    let starts: Vec<(PageSetup, bool)> = doc.blocks.iter().filter_map(|b| if let Block::Section { page, new_page } = b { Some((*page, *new_page)) } else { None }).collect();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0].0.width > starts[0].0.height && starts[0].1, "the second is landscape, on a new page");
+    assert!(starts[1].0.height > starts[1].0.width && starts[1].1, "the third is portrait; continuous, but the page changes, so a new page");
+}
+
+#[test]
+fn a_writer_paragraph_on_a_landscape_master_page_starts_a_section() {
+    let styles = format!(
+        r#"<office:document-styles {ODF}><office:automatic-styles>
+        <style:page-layout style:name="pm1"><style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm" fo:margin="2cm"/></style:page-layout>
+        <style:page-layout style:name="pm2"><style:page-layout-properties fo:page-width="29.7cm" fo:page-height="21cm" fo:margin="2cm"/></style:page-layout>
+        </office:automatic-styles><office:master-styles>
+        <style:master-page style:name="Standard" style:page-layout-name="pm1"/>
+        <style:master-page style:name="Landscape" style:page-layout-name="pm2"/>
+        </office:master-styles></office:document-styles>"#
+    );
+    let content = format!(
+        r#"<office:document-content {ODF}><office:automatic-styles>
+        <style:style style:name="P1" style:family="paragraph" style:master-page-name="Landscape"/>
+        </office:automatic-styles><office:body><office:text>
+        <text:p>portrait</text:p>
+        <text:p text:style-name="P1">landscape</text:p>
+        </office:text></office:body></office:document-content>"#
+    );
+    let path = package("sections.odt", &[("content.xml", s(&content)), ("styles.xml", s(&styles))]);
+    let doc = render(&path, "odt", 0).unwrap();
+    assert!(doc.page.height > doc.page.width);
+    let wide = doc.blocks.iter().find_map(|b| if let Block::Section { page, .. } = b { Some(*page) } else { None }).expect("a section");
+    assert!(wide.width > wide.height);
+}
+
+#[test]
+fn a_picture_on_an_excel_sheet_is_placed_on_its_cell() {
+    let workbook = format!(r#"<workbook {XL}><sheets><sheet name="Faktura" sheetId="1" r:id="rId1"/></sheets></workbook>"#);
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let sheet = format!(r#"<worksheet {XL}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Logo</t></is></c></row></sheetData><drawing r:id="rId1"/></worksheet>"#);
+    let sheet_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="../drawings/drawing1.xml"/></Relationships>"#;
+    // From C5, 128 x 40 pixels (1219200 x 381000 EMU).
+    let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <xdr:oneCellAnchor><xdr:from><xdr:col>2</xdr:col><xdr:colOff>95250</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="1219200" cy="381000"/>
+        <xdr:pic><xdr:blipFill><a:blip r:embed="rId1"/></xdr:blipFill></xdr:pic><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>"#;
+    let drawing_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="../media/image1.png"/></Relationships>"#;
+    let path = package(
+        "pic.xlsx",
+        &[
+            ("xl/workbook.xml", s(&workbook)),
+            ("xl/_rels/workbook.xml.rels", s(rels)),
+            ("xl/worksheets/sheet1.xml", s(&sheet)),
+            ("xl/worksheets/_rels/sheet1.xml.rels", s(sheet_rels)),
+            ("xl/drawings/drawing1.xml", s(drawing)),
+            ("xl/drawings/_rels/drawing1.xml.rels", s(drawing_rels)),
+            ("xl/media/image1.png", png()),
+        ],
+    );
+    let doc = render(&path, "xlsx", 0).unwrap();
+    let Block::Sheet(sh) = &doc.blocks[0] else { panic!("not a sheet") };
+    assert_eq!(doc.images.len(), 1);
+    assert_eq!(sh.pictures, [SheetPicture { image: 0, col: 2, row: 4, dx: 10.0, dy: 0.0, w: 128.0, h: 40.0 }]);
+    assert!(sh.rows.len() >= 6 && sh.cols >= 5, "rows 5 and 6 and columns C to E, to show it below the text");
+}
+
+#[test]
+fn a_picture_in_a_calc_cell_is_placed_on_that_cell() {
+    let content = format!(
+        r#"<office:document-content {ODF}><office:body><office:spreadsheet><table:table table:name="Ark1">
+        <table:table-row><table:table-cell office:value-type="string"><text:p>Logo</text:p></table:table-cell></table:table-row>
+        <table:table-row><table:table-cell/><table:table-cell><draw:frame svg:width="1in" svg:height="0.5in" svg:x="0in" svg:y="0in"><draw:image xlink:href="Pictures/logo.png"/></draw:frame></table:table-cell></table:table-row>
+        </table:table></office:spreadsheet></office:body></office:document-content>"#
+    );
+    let path = package("pic.ods", &[("content.xml", s(&content)), ("Pictures/logo.png", png())]);
+    let doc = render(&path, "ods", 0).unwrap();
+    let Block::Sheet(sh) = &doc.blocks[0] else { panic!("not a sheet") };
+    assert_eq!(doc.images.len(), 1);
+    assert_eq!(sh.pictures.len(), 1);
+    let p = &sh.pictures[0];
+    assert_eq!((p.col, p.row), (1, 1), "B2");
+    assert!((p.w - 96.0).abs() < 0.5 && (p.h - 48.0).abs() < 0.5, "an inch is 96 pixels: {p:?}");
+}

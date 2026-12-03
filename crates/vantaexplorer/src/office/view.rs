@@ -1,7 +1,7 @@
 //! Drawing a `RichDoc` in the preview pane: a text document on its pages, as it would print, a
 //! workbook's sheet as a grid.
 
-use super::{Align, Block, Field, Geom, Inline, Para, Shape, ShapeContent, Slide, VAnchor, RichDoc, Sheet, SpanStyle, Table};
+use super::{Align, Block, Field, Geom, Inline, PageSetup, Para, Shape, ShapeContent, Slide, VAnchor, RichDoc, Sheet, SpanStyle, Table};
 use crate::browser::Theme;
 use egui::text::LayoutJob;
 
@@ -81,33 +81,53 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, rich: &Rich, theme: &Theme, dar
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
     if let [Block::Sheet(sheet)] = rich.doc.blocks.as_slice() {
         let body = egui::TextStyle::Body.resolve(child.style()).size;
-        sheet_view(&mut child, sheet, theme, body);
+        sheet_view(&mut child, sheet, &rich.textures, theme, body);
         return;
     }
     if let Some(slides) = &rich.doc.slides {
         slides_view(&mut child, rich, slides, theme, dark);
         return;
     }
-    let page = rich.doc.page;
     let mut shown_page = None;
     let out = egui::ScrollArea::vertical().id_salt("preview-doc").auto_shrink([false, false]).show(&mut child, |ui| {
         crate::browser::take_preview_scroll(ui);
         let width = ui.available_width();
-        let s = ((width - 2.0 * PAGE_GAP) / page.width).max(0.05);
-        let [mt, mr, mb, ml] = page.margin.map(|m| m * s);
-        let (pw, ph) = (page.width * s, page.height * s);
+        let sections = split_sections(&rich.doc.blocks, rich.doc.page);
+        // One scale for every page, so the text is the same size throughout: the widest page
+        // (a landscape one among portrait) fills the pane, the others stand narrower.
+        let widest = sections.iter().map(|(page, _)| page.width).fold(0.0f32, f32::max);
+        let s = ((width - 2.0 * PAGE_GAP) / widest).max(0.05);
         let lay = Lay { painter: ui.painter().clone(), textures: &rich.textures, s, base: rich.doc.base_pt, dark, page_no: std::cell::Cell::new((1, 1)) };
         let paper = lay.tone(egui::Color32::WHITE);
         let ink = lay.tone(INK);
-        let pieces = lay.blocks(&rich.doc.blocks, pw - ml - mr);
-        let (placed, pages) = paginate(&pieces, ph - mt - mb);
+        // Each section set on its own pages: its pieces, where they stand, and its first page.
+        let mut laid = Vec::new();
+        let mut pages: Vec<PageSetup> = Vec::new();
+        for (page, blocks) in &sections {
+            let [mt, mr, mb, ml] = page.margin.map(|m| m * s);
+            let pieces = lay.blocks(blocks, page.width * s - ml - mr);
+            let (placed, n) = paginate(&pieces, page.height * s - mt - mb);
+            laid.push((pieces, placed, pages.len()));
+            pages.extend(std::iter::repeat_n(*page, n));
+        }
+        // Where each page starts, down the pane.
+        let mut tops = Vec::with_capacity(pages.len());
+        let mut y = PAGE_GAP;
+        for page in &pages {
+            tops.push(y);
+            y += page.height * s + PAGE_GAP;
+        }
         let note_h = if rich.doc.note.is_some() { 24.0 } else { 0.0 };
-        let total = PAGE_GAP + pages as f32 * (ph + PAGE_GAP) + note_h;
+        let total = y + note_h;
         let (area, _) = ui.allocate_exact_size(egui::vec2(width, total), egui::Sense::hover());
         let visible = ui.clip_rect();
-        let page_rect = |i: usize| egui::Rect::from_min_size(egui::pos2(area.min.x + (width - pw) / 2.0, area.min.y + PAGE_GAP + i as f32 * (ph + PAGE_GAP)), egui::vec2(pw, ph));
+        let page_rect = |i: usize| {
+            let (pw, ph) = (pages[i].width * s, pages[i].height * s);
+            egui::Rect::from_min_size(egui::pos2(area.min.x + (width - pw) / 2.0, area.min.y + tops[i]), egui::vec2(pw, ph))
+        };
         let painter = ui.painter();
-        for i in 0..pages {
+        let count = pages.len();
+        for i in 0..count {
             let r = page_rect(i);
             if !r.expand(8.0).intersects(visible) {
                 continue;
@@ -119,51 +139,77 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, rich: &Rich, theme: &Theme, dar
                 painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)), egui::StrokeKind::Outside);
             }
         }
-        // Headers and footers, set for each page in view with its number.
-        for i in 0..pages {
+        // Headers and footers, set for each page in view with its number, in its own margins.
+        for (i, &page) in pages.iter().enumerate() {
             let r = page_rect(i);
             if !r.intersects(visible) {
                 continue;
             }
-            lay.page_no.set((i + 1, pages));
+            let [_, mr, _, ml] = page.margin.map(|m| m * s);
+            lay.page_no.set((i + 1, count));
             let pt = painter.with_clip_rect(r.intersect(visible));
             for (running, at_top) in [(&rich.doc.header, true), (&rich.doc.footer, false)] {
                 let Some(blocks) = running.as_ref().map(|r| r.for_page(i)).filter(|b| !b.is_empty()) else { continue };
-                let (items, h) = Lay::stack(lay.blocks(blocks, pw - ml - mr));
-                let y = if at_top { page.header * s } else { ph - page.footer * s - h };
+                let (items, h) = Lay::stack(lay.blocks(blocks, r.width() - ml - mr));
+                let y = if at_top { page.header * s } else { r.height() - page.footer * s - h };
                 let offset = (r.min + egui::vec2(ml, y)).to_vec2();
                 for item in &items {
                     item.paint(&pt, offset, ink);
                 }
             }
         }
-        for p in &placed {
-            let r = page_rect(p.page);
-            if !r.intersects(visible) {
-                continue;
-            }
-            let top = r.min + egui::vec2(ml, mt + p.at);
-            let piece = &pieces[p.piece];
-            let whole = p.y0 <= 0.0 && p.y1 >= piece.h;
-            let clip = if whole { r } else { egui::Rect::from_min_max(egui::pos2(r.min.x, top.y), egui::pos2(r.max.x, top.y + p.y1 - p.y0)).intersect(r) };
-            let pt = painter.with_clip_rect(clip.intersect(visible));
-            let offset = top.to_vec2() - egui::vec2(0.0, p.y0);
-            for item in &piece.items {
-                item.paint(&pt, offset, ink);
+        for (pieces, placed, first) in &laid {
+            for p in placed {
+                let i = first + p.page;
+                let r = page_rect(i);
+                if !r.intersects(visible) {
+                    continue;
+                }
+                let [mt, _, _, ml] = pages[i].margin.map(|m| m * s);
+                let top = r.min + egui::vec2(ml, mt + p.at);
+                let piece = &pieces[p.piece];
+                let whole = p.y0 <= 0.0 && p.y1 >= piece.h;
+                let clip = if whole { r } else { egui::Rect::from_min_max(egui::pos2(r.min.x, top.y), egui::pos2(r.max.x, top.y + p.y1 - p.y0)).intersect(r) };
+                let pt = painter.with_clip_rect(clip.intersect(visible));
+                let offset = top.to_vec2() - egui::vec2(0.0, p.y0);
+                for item in &piece.items {
+                    item.paint(&pt, offset, ink);
+                }
             }
         }
         if let Some(note) = &rich.doc.note {
-            let y = area.min.y + PAGE_GAP + pages as f32 * (ph + PAGE_GAP);
-            painter.text(egui::pos2(area.center().x, y + 4.0), egui::Align2::CENTER_TOP, note, egui::TextStyle::Small.resolve(ui.style()), theme.text.gamma_multiply(0.6));
+            painter.text(egui::pos2(area.center().x, area.min.y + y + 4.0), egui::Align2::CENTER_TOP, note, egui::TextStyle::Small.resolve(ui.style()), theme.text.gamma_multiply(0.6));
         }
-        if pages > 1 {
-            let middle = visible.center().y - area.min.y - PAGE_GAP / 2.0;
-            shown_page = Some((((middle / (ph + PAGE_GAP)).floor().max(0.0) as usize).min(pages - 1) + 1, pages));
+        if count > 1 {
+            let middle = visible.center().y - area.min.y;
+            let n = tops.iter().rposition(|t| *t - PAGE_GAP / 2.0 <= middle).unwrap_or(0);
+            shown_page = Some((n + 1, count));
         }
     });
     if let Some((n, of)) = shown_page {
         page_badge(&child, out.inner_rect, n, of);
     }
+}
+
+/// The document's sections, each with the page it is set on: split where a section starts on a
+/// new page, or on a page set up differently. `first` is the first section's page.
+fn split_sections(blocks: &[Block], first: PageSetup) -> Vec<(PageSetup, &[Block])> {
+    let mut out = Vec::new();
+    let (mut page, mut from) = (first, 0);
+    for (i, b) in blocks.iter().enumerate() {
+        if let Block::Section { page: next, new_page } = b {
+            if *new_page || *next != page {
+                out.push((page, &blocks[from..i]));
+                (page, from) = (*next, i + 1);
+            }
+        }
+    }
+    out.push((page, &blocks[from..]));
+    out.retain(|(_, b)| !b.is_empty());
+    if out.is_empty() {
+        out.push((first, &blocks[..0]));
+    }
+    out
 }
 
 /// Which page is in view, in the corner as a PDF reader says it.
@@ -460,6 +506,8 @@ impl Lay<'_> {
                 // Only a workbook has sheets, and it is drawn by `sheet_view`.
                 Block::Sheet(_) => {}
                 Block::PageBreak => page_break = true,
+                // Sections are set apart before this (`split_sections`).
+                Block::Section { .. } => {}
             }
             if page_break {
                 if let Some(first) = out.get_mut(at) {
@@ -670,7 +718,7 @@ impl Lay<'_> {
 }
 
 /// A sheet as a grid, only the visible rows laid out.
-fn sheet_view(ui: &mut egui::Ui, s: &Sheet, theme: &Theme, body: f32) {
+fn sheet_view(ui: &mut egui::Ui, s: &Sheet, textures: &[egui::TextureHandle], theme: &Theme, body: f32) {
     let font = egui::FontId::proportional(body * 0.9);
     let row_h = (body * 1.6).round();
     let char_w = body * 0.55;
@@ -698,8 +746,11 @@ fn sheet_view(ui: &mut egui::Ui, s: &Sheet, theme: &Theme, body: f32) {
 
     egui::ScrollArea::both().id_salt("preview-sheet").auto_shrink([false, false]).show_rows(ui, row_h, s.rows.len() + 1, |ui, range| {
         crate::browser::take_preview_scroll(ui);
+        // The top left of the sheet (its header row), however far it is scrolled.
+        let mut origin = None;
         for i in range {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(total, row_h), egui::Sense::hover());
+            origin.get_or_insert(rect.min - egui::vec2(0.0, i as f32 * row_h));
             let p = ui.painter();
             let mut x = rect.min.x;
             let head = egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(head_w, row_h));
@@ -727,6 +778,21 @@ fn sheet_view(ui: &mut egui::Ui, s: &Sheet, theme: &Theme, body: f32) {
                 x += w;
             }
             p.line_segment([rect.left_bottom(), rect.right_bottom()], line);
+        }
+        // Pictures over the cells, from the cell each hangs from, at the sheet's scale: a row
+        // here is as high as `row_h`, where the spreadsheet's is 20 pixels.
+        if let Some(origin) = origin {
+            let k = row_h / 20.0;
+            let p = ui.painter().with_clip_rect(ui.clip_rect());
+            for pic in &s.pictures {
+                let Some(tex) = textures.get(pic.image) else { continue };
+                let x = head_w + widths.iter().take(pic.col).sum::<f32>() + pic.dx * k;
+                let y = (pic.row + 1) as f32 * row_h + pic.dy * k;
+                let r = egui::Rect::from_min_size(origin + egui::vec2(x, y), egui::vec2(pic.w * k, pic.h * k));
+                if r.intersects(p.clip_rect()) {
+                    p.image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                }
+            }
         }
     });
 }

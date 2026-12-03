@@ -2,7 +2,7 @@
 //! show the value Excel saved with them, in the cell's number format; dates are recognized by
 //! theirs and written ISO.
 
-use super::{Block, Package, RichDoc, Sheet, SheetCell};
+use super::{Block, Package, Pictures, RichDoc, Sheet, SheetCell, SheetPicture};
 use roxmltree::Node;
 use std::collections::HashMap;
 
@@ -38,8 +38,64 @@ pub fn read(pkg: &mut Package, page: u32) -> Result<RichDoc, String> {
     let part = rels.get(rid).cloned().ok_or("a sheet the workbook lists is missing")?;
     let text = pkg.text(&part).ok_or("a sheet the workbook lists is missing")?;
     let doc = super::xml(&text)?;
-    let sheet = sheet(&doc, &shared, &formats, date1904, Seps::system());
-    Ok(RichDoc { blocks: vec![Block::Sheet(sheet)], images: Vec::new(), sheets: Some(sheets.into_iter().map(|(n, _)| n).collect()), note: None, page: Default::default(), base_pt: 11.0, header: None, footer: None, slides: None })
+    let mut pictures = Pictures::default();
+    let placed = drawing(pkg, &doc, &part, &mut pictures);
+    let sheet = sheet(&doc, &shared, &formats, date1904, Seps::system()).with_pictures(placed);
+    Ok(RichDoc { blocks: vec![Block::Sheet(sheet)], images: pictures.images, sheets: Some(sheets.into_iter().map(|(n, _)| n).collect()), note: None, page: Default::default(), base_pt: 11.0, header: None, footer: None, slides: None })
+}
+
+/// EMU (English Metric Units) to a pixel: 914400 to the inch, 96 pixels to it.
+const EMU_PX: f32 = 9525.0;
+
+/// The pictures of the sheet at `part` (`doc`): its drawing's, each where it is anchored.
+/// Charts and shapes in the drawing are left out.
+fn drawing(pkg: &mut Package, doc: &roxmltree::Document, part: &str, pictures: &mut Pictures) -> Vec<SheetPicture> {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("xl/worksheets", part));
+    let Some(rid) = doc.descendants().find(|n| n.is_element() && local(*n) == "drawing").and_then(|n| attr(n, "id")) else { return Vec::new() };
+    let rels = super::relationships(pkg, &format!("{dir}/_rels/{file}.rels"), dir);
+    let Some(drawing) = rels.get(rid).cloned() else { return Vec::new() };
+    let Some(text) = pkg.text(&drawing) else { return Vec::new() };
+    let Ok(d) = super::xml(&text) else { return Vec::new() };
+    let (ddir, dfile) = drawing.rsplit_once('/').unwrap_or(("xl/drawings", drawing.as_str()));
+    let media = super::relationships(pkg, &format!("{ddir}/_rels/{dfile}.rels"), ddir);
+    let mut out = Vec::new();
+    for anchor in d.root_element().children().filter(|n| n.is_element() && matches!(local(*n), "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor")) {
+        let Some(pic) = anchor.descendants().find(|n| n.is_element() && local(*n) == "pic") else { continue };
+        let Some(name) = pic.descendants().find(|n| n.is_element() && local(*n) == "blip").and_then(|b| attr(b, "embed")).and_then(|id| media.get(id)) else { continue };
+        let Ok(image) = pictures.get(pkg, name) else { continue };
+        if let Some(p) = anchored(anchor, pic, image) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Where a drawing anchor puts its picture, and how big it is.
+fn anchored(anchor: Node, pic: Node, image: usize) -> Option<SheetPicture> {
+    let num = |n: Node, name: &str| el(n, name).and_then(|c| c.text()).and_then(|t| t.trim().parse::<f32>().ok());
+    let emu = |n: Node, name: &str| attr(n, name).and_then(|v| v.parse::<f32>().ok()).map(|v| v / EMU_PX);
+    // The picture's own size, where the file gives it.
+    let ext = pic.descendants().find(|n| n.is_element() && local(*n) == "xfrm").and_then(|x| el(x, "ext")).or_else(|| el(anchor, "ext"));
+    let size = ext.and_then(|e| Some((emu(e, "cx")?, emu(e, "cy")?)));
+    let cell = |n: Node| Some((num(n, "col")? as usize, num(n, "colOff").unwrap_or(0.0) / EMU_PX, num(n, "row")? as usize, num(n, "rowOff").unwrap_or(0.0) / EMU_PX));
+    let (col, dx, row, dy) = match local(anchor) {
+        "absoluteAnchor" => {
+            let pos = el(anchor, "pos")?;
+            let (x, y) = (emu(pos, "x")?, emu(pos, "y")?);
+            let (col, row) = ((x / super::SHEET_COL_PX) as usize, (y / super::SHEET_ROW_PX) as usize);
+            (col, x - col as f32 * super::SHEET_COL_PX, row, y - row as f32 * super::SHEET_ROW_PX)
+        }
+        _ => cell(el(anchor, "from")?)?,
+    };
+    // Without a size of its own, the cells it is stretched over, counted at their usual size.
+    let (w, h) = match size {
+        Some(s) => s,
+        None => {
+            let (tc, tdx, tr, tdy) = cell(el(anchor, "to")?)?;
+            ((tc as f32 - col as f32) * super::SHEET_COL_PX + tdx - dx, (tr as f32 - row as f32) * super::SHEET_ROW_PX + tdy - dy)
+        }
+    };
+    (w > 0.0 && h > 0.0).then_some(SheetPicture { image, col, row, dx, dy, w, h })
 }
 
 /// The text of every shared string, in order. Rich text is flattened; phonetic runs are left out.
@@ -136,7 +192,7 @@ fn sheet(doc: &roxmltree::Document, shared: &[String], formats: &[Kind], date190
     let mut cols = 0usize;
     let (mut more_rows, mut more_cols) = (false, false);
     let Some(data) = doc.descendants().find(|n| n.is_element() && local(*n) == "sheetData") else {
-        return Sheet { rows, cols, more_rows, more_cols };
+        return Sheet { rows, cols, more_rows, more_cols, pictures: Vec::new() };
     };
     let mut next_row = 1u32;
     for row in data.children().filter(|n| n.is_element() && local(*n) == "row") {
@@ -181,7 +237,7 @@ fn sheet(doc: &roxmltree::Document, shared: &[String], formats: &[Kind], date190
         dense.push((num, cells));
         expect = num + 1;
     }
-    Sheet { rows: dense, cols, more_rows, more_cols }
+    Sheet { rows: dense, cols, more_rows, more_cols, pictures: Vec::new() }
 }
 
 /// What a cell shows.
