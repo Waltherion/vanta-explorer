@@ -109,6 +109,20 @@ pub struct ListChange {
 /// More changes than this at once are not shown moving: a folder filled or emptied wholesale.
 const MAX_SHOWN_CHANGES: usize = 300;
 
+/// The order a folder opens in, coming from one sorted `before`: Recent Files the last opened
+/// first, and leaving it, its own columns given back for the usual order.
+fn sort_for(path: &Path, before: crate::model::SortSpec) -> crate::model::SortSpec {
+    use crate::columns::Column;
+    use crate::model::{SortKey, SortSpec};
+    if crate::recent::is_recent(path) {
+        SortSpec { key: SortKey::Extra(Column::Used), ascending: false }
+    } else if matches!(before.key, SortKey::Extra(Column::Used | Column::Location)) {
+        SortSpec::default()
+    } else {
+        before
+    }
+}
+
 impl Tab {
     pub fn new(path: PathBuf) -> Self {
         let mut t = Self {
@@ -139,6 +153,7 @@ impl Tab {
             change: None,
             reloading: false,
         };
+        t.listing.sort = sort_for(&t.listing.path, t.listing.sort);
         t.reload();
         t
     }
@@ -150,6 +165,9 @@ impl Tab {
     pub fn title(&self) -> String {
         if crate::fileops::in_trash(&self.listing.path) {
             return "Trash".into();
+        }
+        if crate::recent::is_recent(&self.listing.path) {
+            return "Recent Files".into();
         }
         self.listing
             .path
@@ -221,7 +239,7 @@ impl Tab {
         self.generation += 1;
         self.change = None;
         self.reloading = false;
-        let sort = self.listing.sort;
+        let sort = sort_for(&path, self.listing.sort);
         self.listing = Listing::new(path.clone(), self.generation);
         self.listing.sort = sort;
         self.rx = Some(spawn_listing(path, self.generation, self.search_query()));
@@ -250,8 +268,9 @@ impl Tab {
     }
 
     pub fn up(&mut self) {
-        // The trash is a place of its own, not a folder inside ~/.local/share.
-        if crate::fileops::in_trash(&self.listing.path) {
+        // The trash is a place of its own, not a folder inside ~/.local/share; Recent Files has
+        // no parent either.
+        if crate::fileops::in_trash(&self.listing.path) || crate::recent::is_recent(&self.listing.path) {
             return;
         }
         if let Some(parent) = self.listing.path.parent() {
@@ -1118,12 +1137,12 @@ fn is_var_cont(b: u8) -> bool {
 }
 
 /// Expands `$VAR`, `${VAR}` and a leading `~` in a typed path; unknown variables stay as written.
+/// Spaces are kept: a name may begin or end with one.
 pub fn expand_path(s: &str) -> PathBuf {
     expand_path_with(s, &home_dir(), lookup_env)
 }
 
 fn expand_path_with(s: &str, home: &std::path::Path, lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
-    let s = s.trim();
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -1465,7 +1484,7 @@ mod tests {
         assert_eq!(exp("~/Billeder"), PathBuf::from("/home/alice/Billeder"));
         assert_eq!(exp("$XDG_CONFIG_HOME/vanta"), PathBuf::from("/home/alice/.config/vanta"));
         assert_eq!(exp("${XDG_CONFIG_HOME}/hypr"), PathBuf::from("/home/alice/.config/hypr"));
-        assert_eq!(exp("  /mnt/$USER/Øvelser  "), PathBuf::from("/mnt/alice/Øvelser"));
+        assert_eq!(exp("/mnt/$USER/Øvelser "), PathBuf::from("/mnt/alice/Øvelser "));
         assert_eq!(exp("$UNKNOWN/foo"), PathBuf::from("$UNKNOWN/foo"));
         assert_eq!(exp("${UNKNOWN}/foo"), PathBuf::from("${UNKNOWN}/foo"));
         assert_eq!(exp("${BAD-NAME}/foo"), PathBuf::from("${BAD-NAME}/foo"));

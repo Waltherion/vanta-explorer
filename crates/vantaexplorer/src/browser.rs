@@ -1305,8 +1305,8 @@ fn show_pane(
                     tab.path_edit_focused = false;
                     // Clickable breadcrumb segments.
                     // The trash is one place, on every drive at once: "Trash", not the home
-                    // trash's files/ folder it happens to start from.
-                    let in_trash = crate::fileops::in_trash(tab.path());
+                    // trash's files/ folder it happens to start from. Recent Files likewise.
+                    let in_trash = crate::fileops::in_trash(tab.path()) || crate::recent::is_recent(tab.path());
                     let comps: Vec<PathBuf> = if in_trash {
                         vec![tab.path().to_path_buf()]
                     } else {
@@ -1321,7 +1321,7 @@ fn show_pane(
                     };
                     let labels: Vec<String> = comps
                         .iter()
-                        .map(|c| if in_trash { "Trash".to_string() } else {
+                        .map(|c| if in_trash { tab.title() } else {
                             c.file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| "/".into())
@@ -2504,19 +2504,22 @@ impl Glider {
     }
 }
 
-/// Arrow-key browsing on the active pane. `columns` is 1 for the list, the cell count per row
-/// for the grid. Returns the visible-index to move to, if any, and whether Shift was held (the
-/// range from the anchor grows or shrinks to it instead of the selection moving).
-///
 /// What an arrow or page key does to the selection.
 #[derive(Clone, Copy, PartialEq)]
 enum NavMode {
+    /// The selection moves to the entry.
     Select,
+    /// Shift: the range from the anchor grows or shrinks to it.
     Range,
+    /// Ctrl+Shift: a range added on top of what is already marked.
     ExtendRange,
+    /// Ctrl: only the focus frame moves.
     Focus,
 }
 
+/// Arrow-key browsing on the active pane. `columns` is 1 for the list, the cell count per row
+/// for the grid. Returns the visible-index to move to, if any, and what to do there.
+///
 /// Gated on wants_keyboard_input so typing in the path field or a rename box never moves the
 /// selection underneath the cursor.
 fn keyboard_nav(
@@ -2788,7 +2791,7 @@ fn entry_context_menu(
             for app in &candidates {
                 if ui.button(&app.name).clicked() {
                     for t in &targets {
-                        crate::model::log_recent(t);
+                        crate::recent::log(t);
                     }
                     crate::apps::launch_many(app, &targets);
                     ui.close();
@@ -3700,7 +3703,7 @@ fn show_rows_view(
             spec.ascending = !spec.ascending;
         } else {
             spec.key = key;
-            spec.ascending = true;
+            spec.ascending = key.first_ascending();
         }
         tab.listing.apply_sort();
         interacted = true;

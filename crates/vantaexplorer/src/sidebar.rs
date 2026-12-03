@@ -1,5 +1,5 @@
-//! The sidebar: mounted disks, remote/cloud, XDG special folders, recent files, and the
-//! user's own Places sections.
+//! The sidebar: mounted disks, remote/cloud, XDG special folders (with Recent Files and the
+//! trash among them), and the user's own Places sections.
 //!
 //! Config lives in ~/.config/vanta/explorer-sidebar.jsonc, a real file that no theme links to.
 //! Section content is user data and must survive theme switches; only colours come from the
@@ -28,8 +28,7 @@ pub const DEFAULT_SIDEBAR: &str = r##"// Vanta Explorer, sidebar contents.
   "sections": [
     { "id": "mounted" },
     { "id": "remote" },
-    { "id": "special" },
-    { "id": "recent" }
+    { "id": "special" }
 
     // Example of your own section:
     // { "name": "Dotfiles", "paths": ["~/.config", "~/.config/hypr"] }
@@ -40,7 +39,8 @@ pub const DEFAULT_SIDEBAR: &str = r##"// Vanta Explorer, sidebar contents.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Section {
-    /// Built-in identifier: "mounted" | "remote" | "special" | "recent". None for custom.
+    /// Built-in identifier: "mounted" | "remote" | "special". None for custom. ("recent", a
+    /// section of its own once, is moved among the special folders: `migrate_recent`.)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Custom section heading. Ignored for built-ins (they have fixed titles).
@@ -65,7 +65,6 @@ impl Section {
             Some("mounted") => "Mounted Disks".into(),
             Some("remote") => "Remote".into(),
             Some("special") => "Special Folders".into(),
-            Some("recent") => "Recent Files".into(),
             _ => self.name.clone().unwrap_or_else(|| "Places".into()),
         }
     }
@@ -84,7 +83,7 @@ pub struct SidebarConfig {
 impl Default for SidebarConfig {
     fn default() -> Self {
         Self {
-            sections: ["mounted", "remote", "special", "recent"]
+            sections: ["mounted", "remote", "special"]
                 .iter()
                 .map(|id| Section { id: Some((*id).into()), ..Default::default() })
                 .collect(),
@@ -372,6 +371,7 @@ impl Sidebar {
                 dirty = true;
             }
         }
+        dirty |= migrate_recent(&mut self.config);
         // Edits are collected and applied after the loop so we never mutate the vector we
         // are iterating.
         let mut move_up: Option<usize> = None;
@@ -402,23 +402,8 @@ impl Sidebar {
                     let section = self.config.sections[i].clone();
 
                     // --- heading ---
-                    let is_recent = section.id.as_deref() == Some("recent");
-                    if is_recent {
-                        let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 22.0));
-                        let bg_resp = ui.interact(rect, ui.id().with(i).with("recent_bg"), egui::Sense::click());
-                        if bg_resp.hovered() {
-                            ui.painter().rect_filled(rect, 2.0, theme.accent.gamma_multiply(0.18));
-                        }
-                        let entered = reach(ui, rect, &mut seen) && k.enter;
-                        if entered {
-                            self.focused = false;
-                        }
-                        if entered || bg_resp.clicked() {
-                            clicked = Some(PathBuf::from("vantaexplorer://recent"));
-                        }
-                    }
                     // A heading the keys are on: Enter folds it, F10 opens its menu.
-                    let heading_here = !is_recent && cursor == Some(seen);
+                    let heading_here = cursor == Some(seen);
 
                     ui.horizontal(|ui| {
                         let renaming_this =
@@ -439,25 +424,20 @@ impl Sidebar {
                                 }
                             }
                         } else {
-                            if !is_recent {
-                                let chevron = if section.collapsed {
-                                    Glyph::ChevronRight
-                                } else {
-                                    Glyph::ChevronDown
-                                };
-                                if glyph::button(
-                                    ui,
-                                    chevron,
-                                    true,
-                                    "",
-                                    theme.text.gamma_multiply(0.75),
-                                    theme.accent_text,
-                                ) {
-                                    toggle = Some(i);
-                                }
+                            let chevron = if section.collapsed {
+                                Glyph::ChevronRight
                             } else {
-                                // Match the width of the chevron button (18.0) so the text aligns with other headings.
-                                ui.allocate_space(egui::vec2(18.0, 18.0));
+                                Glyph::ChevronDown
+                            };
+                            if glyph::button(
+                                ui,
+                                chevron,
+                                true,
+                                "",
+                                theme.text.gamma_multiply(0.75),
+                                theme.accent_text,
+                            ) {
+                                toggle = Some(i);
                             }
                             let resp = ui.add(
                                 egui::Button::new(
@@ -468,11 +448,7 @@ impl Sidebar {
                                 .frame(false),
                             );
                             if resp.clicked() || (heading_here && k.enter) {
-                                if is_recent {
-                                    clicked = Some(PathBuf::from("vantaexplorer://recent"));
-                                } else {
-                                    toggle = Some(i);
-                                }
+                                toggle = Some(i);
                             }
                             // Custom sections rename on double-click; built-in titles are fixed.
                             if !section.is_builtin() && resp.double_clicked() {
@@ -498,6 +474,8 @@ impl Sidebar {
                                         for p in &gone {
                                             let label = if crate::fileops::in_trash(p) {
                                                 "Trash".to_string()
+                                            } else if crate::recent::is_recent(p) {
+                                                "Recent Files".to_string()
                                             } else {
                                                 p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
                                             };
@@ -529,12 +507,10 @@ impl Sidebar {
                             });
                         }
                     });
-                    if !is_recent {
-                        let line = egui::Rect::from_min_size(egui::pos2(ui.min_rect().left(), ui.min_rect().bottom() - 20.0), egui::vec2(ui.available_width(), 20.0));
-                        reach(ui, line, &mut seen);
-                    }
+                    let line = egui::Rect::from_min_size(egui::pos2(ui.min_rect().left(), ui.min_rect().bottom() - 20.0), egui::vec2(ui.available_width(), 20.0));
+                    reach(ui, line, &mut seen);
 
-                    if section.collapsed || section.id.as_deref() == Some("recent") {
+                    if section.collapsed {
                         continue;
                     }
 
@@ -777,7 +753,6 @@ impl Sidebar {
                 .collect(),
             Some("remote") => self.rows_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default(),
             Some("special") => self.special_list(section),
-            Some("recent") => self.recent_rows(),
             _ => section.paths.iter().map(|p| folder_row(expand(p), INDENT)).collect(),
         }
     }
@@ -805,10 +780,6 @@ impl Sidebar {
             }
         }
         out
-    }
-
-    fn recent_rows(&self) -> Vec<Row> {
-        Vec::new() // Rendered purely as a clickable heading now.
     }
 
 }
@@ -1088,6 +1059,15 @@ fn special_rows() -> Vec<Row> {
         });
     }
 
+    // Places of their own, not folders in Home: as far in as Home.
+    out.push(Row {
+        label: "Recent Files".into(),
+        path: PathBuf::from(crate::recent::PATH),
+        icons: vec!["folder-recent".into(), "document-open-recent".into()],
+        usage: None,
+        indent: INDENT,
+        eject: None,
+    });
     // The trash view is the home trash's files/ folder; browser.rs recognises it and swaps
     // in Restore / Empty Trash for the usual menu.
     let trash = crate::fileops::trash_files_dir();
@@ -1097,11 +1077,31 @@ fn special_rows() -> Vec<Row> {
             path: trash,
             icons: vec!["user-trash".into()],
             usage: None,
-            indent: INDENT * 2.0,
+            indent: INDENT,
                     eject: None,
         });
     }
     out
+}
+
+/// Recent Files was a section of its own, a heading without entries; now it is a place among
+/// the special folders, before the trash. A hidden one stays out, remembered as removed (it
+/// comes back from the section's menu). Once: the old section is gone after it.
+fn migrate_recent(cfg: &mut SidebarConfig) -> bool {
+    let Some(at) = cfg.sections.iter().position(|s| s.id.as_deref() == Some("recent")) else { return false };
+    let old = cfg.sections.remove(at);
+    let recent = crate::recent::PATH.to_string();
+    if let Some(special) = cfg.sections.iter_mut().find(|s| s.id.as_deref() == Some("special")) {
+        if old.hidden {
+            if !special.removed.contains(&recent) {
+                special.removed.push(recent);
+            }
+        } else if !special.paths.is_empty() && !special.paths.contains(&recent) {
+            let trash = special.paths.iter().position(|p| crate::fileops::in_trash(&expand(p)));
+            special.paths.insert(trash.unwrap_or(special.paths.len()), recent);
+        }
+    }
+    true
 }
 
 /// Store paths under $HOME as "~/..." so the file stays portable and readable.
@@ -1127,6 +1127,24 @@ fn expand(s: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_old_recent_section_moves_before_the_trash_once() {
+        let trash = contract(&crate::fileops::trash_files_dir());
+        let recent = Section { id: Some("recent".into()), ..Default::default() };
+        let mut cfg = SidebarConfig { sections: vec![recent.clone(), special(&["/h", "/h/Music", &trash])] };
+        assert!(migrate_recent(&mut cfg));
+        assert_eq!(cfg.sections.len(), 1);
+        assert_eq!(cfg.sections[0].paths, ["/h", "/h/Music", crate::recent::PATH, trash.as_str()]);
+        assert!(!migrate_recent(&mut cfg), "once");
+
+        // Hidden, it stays out, and the section's menu can bring it back.
+        let hidden = Section { hidden: true, ..recent };
+        let mut cfg = SidebarConfig { sections: vec![hidden, special(&["/h"])] };
+        assert!(migrate_recent(&mut cfg));
+        assert_eq!(cfg.sections[0].paths, ["/h"]);
+        assert_eq!(cfg.sections[0].removed, [crate::recent::PATH]);
+    }
 
     fn special(paths: &[&str]) -> Section {
         Section { id: Some("special".into()), paths: paths.iter().map(|p| p.to_string()).collect(), ..Default::default() }

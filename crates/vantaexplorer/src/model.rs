@@ -34,6 +34,8 @@ pub struct Meta {
     pub target: Option<PathBuf>,
     /// In the trash: where it was, and when it was trashed.
     pub trashed: Option<(PathBuf, SystemTime)>,
+    /// In Recent Files: when it was last opened.
+    pub used: Option<SystemTime>,
 }
 
 impl Meta {
@@ -50,6 +52,7 @@ impl Meta {
             gid: m.gid(),
             target: if is_symlink { std::fs::read_link(path).ok() } else { None },
             trashed: if in_trash { crate::fileops::trash_origin(path) } else { None },
+            used: None,
         }
     }
 }
@@ -61,6 +64,18 @@ pub enum SortKey {
     Modified,
     /// One of the optional columns (`columns::Column::sortable`).
     Extra(crate::columns::Column),
+}
+
+impl SortKey {
+    /// Which way a click on its title sorts first: dates newest first and sizes biggest first,
+    /// which is what one looks for there; names and the rest A to Z.
+    pub fn first_ascending(self) -> bool {
+        use crate::columns::Column;
+        !matches!(
+            self,
+            SortKey::Size | SortKey::Modified | SortKey::Extra(Column::Created | Column::Accessed | Column::DeletedOn | Column::Used | Column::Usage)
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -308,40 +323,38 @@ pub fn spawn_listing(path: PathBuf, generation: u64, search: Option<String>) -> 
                 }
                 return;
             }
-            if path.to_string_lossy() == "vantaexplorer://recent" {
-                if let Some(dir) = state_dir() {
-                    if let Ok(text) = std::fs::read_to_string(dir.join("recent.jsonl")) {
-                        let mut seen = std::collections::HashSet::new();
-                        for line in text.lines().rev() {
-                            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue; };
-                            let Some(p) = v["path"].as_str() else { continue; };
-                            let real_path = PathBuf::from(p);
-                            if !seen.insert(real_path.clone()) || !real_path.exists() {
-                                continue;
-                            }
-                            let name = real_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            let hidden = name.starts_with('.');
-                            let meta = real_path.metadata().or_else(|_| real_path.symlink_metadata()).ok();
-                            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                            let is_symlink = real_path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false);
-                            let meta_extra = Meta::read(&real_path, meta.as_ref(), is_symlink, false);
-                            batch.push(Entry {
-                                meta: meta_extra,
-                                path: real_path,
-                                is_dir,
-                                is_symlink,
-                                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                                modified: meta.and_then(|m| m.modified().ok()),
-                                hidden,
-                                name,
-                            });
-                            if batch.len() >= CHUNK {
-                                if tx.send(LoadMsg::Chunk(generation, std::mem::take(&mut batch))).is_err() {
-                                    return;
-                                }
-                                batch.reserve(CHUNK);
-                            }
+            if crate::recent::is_recent(&path) {
+                // Names are what the list selects by: a second file of the same name is told
+                // apart by the folder it is in.
+                let mut names = std::collections::HashSet::new();
+                for (real_path, used) in crate::recent::list() {
+                    let mut name = real_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if !names.insert(name.clone()) {
+                        let folder = real_path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        name = format!("{name} ({folder})");
+                        names.insert(name.clone());
+                    }
+                    let hidden = name.starts_with('.');
+                    let meta = real_path.metadata().or_else(|_| real_path.symlink_metadata()).ok();
+                    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                    let is_symlink = real_path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+                    let mut meta_extra = Meta::read(&real_path, meta.as_ref(), is_symlink, false);
+                    meta_extra.used = Some(used);
+                    batch.push(Entry {
+                        meta: meta_extra,
+                        path: real_path,
+                        is_dir,
+                        is_symlink,
+                        size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                        modified: meta.and_then(|m| m.modified().ok()),
+                        hidden,
+                        name,
+                    });
+                    if batch.len() >= CHUNK {
+                        if tx.send(LoadMsg::Chunk(generation, std::mem::take(&mut batch))).is_err() {
+                            return;
                         }
+                        batch.reserve(CHUNK);
                     }
                 }
             } else {
@@ -446,21 +459,6 @@ pub fn format_mtime(t: Option<SystemTime>, fmt: &str) -> String {
     let Some(t) = t else { return String::new() };
     let dt: chrono::DateTime<chrono::Local> = t.into();
     dt.format(fmt).to_string()
-}
-
-/// Append to the recent-files log; feeds the sidebar's Recent section.
-pub fn log_recent(path: &Path) {
-    let Some(state) = state_dir() else { return };
-    let _ = std::fs::create_dir_all(&state);
-    let ts = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let line = format!("{{\"ts\":{ts},\"path\":{}}}\n", serde_json::to_string(&path.to_string_lossy()).unwrap_or_default());
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(state.join("recent.jsonl")) {
-        let _ = f.write_all(line.as_bytes());
-    }
 }
 
 pub fn state_dir() -> Option<PathBuf> {

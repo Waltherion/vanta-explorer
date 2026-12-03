@@ -31,6 +31,7 @@ mod office;
 mod panes;
 mod preview;
 mod props;
+mod recent;
 mod settings;
 mod sidebar;
 mod text;
@@ -1563,7 +1564,7 @@ fn draw(
                         app_ops.toast = Some((format!("Could not unpack: {why}"), std::time::Instant::now()));
                     }
                     for p in &paths {
-                        model::log_recent(p);
+                        recent::log(p);
                         let _ = std::process::Command::new("xdg-open").arg(p).spawn();
                     }
                 }
@@ -2345,7 +2346,7 @@ fn app_ui(
             }
             Some(palette::Pick::Launch(app)) => {
                 for (t, _) in &marked {
-                    model::log_recent(t);
+                    recent::log(t);
                 }
                 apps::launch_many(&app, &marked.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>());
             }
@@ -3282,7 +3283,7 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
                                     apps::set_default(app, &paths[0]);
                                 }
                                 for p in paths.iter() {
-                                    model::log_recent(p);
+                                    recent::log(p);
                                 }
                                 apps::launch_many(app, paths);
                                 launched = true;

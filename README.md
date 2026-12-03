@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="crates/vantaexplorer/assets/vantaexplorer.png" width="160" alt="Vanta Explorer">
+  <img src="crates/vantaexplorer/assets/vantaexplorer.svg" width="160" alt="Vanta Explorer">
 </p>
 
 <h1 align="center">Vanta Explorer</h1>

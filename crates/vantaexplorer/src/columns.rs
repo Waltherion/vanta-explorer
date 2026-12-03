@@ -33,6 +33,10 @@ pub enum Column {
     DeletedFrom,
     /// In the trash: when it was trashed.
     DeletedOn,
+    /// In Recent Files: the folder a file is in.
+    Location,
+    /// In Recent Files: when it was last opened.
+    Used,
 }
 
 impl Column {
@@ -97,6 +101,8 @@ impl Column {
             Column::Usage => "usage",
             Column::DeletedFrom => "deletedFrom",
             Column::DeletedOn => "deletedOn",
+            Column::Location => "location",
+            Column::Used => "used",
         }
     }
 
@@ -107,6 +113,8 @@ impl Column {
             "modified" => Some(Column::Modified),
             "deletedFrom" => Some(Column::DeletedFrom),
             "deletedOn" => Some(Column::DeletedOn),
+            "location" => Some(Column::Location),
+            "used" => Some(Column::Used),
             _ => Self::parse(id),
         }
     }
@@ -131,6 +139,8 @@ impl Column {
             Column::Usage => "Usage",
             Column::DeletedFrom => "Deleted from",
             Column::DeletedOn => "Deleted",
+            Column::Location => "Folder",
+            Column::Used => "Opened",
         }
     }
 
@@ -148,7 +158,7 @@ impl Column {
             Column::Modified => date(),
             Column::Type => "Markdown document".into(),
             Column::Extension => "jpeg".into(),
-            Column::Created | Column::Accessed | Column::DeletedOn => date(),
+            Column::Created | Column::Accessed | Column::DeletedOn | Column::Used => date(),
             Column::Permissions => "rwxr-xr-x".into(),
             Column::Owner | Column::Group => "walther".into(),
             Column::Target => "/usr/share/applications".into(),
@@ -157,7 +167,7 @@ impl Column {
             Column::Duration => "10:00:00".into(),
             Column::Pages => "10000".into(),
             Column::Git => "untracked".into(),
-            Column::DeletedFrom => "~/Documents/Projects".into(),
+            Column::DeletedFrom | Column::Location => "~/Documents/Projects".into(),
             Column::Usage => return None,
         })
     }
@@ -196,6 +206,8 @@ impl Column {
             Column::Usage => a.size.cmp(&b.size),
             Column::DeletedFrom => a.meta.trashed.as_ref().map(|t| &t.0).cmp(&b.meta.trashed.as_ref().map(|t| &t.0)),
             Column::DeletedOn => a.meta.trashed.as_ref().map(|t| t.1).cmp(&b.meta.trashed.as_ref().map(|t| t.1)),
+            Column::Location => a.path.parent().cmp(&b.path.parent()),
+            Column::Used => a.meta.used.cmp(&b.meta.used),
             Column::Items | Column::Dimensions | Column::Duration | Column::Pages | Column::Git => Ordering::Equal,
         }
     }
@@ -221,6 +233,8 @@ impl Column {
             Column::Target => e.meta.target.as_ref().map(|t| t.to_string_lossy().into_owned()).unwrap_or_default(),
             Column::DeletedFrom => e.meta.trashed.as_ref().and_then(|t| t.0.parent()).map(home_short).unwrap_or_default(),
             Column::DeletedOn => e.meta.trashed.as_ref().map(|t| date(Some(t.1))).unwrap_or_default(),
+            Column::Location => e.path.parent().map(home_short).unwrap_or_default(),
+            Column::Used => date(e.meta.used),
             Column::Items | Column::Dimensions | Column::Duration | Column::Pages | Column::Git | Column::Usage => return None,
         })
     }
@@ -330,13 +344,17 @@ pub fn fill_folder_sizes(tab: &mut crate::panes::Tab, ask: bool) {
     }
 }
 
-/// The columns after Name in a folder: Size and Modified, the trash's own in the trash, then
+/// The columns after Name in a folder: Size and Modified, the trash's own in the trash (and
+/// Recent Files' own first there), then
 /// the ones set, in the order `arranged` puts them (dragged by their titles); one it does not
 /// mention goes after the one it follows here.
 pub fn for_folder(set: &[Column], folder: &Path, arranged: &[Column]) -> Vec<Column> {
     let mut base = vec![Column::Size, Column::Modified];
     if crate::fileops::in_trash(folder) {
         base.extend([Column::DeletedFrom, Column::DeletedOn]);
+    }
+    if crate::recent::is_recent(folder) {
+        base = vec![Column::Used, Column::Location, Column::Size, Column::Modified];
     }
     base.extend(set.iter().copied().filter(|c| !matches!(c, Column::Size | Column::Modified)));
     arrange(&base, arranged)

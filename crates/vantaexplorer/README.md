@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/vantaexplorer.png" width="160" alt="Vanta Explorer">
+  <img src="assets/vantaexplorer.svg" width="160" alt="Vanta Explorer">
 </p>
 
 <h1 align="center">Vanta Explorer</h1>
@@ -103,7 +103,8 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   state and a Usage bar can be added (`columns`), and with `folderSizes` the Size column adds
   up what is in each folder. Right-click a title to tick columns on and off; every second row is
   lightly tinted (`alternatingRows: false` turns it off). Wider than the pane, the list scrolls sideways (Shift and the
-  wheel). In the trash, where each item came from and when it was trashed.
+  wheel). In the trash, where each item came from and when it was trashed. A click on a
+  title sorts by it, dates newest first and sizes biggest first; again, the other way.
 - **A disk map** (Ctrl+3) shows what takes the room: the folder as rings, each folder as wide
   as its share and its subfolders in the ring outside it. The idea comes from KDE's
   [Filelight](https://apps.kde.org/filelight/). Click a folder to go into it and the middle to
@@ -180,8 +181,11 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
 - **Mounted disks** with capacity bars and drive-type icons, and an **eject button on
   removable USB media only**: it requires the device to sit under a USB controller, be
   hot-pluggable, and be absent from `/etc/fstab`, so an internal drive never gets one.
-- **Remote** for FUSE and cloud mounts, **Special Folders** from XDG, **Recent Files**
-  opened through Vanta Explorer as a virtual folder, and the **Trash**, with what was trashed on every drive (each has a trash of its own) in one place, and your own **Places** sections.
+- **Remote** for FUSE and cloud mounts, **Special Folders** from XDG with **Recent Files**
+  and the **Trash** among them, and your own **Places** sections. Recent Files is what you
+  opened, here and in other programs (`recently-used.xbel`, which Vanta Explorer also writes
+  to), newest first with the folder each file is in. The Trash holds what was trashed on
+  every drive (each has a trash of its own) in one place.
 - **Right-click to arrange it**: move a section or an entry up or down, rename or remove a
   section of your own, and remove any entry, special folders included. Right-click a folder in
   the file view and choose **Add to sidebar** to put it in Special Folders or one of your own

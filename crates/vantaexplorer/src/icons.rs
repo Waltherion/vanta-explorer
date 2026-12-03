@@ -345,10 +345,15 @@ const OUTLINE_SIZE: u16 = 24;
 fn lookup(themes: &[String], name: &str, px: u32, bucket: Option<u16>) -> Option<PathBuf> {
     let want = bucket.unwrap_or(px.min(u16::MAX as u32) as u16);
     for theme in themes {
+        // An SVG when the theme has one: it is drawn sharp at any size. PNGs are for themes
+        // drawn only in them.
         let found = freedesktop_icons::lookup(name)
             .with_theme(theme)
             .with_size(want)
-            .find();
+            .force_svg()
+            .find()
+            .filter(|p| p.extension().is_some_and(|e| e == "svg"))
+            .or_else(|| freedesktop_icons::lookup(name).with_theme(theme).with_size(want).find());
         if let Some(p) = found {
             if p.extension().is_some_and(|e| e == "svg") || is_png(&p) {
                 return Some(p);

@@ -72,12 +72,8 @@ package() {
   install -Dm755 target/release/vantaexplorer "$pkgdir/usr/bin/vantaexplorer"
   install -Dm644 crates/vantaexplorer/vantaexplorer.desktop \
     "$pkgdir/usr/share/applications/vantaexplorer.desktop"
-  local f size
-  for f in crates/vantaexplorer/assets/icons/vantaexplorer-*.png; do
-    size=${f##*-}
-    size=${size%.png}
-    install -Dm644 "$f" "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/vantaexplorer.png"
-  done
+  install -Dm644 crates/vantaexplorer/assets/vantaexplorer.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/vantaexplorer.svg"
 
   # The file chooser: the program that answers the portal, the entry that tells the portal it
   # exists, and the one that lets D-Bus start it. It is only used once chosen in portals.conf.

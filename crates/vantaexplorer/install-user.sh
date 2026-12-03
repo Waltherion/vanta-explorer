@@ -49,14 +49,10 @@ if [ -x "$portal" ]; then
   pkill -x vantaportal 2>/dev/null || true
 fi
 
-# The icon sizes live in assets/icons and are made by scripts/make-icons.sh.
-for f in "$here"/assets/icons/vantaexplorer-*.png; do
-  s="${f##*-}"; s="${s%.png}"
-  d="$icons/${s}x${s}/apps"; mkdir -p "$d"
-  cp -f "$f" "$d/vantaexplorer.png"
-done
-# An older install may have left a vector icon, which launchers would pick over the PNGs.
-rm -f "$icons/scalable/apps/vantaexplorer.svg"
+# The icon: one SVG, sharp at every size. The PNG sizes an older install left go, or some
+# launchers would pick them over it.
+install -Dm644 "$here/assets/vantaexplorer.svg" "$icons/scalable/apps/vantaexplorer.svg"
+rm -f "$icons"/*/apps/vantaexplorer.png
 
 # Refresh caches, best effort: launchers vary in how eagerly they rescan.
 command -v update-desktop-database >/dev/null && update-desktop-database "$apps" || true
