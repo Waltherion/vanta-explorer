@@ -2249,10 +2249,29 @@ const POPUP_GROW: f32 = 0.16;
 /// How big it starts, against its size.
 const POPUP_FROM: f32 = 0.92;
 
+/// How long a menu takes to fade out once it closes.
+const POPUP_FADE: f32 = 0.11;
+
+/// What a popup layer drew last: kept each frame, so that it can be drawn fading once it is gone.
+#[derive(Clone)]
+struct PopupPicture {
+    layer: egui::LayerId,
+    shapes: Vec<egui::epaint::ClippedShape>,
+}
+
+/// Popups gone, fading out: what they drew, and since when.
+#[derive(Clone, Default)]
+struct PopupFades {
+    open: Vec<PopupPicture>,
+    fading: Vec<(PopupPicture, f64)>,
+}
+
 /// Menus, the palette and the questions grow in from where they open (the corner a menu hangs
-/// from, the palette's middle), as egui fades them in. With the animations off neither: egui's
-/// own fades go too. Called once a frame after everything has been shown.
+/// from, the palette's middle), as egui fades them in, and fade out as they close. With the
+/// animations off neither: egui's own fades go too. Called once a frame after everything has
+/// been shown.
 pub fn grow_popups(ctx: &egui::Context, enabled: bool) {
+    fade_popups(ctx, enabled);
     let want_time = if enabled { egui::Style::default().animation_time } else { 0.0 };
     if ctx.global_style().animation_time != want_time {
         ctx.all_styles_mut(|s| s.animation_time = want_time);
@@ -2282,6 +2301,51 @@ pub fn grow_popups(ctx: &egui::Context, enabled: bool) {
     if moving {
         ctx.request_repaint();
     }
+}
+
+/// The popups that closed since the last frame, drawn as they last were, fading out. They are
+/// pictures only: nothing in them can be clicked.
+fn fade_popups(ctx: &egui::Context, enabled: bool) {
+    let id = egui::Id::new("vx-popup-fades");
+    let mut st: PopupFades = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    let now = ctx.input(|i| i.time);
+    if !enabled {
+        if !st.open.is_empty() || !st.fading.is_empty() {
+            ctx.data_mut(|d| d.remove::<PopupFades>(id));
+        }
+        return;
+    }
+    let layers: Vec<egui::LayerId> = ctx.memory(|m| {
+        m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Foreground).collect()
+    });
+    let open: Vec<PopupPicture> = ctx.graphics(|g| {
+        layers
+            .iter()
+            .filter_map(|&layer| {
+                let list = g.get(layer).filter(|l| !l.is_empty())?;
+                Some(PopupPicture { layer, shapes: list.all_entries().cloned().collect() })
+            })
+            .collect()
+    });
+    for was in std::mem::take(&mut st.open) {
+        if !open.iter().any(|o| o.layer == was.layer) {
+            st.fading.push((was, now));
+        }
+    }
+    st.fading.retain(|(_, since)| ((now - since) as f32) < POPUP_FADE);
+    for (pic, since) in &st.fading {
+        let p = ((now - since) as f32 / POPUP_FADE).clamp(0.0, 1.0);
+        let mut painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new(("vx-popup-fade", pic.layer.id))));
+        painter.set_opacity(1.0 - p * p);
+        for c in &pic.shapes {
+            painter.with_clip_rect(c.clip_rect).add(c.shape.clone());
+        }
+    }
+    if !st.fading.is_empty() {
+        ctx.request_repaint();
+    }
+    st.open = open;
+    ctx.data_mut(|d| d.insert_temp(id, st));
 }
 
 /// How long the list takes to scroll a page or more (Page Down, Home, End).
