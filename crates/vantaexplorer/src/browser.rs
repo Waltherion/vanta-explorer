@@ -1292,7 +1292,7 @@ fn show_pane(
                     let confirmed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
                     if confirmed {
-                        let p = PathBuf::from(shellexpand_home(edit));
+                        let p = crate::panes::expand_path(edit);
                         if p.is_dir() {
                             navigate = Some(p);
                         }
@@ -4786,6 +4786,14 @@ pub fn show_preview(ui: &mut egui::Ui, pane: &Pane, view: &View) {
         // Where the keys are, as the sidebar marks its entry.
         ui.painter().rect_stroke(ui.max_rect().shrink(1.0), 3.0, egui::Stroke::new(1.5, theme.accent), egui::StrokeKind::Inside);
     }
+    // Keep the preview's content clear of the focus outline on all four sides.
+    let inner = ui.max_rect().shrink2(egui::vec2(8.0, 4.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let ui = &mut child;
     ui.separator();
     ui.heading(egui::RichText::new("Preview").color(theme.accent_text).size(14.0));
 
@@ -5141,15 +5149,6 @@ fn image_area(ui: &mut egui::Ui, view: &View, path: &std::path::Path) {
             }
         }
     }
-}
-
-fn shellexpand_home(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return format!("{}/{rest}", home.to_string_lossy());
-        }
-    }
-    s.to_string()
 }
 
 fn _test_drag_btn(resp: &egui::Response) {

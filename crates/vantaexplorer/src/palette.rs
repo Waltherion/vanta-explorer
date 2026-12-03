@@ -480,20 +480,17 @@ fn contract(p: &std::path::Path) -> String {
 }
 
 fn expand(q: &str) -> std::path::PathBuf {
-    match q.strip_prefix('~') {
-        Some(rest) => crate::panes::home_dir().join(rest.trim_start_matches('/')),
-        None => std::path::PathBuf::from(q),
-    }
+    crate::panes::expand_path(q)
 }
 
-/// A query starting with / or ~ is a folder to go to.
+/// A query starting with /, ~ or $ is a folder to go to.
 fn is_folder_query(q: &str) -> bool {
-    q.starts_with('/') || q.starts_with('~')
+    q.starts_with('/') || q.starts_with('~') || q.starts_with('$')
 }
 
-/// The folders for a query starting with / or ~: the one typed, if it is there; the
-/// subfolders of the one typed up to its last /, starting with what follows; then the known
-/// places matching it, as the commands match.
+/// The folders for a query starting with /, ~ or $: the one typed, if it is there; the
+/// subfolders of the one typed up to its last /, starting with what follows; directory-valued
+/// environment variables when typing `$VAR`; then the known places matching it.
 fn folder_rows(query: &str, state: &State, children: &mut Option<(std::path::PathBuf, Vec<std::path::PathBuf>)>) -> Vec<Row> {
     let q = query.trim();
     let mut rows: Vec<Row> = Vec::new();
@@ -506,6 +503,20 @@ fn folder_rows(query: &str, state: &State, children: &mut Option<(std::path::Pat
     let typed = expand(q);
     if typed.is_dir() {
         push(&mut rows, typed.clone(), "folder");
+    }
+    if q.starts_with('$') && !q.contains('/') {
+        let var_needle = q.trim_start_matches('$').trim_start_matches('{').trim_end_matches('}');
+        let mut env_hits: Vec<(i32, String, std::path::PathBuf)> = crate::panes::env_dir_vars()
+            .into_iter()
+            .filter_map(|(name, path)| {
+                let s = if var_needle.is_empty() { Some(0) } else { score(var_needle, &name) }?;
+                Some((s, name, path))
+            })
+            .collect();
+        env_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, name, path) in env_hits {
+            push(&mut rows, path, &format!("${name}"));
+        }
     }
     if let Some(cut) = q.rfind('/') {
         let parent = expand(&q[..=cut]);
@@ -530,7 +541,8 @@ fn folder_rows(query: &str, state: &State, children: &mut Option<(std::path::Pat
             }
         }
     }
-    let needle = q.trim_start_matches(['/', '~']);
+    let contracted = contract(&typed);
+    let needle = contracted.trim_start_matches(['/', '~', '$']);
     let mut known: Vec<(i32, &(std::path::PathBuf, &'static str))> = state
         .places
         .iter()
@@ -734,7 +746,7 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
         }
         let hint = match palette.step {
             Some(step) => format!("{}: type to narrow, Backspace to go back", step.title()),
-            None => "Type a command, or / or ~ for a folder".to_string(),
+            None => "Type a command, or /, ~ or $ for a folder".to_string(),
         };
         let edit_id = egui::Id::new("palette-query");
         let mut edit = ui.add(
@@ -1012,7 +1024,8 @@ mod tests {
         assert_eq!(names(folder_rows(&q, &state, &mut None))[0], contract(&dir.join("Beta")));
         // "/sha" matches the known place by its letters.
         assert!(names(folder_rows("/sha", &state, &mut None)).contains(&"/usr/share".to_string()));
-        assert!(is_folder_query("~/x") && is_folder_query("/x") && !is_folder_query("x"));
+        assert!(is_folder_query("~/x") && is_folder_query("/x") && is_folder_query("$HOME") && !is_folder_query("x"));
+        assert!(names(folder_rows("$HOME", &state, &mut None)).contains(&"~".to_string()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

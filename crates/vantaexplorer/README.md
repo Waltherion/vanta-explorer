@@ -91,7 +91,7 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   rightmost pane goes into the preview, where the arrows and Page Up/Down scroll and
   Ctrl+Page Up/Down turn the pages of a PDF and the sheets of a workbook.
 - A breadcrumb that **drops leading components** when the path is long, so the tail stays
-  readable; click past it to edit the path as text.
+  readable; click past it to edit the path as text (`~` and `$VAR` such as `$XDG_CONFIG_HOME` expand).
 - **The session** (panes, tabs, history) is kept by the first window started without a
   folder. A window opened on a folder, by Show in folder or another program, is one tab on that
   folder, and it and any second window save nothing, so they never overwrite your tabs.
@@ -160,8 +160,8 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   and what you may do with it, dates, the drive it is on, and the application that opens it.
 - **Command palette** (`Ctrl+Shift+P`): every command by name, with its key beside it. A few
   letters find it ("spl" for the splits), and what cannot run right now is grayed out.
-  Start with `/` or `~` to go to a folder instead: the one typed, its subfolders as you type
-  them (Tab fills one in), and the open tabs, the sidebar's places and the folders visited.
+  Start with `/`, `~` or `$` to go to a folder instead: the one typed, its subfolders as you type
+  them (Tab fills one in), directory-valued environment variables, and the open tabs, the sidebar's places and the folders visited.
   The commands used most come first. Settings show a check mark when they are on. The
   right-click menu's actions are here too (Extract here, Compress to, New file, Add to the
   sidebar, Restore), and a few open a second list: Sort by, Open with, Compress to, and

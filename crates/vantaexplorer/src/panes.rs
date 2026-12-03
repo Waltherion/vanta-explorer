@@ -1086,6 +1086,112 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Standard XDG Base Directory fallbacks when the environment leaves them unset.
+const XDG_DEFAULTS: &[(&str, &str)] = &[
+    ("XDG_CONFIG_HOME", ".config"),
+    ("XDG_DATA_HOME", ".local/share"),
+    ("XDG_CACHE_HOME", ".cache"),
+    ("XDG_STATE_HOME", ".local/state"),
+];
+
+fn lookup_env(name: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(name) {
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    if name == "HOME" {
+        return Some(home_dir().to_string_lossy().into_owned());
+    }
+    XDG_DEFAULTS
+        .iter()
+        .find(|&&(k, _)| k == name)
+        .map(|&(_, rel)| home_dir().join(rel).to_string_lossy().into_owned())
+}
+
+fn is_var_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_var_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Expands `$VAR`, `${VAR}` and a leading `~` in a typed path; unknown variables stay as written.
+pub fn expand_path(s: &str) -> PathBuf {
+    expand_path_with(s, &home_dir(), lookup_env)
+}
+
+fn expand_path_with(s: &str, home: &std::path::Path, lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
+    let s = s.trim();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(rel_end) = bytes[i + 2..].iter().position(|&b| b == b'}') {
+                    let name = &s[i + 2..i + 2 + rel_end];
+                    let valid = !name.is_empty()
+                        && is_var_start(name.as_bytes()[0])
+                        && name.as_bytes()[1..].iter().all(|&b| is_var_cont(b));
+                    if valid {
+                        if let Some(val) = lookup(name) {
+                            out.push_str(&val);
+                            i += 3 + rel_end;
+                            continue;
+                        }
+                    }
+                }
+            } else if i + 1 < bytes.len() && is_var_start(bytes[i + 1]) {
+                let mut end = i + 2;
+                while end < bytes.len() && is_var_cont(bytes[end]) {
+                    end += 1;
+                }
+                let name = &s[i + 1..end];
+                if let Some(val) = lookup(name) {
+                    out.push_str(&val);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // Step by one full UTF-8 scalar value so non-ASCII folder names stay intact.
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if out == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = out.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(out)
+}
+
+/// Environment variables (plus standard XDG fallbacks) whose value is an existing absolute folder.
+pub fn env_dir_vars() -> Vec<(String, PathBuf)> {
+    let mut vars: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
+    for &(name, _) in XDG_DEFAULTS {
+        if let Some(val) = lookup_env(name) {
+            let p = PathBuf::from(&val);
+            if p.is_absolute() && p.is_dir() {
+                vars.insert(name.to_string(), p);
+            }
+        }
+    }
+    for (name, val) in std::env::vars() {
+        if val.starts_with('/') {
+            let p = PathBuf::from(&val);
+            if p.is_dir() {
+                vars.insert(name, p);
+            }
+        }
+    }
+    vars.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1341,5 +1447,28 @@ mod tests {
         assert!(tab.typeahead.is_empty());
         assert!(!tab.recursive);
         assert!(!tab.search_open);
+    }
+
+    #[test]
+    fn expand_path_handles_tilde_env_braces_and_unknown_vars() {
+        let home = Path::new("/home/alice");
+        let env = |name: &str| match name {
+            "HOME" => Some("/home/alice".to_string()),
+            "XDG_CONFIG_HOME" => Some("/home/alice/.config".to_string()),
+            "USER" => Some("alice".to_string()),
+            "HAS_DOLLAR" => Some("/srv/$USER".to_string()),
+            _ => None,
+        };
+        let exp = |s: &str| super::expand_path_with(s, home, env);
+
+        assert_eq!(exp("~"), PathBuf::from("/home/alice"));
+        assert_eq!(exp("~/Billeder"), PathBuf::from("/home/alice/Billeder"));
+        assert_eq!(exp("$XDG_CONFIG_HOME/vanta"), PathBuf::from("/home/alice/.config/vanta"));
+        assert_eq!(exp("${XDG_CONFIG_HOME}/hypr"), PathBuf::from("/home/alice/.config/hypr"));
+        assert_eq!(exp("  /mnt/$USER/Øvelser  "), PathBuf::from("/mnt/alice/Øvelser"));
+        assert_eq!(exp("$UNKNOWN/foo"), PathBuf::from("$UNKNOWN/foo"));
+        assert_eq!(exp("${UNKNOWN}/foo"), PathBuf::from("${UNKNOWN}/foo"));
+        assert_eq!(exp("${BAD-NAME}/foo"), PathBuf::from("${BAD-NAME}/foo"));
+        assert_eq!(exp("$HAS_DOLLAR/sub"), PathBuf::from("/srv/$USER/sub"));
     }
 }

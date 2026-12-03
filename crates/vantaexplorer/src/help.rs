@@ -20,7 +20,7 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("Backspace, Alt+Left", "Back"),
             ("Alt+Right", "Forward"),
             ("Alt+Home", "Home folder"),
-            ("Ctrl+L", "Type a path"),
+            ("Ctrl+L", "Type a path (~ and $VAR expand)"),
             ("F5", "Reload"),
             ("Typing", "Filter this folder by name"),
             ("Ctrl+F", "Search the subfolders too"),
@@ -76,7 +76,7 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "Other",
         &[
-            ("Ctrl+Shift+P", "Command palette: every command by name; / or ~ first: go to a folder (Tab fills it in)"),
+            ("Ctrl+Shift+P", "Command palette: every command by name; /, ~ or $ first: go to a folder (Tab fills it in)"),
             ("Dialogs", "Left, Right or Tab choose a button, Enter picks, Escape cancels"),
             ("F4", "Terminal in this folder"),
             ("F1", "This window"),
