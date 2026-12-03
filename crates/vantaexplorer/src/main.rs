@@ -1895,6 +1895,14 @@ fn app_ui(
     if app_ops.preview_focused && keys_free && root.input(|i| i.key_pressed(egui::Key::Escape)) {
         app_ops.preview_focused = false;
     }
+    // Space hides the preview from inside it too, as it does from the list, and the keys go back
+    // to the pane. Taken out of the input, the text " " it also makes included: the pane, which
+    // has the keys again this frame, would read that as Space and show the preview again.
+    if app_ops.preview_focused && keys_free && root.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Space)) {
+        root.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Space, .. }) && !matches!(e, egui::Event::Text(t) if t == " ")));
+        ws.preview_open = false;
+        app_ops.preview_focused = false;
+    }
     if cycle_next || cycle_prev {
         sidebar.focus(false);
         app_ops.preview_focused = false;
