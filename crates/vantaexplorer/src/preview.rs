@@ -80,6 +80,9 @@ pub struct Preview {
     pub show_original: std::cell::Cell<bool>,
     /// The rendered document page as it came, to make dark or light again without a decode.
     raster_src: Option<egui::ColorImage>,
+    /// The raster shown is a page (a PDF's), which `darkPages` may turn dark. A drawing (an
+    /// SVG) has colors of its own and is never turned.
+    raster_page: bool,
     raster_dark: bool,
     /// The file shown before (`Held`), until the next one has faded in.
     pub held: Option<Held>,
@@ -141,6 +144,7 @@ impl Preview {
             requested: None,
             show_original: std::cell::Cell::new(false),
             raster_src: None,
+            raster_page: false,
             raster_dark: false,
             held: None,
         }
@@ -185,13 +189,18 @@ impl Preview {
         let _ = self.tx.send((path.to_path_buf(), page, ctx.clone()));
     }
 
+    /// Whether the raster shown is a page that `darkPages` applies to, not a drawing.
+    pub fn raster_is_page(&self) -> bool {
+        self.raster_page
+    }
+
     /// Whether a rendered document page (a PDF's) is shown dark; uploaded again when that changes.
     pub fn set_dark_raster(&mut self, dark: bool) {
         if dark == self.raster_dark {
             return;
         }
         self.raster_dark = dark;
-        if let (Shown::Raster(tex), Some(src)) = (&mut self.shown, &self.raster_src) {
+        if let (Shown::Raster(tex), Some(src), true) = (&mut self.shown, &self.raster_src, self.raster_page) {
             let img = if dark { crate::office::view::night_image(src.clone()) } else { src.clone() };
             tex.set(img, egui::TextureOptions::LINEAR);
         }
@@ -238,7 +247,8 @@ impl Preview {
                 Ok(Content::Doc(DocContent::Raster { img, total_pages })) => {
                     self.texture_size = Some((img.width() as u32, img.height() as u32));
                     self.is_hdr = false;
-                    let upload = if self.raster_dark { crate::office::view::night_image(img.clone()) } else { img.clone() };
+                    self.raster_page = !loaded.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
+                    let upload = if self.raster_dark && self.raster_page { crate::office::view::night_image(img.clone()) } else { img.clone() };
                     self.raster_src = Some(img);
                     self.shown = Shown::Raster(ctx.load_texture(
                         "preview-doc",

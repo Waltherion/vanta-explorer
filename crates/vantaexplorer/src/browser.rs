@@ -5078,7 +5078,7 @@ fn image_area(ui: &mut egui::Ui, view: &View, path: &std::path::Path) {
                 let dark_theme = view.theme.is_dark();
                 let mode = view.settings.dark_pages;
                 let offered = match &view.preview.shown {
-                    crate::preview::Shown::Raster(_) => mode.applies(true, dark_theme),
+                    crate::preview::Shown::Raster(_) => view.preview.raster_is_page() && mode.applies(true, dark_theme),
                     crate::preview::Shown::Rich(r) => r.doc.sheets.is_none() && mode.applies(false, dark_theme),
                     _ => false,
                 };
