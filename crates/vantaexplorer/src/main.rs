@@ -30,6 +30,7 @@ mod filter;
 mod glyph;
 mod hdrmon;
 mod icons;
+mod keys;
 mod model;
 mod mounting;
 mod office;
@@ -662,6 +663,24 @@ impl ApplicationHandler for App {
             && self.input_at.is_none()
         {
             self.input_at = Some(Instant::now());
+        }
+        // Ctrl with C, X or V as a key of one's own, taken from its command, or the key Settings
+        // waits for (`keys`): egui-winit makes the keystroke Copy, Cut or Paste, so it is told
+        // apart here or not at all.
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event {
+            if key.state == winit::event::ElementState::Pressed && self.winit_mods.control_key() {
+                if let Some(letter) = clipboard_letter(key) {
+                    let chord = keys::Chord { key: letter, ctrl: true, alt: self.winit_mods.alt_key(), shift: self.winit_mods.shift_key() };
+                    match keys::clipboard_key(chord) {
+                        keys::Clip::Own => {
+                            self.needs_draw = true;
+                            return;
+                        }
+                        keys::Clip::Gone => return,
+                        keys::Clip::Default => {}
+                    }
+                }
+            }
         }
         // BEFORE egui-winit: it intercepts Ctrl+V and returns without emitting a key event,
         // so this is the only place the keystroke is still visible as itself.
@@ -1374,6 +1393,26 @@ impl App {
 /// there. Folders light up under it, the "Move/Copy" note follows it, Ctrl copies, and the drop
 /// lands in the same code. While the compositor runs a drag, winit sees no pointer events of
 /// its own, so these are the only ones egui gets.
+/// C, X or V, by the letter typed or, on a keyboard without them, by the key's place, as
+/// egui-winit tells them.
+fn clipboard_letter(key: &winit::event::KeyEvent) -> Option<egui::Key> {
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    if let winit::keyboard::Key::Character(c) = &key.logical_key {
+        match c.to_lowercase().as_str() {
+            "c" => return Some(egui::Key::C),
+            "x" => return Some(egui::Key::X),
+            "v" => return Some(egui::Key::V),
+            _ => {}
+        }
+    }
+    match key.physical_key {
+        PhysicalKey::Code(KeyCode::KeyC) => Some(egui::Key::C),
+        PhysicalKey::Code(KeyCode::KeyX) => Some(egui::Key::X),
+        PhysicalKey::Code(KeyCode::KeyV) => Some(egui::Key::V),
+        _ => None,
+    }
+}
+
 fn feed_incoming_drag(gfx: &mut Gfx, raw: &mut egui::RawInput) {
     let Some(d) = &mut gfx.dnd else { return };
     let id = egui::Id::new("dnd");
@@ -1486,6 +1525,13 @@ fn draw(
 ) -> Result<Duration> {
     let mut raw_input = gfx.egui_winit.take_egui_input(&gfx.window);
     feed_incoming_drag(gfx, &mut raw_input);
+    // Keys of one's own, before anything reads the keys, and before the palette's own pressing
+    // and letting go is put in, which must reach egui as it is.
+    keys::update(&settings.keys);
+    if let Some(label) = keys::translate(&mut raw_input.events) {
+        app_ops.palette = Some(palette::Palette::run(label));
+        gfx.egui_ctx.request_repaint();
+    }
     if let Some(r) = app_ops.palette_release.take() {
         palette::release(r, &mut raw_input);
     }
@@ -1582,6 +1628,23 @@ fn draw(
         // After everything this frame has opened: menus and the palette grow in where they open.
         browser::grow_popups(root.ctx(), settings.animations);
     });
+    // Keys of one's own work in the next frame unless a dialog, the palette or a text field has
+    // the keys, and not in the file chooser, which keeps only some of the commands.
+    keys::set_live(
+        chooser.is_none()
+            && app_ops.palette.is_none()
+            && !gfx.egui_ctx.text_edit_focused()
+            && !help::is_open(&gfx.egui_ctx)
+            && !settings_ui::is_open(&gfx.egui_ctx)
+            && app_ops.pending_delete.is_none()
+            && app_ops.pending_conflict.is_none()
+            && app_ops.pending_error.is_none()
+            && app_ops.open_with.is_none()
+            && app_ops.properties.is_none()
+            && app_ops.batch_rename.is_none()
+            && app_ops.editor_prompt.is_none()
+            && app_ops.mount_dialog.is_none(),
+    );
 
     for action in actions.into_inner() {
         match action {
@@ -2390,7 +2453,7 @@ fn app_ui(
         let here = tab.path().to_path_buf();
         tab.selection = paths.iter().filter_map(|p| p.strip_prefix(&here).ok()).map(|p| p.to_string_lossy().into_owned()).collect();
     }
-    help::show(root.ctx(), theme, &settings.date_format);
+    help::show(root.ctx(), theme, &settings.date_format, &settings.keys);
     settings_ui::show(root.ctx(), theme, settings);
     if let Some(p) = app_ops.palette.as_mut() {
         let (preview_open, sidebar_shown) = (ws.preview_open, !ws.sidebar_hidden);
@@ -2421,6 +2484,7 @@ fn app_ui(
         };
         let tab = ws.active_pane().tab_ref();
         let marked = browser::selected_entries(tab);
+        let here_path = tab.path().to_path_buf();
         let in_trash = fileops::in_trash(tab.path());
         let is_folder = matches!(marked.as_slice(), [(p, d)] if *d || archive::opens_as_folder(p));
         let per_folder_view = settings.view_per == settings::ViewPer::Folder;
@@ -2475,6 +2539,18 @@ fn app_ui(
             hdr_preview: preview.is_hdr && matches!(preview.shown, preview::Shown::Hdr),
             sdr_preview: preview.show_sdr.get(),
             volumes: drives.volumes().filter(|v| !sidebar.is_hidden(&v.keys)).cloned().collect(),
+            keys: settings.keys.clone(),
+            actions: {
+                // An action is for what is marked, or, with nothing marked, for the folder.
+                settings
+                    .actions
+                    .iter()
+                    .map(|a| {
+                        let ok = !tab.admin && if marked.is_empty() { actions::applies_here(a) } else { actions::applies(a, &marked) };
+                        (a.name.clone(), ok)
+                    })
+                    .collect()
+            },
             marked: ws.active_pane().tab_ref().selection.len(),
             clipboard: clipboard_filled_flag,
             panes: ws.panes.len(),
@@ -2558,6 +2634,18 @@ fn app_ui(
                 app_ops.palette_fire = Some(f);
                 root.ctx().request_repaint();
             }
+            Some(palette::Pick::Action(name)) => {
+                if let Some(a) = settings.actions.iter().find(|a| a.name == name) {
+                    let commands = if marked.is_empty() {
+                        actions::commands_here(a, &here_path)
+                    } else {
+                        actions::commands(a, &marked.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>())
+                    };
+                    actions_out.borrow_mut().push(browser::Action::Custom(name, commands));
+                }
+            }
+            Some(palette::Pick::Refused(why)) => actions_out.borrow_mut().push(browser::Action::Toast(why)),
+            Some(palette::Pick::SetKey(label)) => settings_ui::set_key(root.ctx(), &label),
             Some(palette::Pick::Go(path)) => ws.active_pane().tab().navigate(path),
             Some(palette::Pick::Mount(volume)) => drive_request(mounting::Request::Mount(volume), ws, drives, app_ops),
             Some(palette::Pick::Sort(key, ascending)) => {

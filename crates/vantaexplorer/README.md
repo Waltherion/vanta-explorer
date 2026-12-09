@@ -222,6 +222,14 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   right-click menu's actions are here too (Extract here, Compress to, New file, Add to the
   sidebar, Restore), and a few open a second list: Sort by, Open with, Compress to, and
   Reopen a closed tab for any tab closed in the pane. Backspace goes back from one.
+  Your own actions are among the commands. Ctrl+Enter, or a right-click, on a command sets a key
+  for it.
+- **Keys of your own**: any command in the palette, or action of your own, on a key combination,
+  in Settings under Keys or as `"keys"` in `explorer.local.jsonc`, by its name in the palette:
+  `"Close tab": ["Ctrl+W", "Ctrl+F4"]`, `"Shrink to 1920 px": "Alt+S"`, `"Split side by side": ""`.
+  They take the place of the command's own keys, so two commands can swap theirs. A key goes
+  with Ctrl or Alt, or is F1 to F12, Delete or Insert; a letter alone is typing, which filters
+  the list. Setting a key another command has takes it from that one, and says so.
 - **Dialogs from the keyboard**: Left, Right or Tab choose a button, Enter picks it and Escape
   cancels, in every question Explorer asks. In Open with, Up and Down choose the application
   and Ctrl+D makes it the default.
@@ -382,7 +390,7 @@ lists every way to start it.
 ## Configuration
 
 **Settings** (the gear at the right end of the status bar, Ctrl+, or the palette) has everything in
-`explorer.local.jsonc`, the actions included, in a panel over the window. A change is saved at
+`explorer.local.jsonc`, the actions and keys included, in a panel over the window. A change is saved at
 once and shows behind the panel as it is made; a setting not at its default has a button that
 puts it back. Only that setting's line in the file changes: it takes the `//` away and writes
 the value, or puts the `//` back for the default, so the rest of the file, comments included,

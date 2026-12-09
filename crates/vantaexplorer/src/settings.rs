@@ -50,6 +50,38 @@ pub struct Settings {
     /// Actions of one's own in the right-click menu (`actions`).
     #[serde(deserialize_with = "custom_actions")]
     pub actions: Vec<crate::actions::CustomAction>,
+    /// Keys of one's own (`keys`): a palette command's or an action's name, and its keys; none
+    /// takes its key away (`keys::Bindings`).
+    #[serde(deserialize_with = "own_keys")]
+    pub keys: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// `"Close tab": "Ctrl+F4"`, `["Ctrl+W", "Ctrl+F4"]`, or `""` for none. One written wrong is
+/// left out with a warning.
+fn own_keys<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, Vec<String>>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let Some(map) = v.as_object() else {
+        if !v.is_null() {
+            log::warn!("settings: keys is not an object of names and keys; none");
+        }
+        return Ok(Default::default());
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (name, keys) in map {
+        let list: Option<Vec<String>> = match keys {
+            serde_json::Value::String(k) if k.trim().is_empty() => Some(Vec::new()),
+            serde_json::Value::String(k) => Some(vec![k.clone()]),
+            serde_json::Value::Array(a) => a.iter().map(|k| k.as_str().map(String::from)).collect(),
+            _ => None,
+        };
+        match list {
+            Some(list) => {
+                out.insert(name.clone(), list.into_iter().filter(|k| !k.trim().is_empty()).collect());
+            }
+            None => log::warn!("settings: keys for {name} is not a key or a list of keys; left out"),
+        }
+    }
+    Ok(out)
 }
 
 /// One action written wrong is left out with a warning, not every setting with it.
@@ -190,6 +222,7 @@ impl Default for Settings {
             name_fills: false,
             alternating_rows: true,
             actions: Vec::new(),
+            keys: Default::default(),
         }
     }
 }

@@ -25,15 +25,17 @@ enum Section {
     Files,
     Previews,
     Actions,
+    Keys,
 }
 
-const SECTIONS: [(Section, &str); 6] = [
+const SECTIONS: [(Section, &str); 7] = [
     (Section::General, "General"),
     (Section::Columns, "Columns"),
     (Section::Icons, "Icons"),
     (Section::Files, "Files"),
     (Section::Previews, "Previews"),
     (Section::Actions, "Actions"),
+    (Section::Keys, "Keys"),
 ];
 
 /// Every column the setting takes, in the order the list offers them.
@@ -66,10 +68,25 @@ struct State {
     last_edit: Instant,
     error: Option<String>,
     themes: Vec<String>,
+    /// Waiting for a key for this command or action: to put in place of its key at this
+    /// place, or after its keys (`None`).
+    recording: Option<(String, Option<usize>)>,
+    /// What the last key set did, or why it was not set.
+    key_note: Option<String>,
+    /// The commands shown in Keys, narrowed by name.
+    key_filter: String,
 }
 
 thread_local! {
     static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
+    /// A command to wait for a key for, from the palette, as the panel opens.
+    static SET_KEY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Opens the panel at Keys, waiting for a key for `label` (Ctrl+Enter in the palette).
+pub fn set_key(ctx: &egui::Context, label: &str) {
+    SET_KEY.with(|k| *k.borrow_mut() = Some(label.to_string()));
+    open(ctx);
 }
 
 pub fn open(ctx: &egui::Context) {
@@ -86,6 +103,10 @@ fn close(ctx: &egui::Context) {
 
 /// Ctrl+, opens and closes it.
 pub fn handle_key(ctx: &egui::Context) {
+    // Waiting for a key: Ctrl+, is the key.
+    if crate::keys::recording() {
+        return;
+    }
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
         if is_open(ctx) {
             close(ctx);
@@ -104,6 +125,7 @@ pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, settings: &Setti
             }
             *s.borrow_mut() = None;
         });
+        crate::keys::set_recording(false);
         return;
     }
     STATE.with(|cell| {
@@ -119,8 +141,25 @@ pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, settings: &Setti
                 last_edit: Instant::now(),
                 error: None,
                 themes: installed_icon_themes(),
+                recording: None,
+                key_note: None,
+                key_filter: String::new(),
             }
         });
+        if let Some(label) = SET_KEY.with(|k| k.borrow_mut().take()) {
+            st.section = Section::Keys;
+            st.key_filter.clear();
+            st.key_note = None;
+            st.recording = Some((label, None));
+        }
+        if st.section != Section::Keys {
+            st.recording = None;
+        }
+        if st.recording.is_some() {
+            record(st);
+        } else {
+            crate::keys::take_recorded();
+        }
         let resp = egui::Modal::new(egui::Id::new("settings"))
             // Light, so what a change does shows behind it.
             .backdrop_color(egui::Color32::from_black_alpha(60))
@@ -134,6 +173,7 @@ pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, settings: &Setti
         if crate::settings_file::written() {
             ctx.request_repaint();
         }
+        crate::keys::set_recording(st.recording.is_some());
     });
 }
 
@@ -200,6 +240,7 @@ fn panel(ui: &mut egui::Ui, st: &mut State, theme: &crate::browser::Theme) {
                     Section::Files => files(ui, st),
                     Section::Previews => previews(ui, st),
                     Section::Actions => actions(ui, st),
+                    Section::Keys => keys(ui, st),
                 }
             });
         });
@@ -528,6 +569,182 @@ fn actions(ui: &mut egui::Ui, st: &mut State) {
     if changed || typed {
         st.draft.insert("actions".into(), Value::Array(list));
         st.last_edit = if typed { Instant::now() } else { Instant::now() - SETTLE };
+    }
+}
+
+/// The keys set now (`keys`), by command or action.
+fn own_keys(st: &State) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(map) = st.draft.get("keys").and_then(Value::as_object) {
+        for (name, v) in map {
+            let list = match v {
+                Value::String(k) if k.trim().is_empty() => Vec::new(),
+                Value::String(k) => vec![k.clone()],
+                Value::Array(a) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
+                _ => continue,
+            };
+            out.insert(name.clone(), list);
+        }
+    }
+    out
+}
+
+/// `keys` as the file has it: one key as text, none as "", more as a list.
+fn put_keys(st: &mut State, set: &std::collections::BTreeMap<String, Vec<String>>) {
+    let map: Map<String, Value> = set
+        .iter()
+        .map(|(name, keys)| {
+            let v = match keys.as_slice() {
+                [] => json!(""),
+                [one] => json!(one),
+                many => json!(many),
+            };
+            (name.clone(), v)
+        })
+        .collect();
+    st.draft.insert("keys".into(), Value::Object(map));
+    st.last_edit = Instant::now() - SETTLE;
+}
+
+/// A command's own keys, as the palette lists them; an action has none.
+fn own_default(label: &str) -> Vec<String> {
+    crate::palette::COMMANDS
+        .iter()
+        .find(|c| c.label == label)
+        .map(|c| c.keys.split(", ").filter(|k| !k.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// Gives `label` these keys: written only where they are not its own.
+fn give_keys(set: &mut std::collections::BTreeMap<String, Vec<String>>, label: &str, keys: Vec<String>) {
+    if keys == own_default(label) {
+        set.remove(label);
+    } else {
+        set.insert(label.to_string(), keys);
+    }
+}
+
+/// While waiting for a key: the first one pressed is set (`keys::translate` takes it before
+/// anything else sees it), Escape stops waiting.
+fn record(st: &mut State) {
+    use crate::keys::Chord;
+    let Some(chord) = crate::keys::take_recorded() else { return };
+    let Some((label, at)) = st.recording.take() else { return };
+    if chord.key == egui::Key::Escape && !chord.ctrl && !chord.alt && !chord.shift {
+        st.key_note = None;
+        return;
+    }
+    let mine: Vec<Chord> = own_default(&label).iter().filter_map(|k| Chord::parse(k)).collect();
+    if !chord.allowed() && !mine.contains(&chord) {
+        st.key_note = Some(format!("{} is typing or moving about: a key goes with Ctrl or Alt, or is F1 to F12, Delete or Insert.", chord.text()));
+        st.recording = Some((label, at));
+        return;
+    }
+    let mut set = own_keys(st);
+    let mut note = None;
+    if let Some(other) = crate::keys::taken_by(chord, &set, &label) {
+        let left: Vec<String> = crate::keys::keys_of(&other, &own_default(&other).join(", "), &set).into_iter().filter(|k| Chord::parse(k) != Some(chord)).collect();
+        note = Some(if left.is_empty() { format!("{} was {other}'s; it has no key now.", chord.text()) } else { format!("{} was {other}'s; it keeps {}.", chord.text(), left.join(", ")) });
+        give_keys(&mut set, &other, left);
+    }
+    let mut keys = crate::keys::keys_of(&label, &own_default(&label).join(", "), &set);
+    let text = chord.text();
+    match at {
+        Some(i) if i < keys.len() => keys[i] = text,
+        _ if !keys.contains(&text) => keys.push(text),
+        _ => {}
+    }
+    keys.dedup();
+    give_keys(&mut set, &label, keys);
+    put_keys(st, &set);
+    st.key_note = note;
+}
+
+fn keys(ui: &mut egui::Ui, st: &mut State) {
+    ui.label(egui::RichText::new("Keys").strong());
+    ui.label(egui::RichText::new("The palette's commands and your actions, with their keys. Click a key to change it, + to add one, ✕ to take it away; ↺ gives a command its own keys back. A key goes with Ctrl or Alt, or is F1 to F12, Delete or Insert.").weak());
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut st.key_filter).hint_text("Find a command").desired_width(260.0));
+        let set = own_keys(st);
+        if !set.is_empty() && ui.button("All back to their own").clicked() {
+            put_keys(st, &Default::default());
+            st.recording = None;
+            st.key_note = None;
+        }
+    });
+    if let Some(note) = &st.key_note {
+        ui.colored_label(ui.visuals().warn_fg_color, note);
+    }
+    ui.add_space(6.0);
+    let set = own_keys(st);
+    let actions: Vec<String> = st.draft.get("actions").and_then(Value::as_array).map(|a| a.iter().filter_map(|a| a.get("name")?.as_str().map(String::from)).collect()).unwrap_or_default();
+    let labels: Vec<(String, bool)> = crate::palette::COMMANDS
+        .iter()
+        .filter(|c| !crate::keys::fixed(c.label))
+        .map(|c| (c.label.to_string(), false))
+        .chain(actions.into_iter().filter(|a| !a.trim().is_empty()).map(|a| (a, true)))
+        .collect();
+    let needle = st.key_filter.trim().to_lowercase();
+    let mut change: Option<(String, Vec<String>)> = None;
+    let mut start: Option<(String, Option<usize>)> = None;
+    let weak = ui.visuals().weak_text_color();
+    egui::Grid::new("settings-keys").num_columns(2).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
+        for (label, is_action) in &labels {
+            if !needle.is_empty() && !label.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let own = own_default(label);
+            let keys = crate::keys::keys_of(label, &own.join(", "), &set);
+            let mut name = egui::RichText::new(label.as_str());
+            if *is_action {
+                name = name.italics();
+            }
+            ui.label(name);
+            ui.horizontal(|ui| {
+                for (i, k) in keys.iter().enumerate() {
+                    let waiting = st.recording.as_ref().is_some_and(|(l, at)| l == label && *at == Some(i));
+                    let shown = if waiting { "Press a key...".to_string() } else { k.clone() };
+                    if ui.add(egui::Button::new(egui::RichText::new(shown).monospace()).selected(waiting)).on_hover_text("Click, then press the new key").clicked() {
+                        start = Some((label.clone(), Some(i)));
+                    }
+                    if ui.small_button("✕").on_hover_text("Take this key away").clicked() {
+                        let mut rest = keys.clone();
+                        rest.remove(i);
+                        change = Some((label.clone(), rest));
+                    }
+                }
+                let adding = st.recording.as_ref().is_some_and(|(l, at)| l == label && at.is_none());
+                if adding {
+                    ui.add(egui::Button::new(egui::RichText::new("Press a key...").monospace()).selected(true));
+                } else if ui.small_button("+").on_hover_text("Add a key").clicked() {
+                    start = Some((label.clone(), None));
+                }
+                if set.contains_key(label) && !*is_action && ui.small_button("↺").on_hover_text(if own.is_empty() { "No key, as it was".to_string() } else { format!("Back to {}", own.join(", ")) }).clicked() {
+                    change = Some((label.clone(), own.clone()));
+                }
+                if keys.is_empty() && !adding {
+                    ui.label(egui::RichText::new("none").color(weak));
+                }
+            });
+            ui.end_row();
+        }
+    });
+    if st.recording.is_some() {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Press the key, or Escape to leave it as it is.").weak());
+    }
+    if let Some((label, keys)) = change {
+        let mut set = set.clone();
+        give_keys(&mut set, &label, keys);
+        put_keys(st, &set);
+        st.recording = None;
+        st.key_note = None;
+    }
+    if let Some(r) = start {
+        // Clicked again: stops waiting.
+        st.recording = if st.recording.as_ref() == Some(&r) { None } else { Some(r) };
+        st.key_note = None;
     }
 }
 

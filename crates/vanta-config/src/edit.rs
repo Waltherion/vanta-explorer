@@ -46,6 +46,15 @@ fn line_for(key: &str, value: &Value, commented: bool) -> Vec<String> {
             lines.push(format!("{lead}],"));
             lines
         }
+        // An object with something in it: one entry a line.
+        Value::Object(map) if !map.is_empty() => {
+            let mut lines = vec![format!("{lead}{key}: {{")];
+            for (k, v) in map {
+                lines.push(format!("{lead}{INDENT}{}: {},", serde_json::to_string(k).unwrap_or_default(), inline(v)));
+            }
+            lines.push(format!("{lead}}},"));
+            lines
+        }
         _ => vec![format!("{lead}{key}: {},", inline(value))],
     }
 }
@@ -233,6 +242,16 @@ mod tests {
         let none = unset(&fewer, "actions", &json!([])).unwrap();
         assert!(none.contains("  // \"actions\": [],\n}"), "{none}");
         assert_eq!(crate::jsonc::parse(&none).unwrap()["folderSizes"], true);
+    }
+
+    #[test]
+    fn an_object_takes_a_line_an_entry_and_can_be_replaced() {
+        let keys = json!({ "Close tab": ["Ctrl+W", "Ctrl+F4"], "New tab": "Alt+T" });
+        let out = set(FILE, "keys", &keys).unwrap();
+        assert!(out.ends_with("  \"keys\": {\n    \"Close tab\": [\"Ctrl+W\", \"Ctrl+F4\"],\n    \"New tab\": \"Alt+T\",\n  },\n}\n"), "{out}");
+        assert_eq!(crate::jsonc::parse(&out).unwrap()["keys"], keys);
+        let none = unset(&out, "keys", &json!({})).unwrap();
+        assert!(none.ends_with("  // \"keys\": {},\n}\n"), "{none}");
     }
 
     #[test]

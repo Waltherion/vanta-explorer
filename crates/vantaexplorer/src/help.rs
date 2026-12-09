@@ -113,7 +113,7 @@ fn when(secs: &str, date_format: &str) -> Option<String> {
     Some(crate::model::format_mtime(Some(UNIX_EPOCH + Duration::from_secs(secs)), date_format))
 }
 
-pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, date_format: &str) {
+pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, date_format: &str, own: &std::collections::BTreeMap<String, Vec<String>>) {
     if !is_open(ctx) {
         return;
     }
@@ -139,6 +139,21 @@ pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, date_format: &st
         }
         ui.add_space(8.0);
         egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.7).show(ui, |ui| {
+            // The keys of one's own first: they go before what is listed below.
+            if !own.is_empty() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Your own keys").color(theme.accent_text).strong());
+                egui::Grid::new("help-own-keys").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
+                    for (label, keys) in own {
+                        let keys: Vec<String> = keys.iter().filter_map(|k| crate::keys::Chord::parse(k)).map(crate::keys::Chord::text).collect();
+                        let shown = if keys.is_empty() { "none".to_string() } else { keys.join(", ") };
+                        ui.label(egui::RichText::new(shown).color(text));
+                        ui.label(egui::RichText::new(label).color(text.gamma_multiply(0.75)));
+                        ui.end_row();
+                    }
+                });
+                ui.label(egui::RichText::new("They take the place of the commands' own keys below. Set them in Settings, under Keys.").color(text.gamma_multiply(0.5)));
+            }
             for (title, keys) in GROUPS {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(*title).color(theme.accent_text).strong());

@@ -328,6 +328,10 @@ pub struct State {
     pub sdr_preview: bool,
     /// The drives that are not mounted, as the sidebar lists them (hidden ones left out).
     pub volumes: Vec<crate::mounting::Volume>,
+    /// Keys of one's own (`keys`), shown in place of the commands' own.
+    pub keys: std::collections::BTreeMap<String, Vec<String>>,
+    /// The actions of one's own, and whether each is for what is marked (or for the folder).
+    pub actions: Vec<(String, bool)>,
 }
 
 /// What a row of the palette does when it is picked.
@@ -368,6 +372,12 @@ pub enum Pick {
     SelectMatching(String),
     /// Mount this drive (unlock it first, when it is locked) and open it.
     Mount(crate::mounting::Volume),
+    /// Run this action of one's own on what is marked, or on the folder.
+    Action(String),
+    /// A key asked for a command that cannot run now: why, to say so.
+    Refused(String),
+    /// Settings, waiting for a key for this command or action.
+    SetKey(String),
 }
 
 /// A row of the palette.
@@ -481,9 +491,16 @@ pub struct Palette {
     apps: Option<Vec<crate::apps::AppEntry>>,
     /// The templates "New file" offers, read as it opens its second list.
     templates: Vec<std::path::PathBuf>,
+    /// A command (or action) to run as if picked, its key having been pressed (`keys`). The
+    /// palette is not shown, unless the command opens a second list.
+    run: Option<String>,
 }
 
 impl Palette {
+    pub fn run(label: String) -> Palette {
+        Palette { run: Some(label), ..Default::default() }
+    }
+
     /// "Open with" is open and its applications are not looked up yet (main.rs does it, as it
     /// knows the files).
     pub fn wants_apps(&self) -> bool {
@@ -670,9 +687,23 @@ fn use_bonus(n: u32) -> i32 {
     ((n as f32 + 1.0).log2() * 2.0).min(8.0) as i32
 }
 
+/// The row's command or action, to set a key for, unless it cannot have one.
+fn set_key_for(row: &Row) -> Option<Pick> {
+    match &row.pick {
+        Pick::Fire(_) | Pick::Action(_) if !crate::keys::fixed(&row.label) => Some(Pick::SetKey(row.label.clone())),
+        _ => None,
+    }
+}
+
 /// The commands matching `query`, best first, those that can run before those that cannot.
 /// With nothing typed, the ones used most come first, the rest in the list's order.
+#[cfg(test)]
 fn matches(query: &str, state: &State, uses: &std::collections::HashMap<String, u32>) -> Vec<(&'static Command, bool)> {
+    scored_matches(query, state, uses).into_iter().map(|(_, c, ok)| (c, ok)).collect()
+}
+
+/// `matches`, with how well each matched.
+fn scored_matches(query: &str, state: &State, uses: &std::collections::HashMap<String, u32>) -> Vec<(i32, &'static Command, bool)> {
     let used = |c: &Command| uses.get(c.label).copied().unwrap_or(0);
     let mut found: Vec<(i32, &'static Command, bool)> = COMMANDS
         .iter()
@@ -688,7 +719,7 @@ fn matches(query: &str, state: &State, uses: &std::collections::HashMap<String, 
         .collect();
     // Stable: equal scores keep the list's order.
     found.sort_by_key(|(s, _, ok)| (!ok, -s));
-    found.into_iter().map(|(_, c, ok)| (c, ok)).collect()
+    found
 }
 
 /// The rows of a second list, those matching `query` (all, with nothing typed) in its order.
@@ -809,6 +840,55 @@ fn step_rows(step: Step, query: &str, state: &State, apps: Option<&[crate::apps:
     rows
 }
 
+/// The keys shown for a command or action: its own, or the ones set for it.
+fn keys_text(label: &str, own: &str, state: &State) -> String {
+    crate::keys::keys_of(label, own, &state.keys).join(", ")
+}
+
+/// A command picked from the first list: what it does, or `None` when it opens a second list
+/// (`palette.step`), the palette staying.
+fn begin(palette: &mut Palette, fire: &Fire, state: &State) -> Option<Pick> {
+    let step = match fire {
+        Fire::Step(step) => *step,
+        // A plain new file at once when there are no templates to choose from.
+        Fire::Menu(Menu::NewFile) => {
+            palette.templates = crate::fileops::templates();
+            if palette.templates.is_empty() {
+                return Some(Pick::Fire(fire.clone()));
+            }
+            Step::NewFile
+        }
+        Fire::Transfer { copy } if state.other_panes.len() == 1 => return Some(Pick::Transfer { pane: state.other_panes[0].0, copy: *copy }),
+        Fire::Transfer { copy } => {
+            if *copy {
+                Step::CopyToPane
+            } else {
+                Step::MoveToPane
+            }
+        }
+        _ => return Some(Pick::Fire(fire.clone())),
+    };
+    palette.step = Some(step);
+    palette.query.clear();
+    palette.cursor = 0;
+    None
+}
+
+/// A key pressed for `label`: what it picks, as if picked here, when it can run.
+fn run_by_key(palette: &mut Palette, label: String, state: &State) -> Option<Pick> {
+    if let Some(c) = COMMANDS.iter().find(|c| c.label == label) {
+        if !state.allows(c.when) {
+            return Some(Pick::Refused(format!("{label}: {}", state.why_not(c.when))));
+        }
+        return begin(palette, &c.fire, state);
+    }
+    match state.actions.iter().find(|(name, _)| *name == label) {
+        Some((_, true)) => Some(Pick::Action(label)),
+        Some((_, false)) => Some(Pick::Refused(format!("{label} is not for what is marked"))),
+        None => None,
+    }
+}
+
 /// A check mark, drawn so it does not hang on the font having one.
 fn check_mark(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
     let pts = [center + egui::vec2(-4.5, 0.0), center + egui::vec2(-1.5, 3.5), center + egui::vec2(4.5, -3.5)];
@@ -817,6 +897,14 @@ fn check_mark(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32)
 
 /// Draws the palette. Returns what was picked, and whether it is to close.
 pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Option<Pick>, bool) {
+    if let Some(label) = palette.run.take() {
+        match run_by_key(palette, label, state) {
+            Some(pick) => return (Some(pick), true),
+            // A second list opened: shown below.
+            None if palette.step.is_some() => {}
+            None => return (None, true),
+        }
+    }
     let id = egui::Id::new("palette");
     let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0));
     let mut pick = None;
@@ -826,11 +914,12 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
     let resp = egui::Modal::new(id).area(area).show(ctx, |ui| {
         ui.set_width(560.0);
         let empty = palette.query.is_empty();
-        let (down, up, enter, escape, tab, back) = ui.input_mut(|i| {
+        let (down, up, enter, set_key, escape, tab, back) = ui.input_mut(|i| {
             (
                 i.consume_key(NONE, Key::ArrowDown),
                 i.consume_key(NONE, Key::ArrowUp),
                 i.consume_key(NONE, Key::Enter),
+                i.consume_key(CTRL, Key::Enter),
                 i.consume_key(NONE, Key::Escape),
                 i.consume_key(NONE, Key::Tab),
                 empty && palette.step.is_some() && i.consume_key(NONE, Key::Backspace),
@@ -846,7 +935,7 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
         let hint = match palette.step {
             Some(Step::SelectMatching) => "A pattern like *.jpg or IMG_2026*; Backspace to go back".to_string(),
             Some(step) => format!("{}: type to narrow, Backspace to go back", step.title()),
-            None => "Type a command, or /, ~ or $ for a folder".to_string(),
+            None => "Type a command, or /, ~ or $ for a folder; Ctrl+Enter sets a key".to_string(),
         };
         let edit_id = egui::Id::new("palette-query");
         let mut edit = ui.add(
@@ -868,16 +957,24 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
             folder_rows(&palette.query, state, &mut palette.children)
         } else {
             let uses = uses::get();
-            matches(&palette.query, state, &uses)
+            let mut found: Vec<(i32, Row)> = scored_matches(&palette.query, state, &uses)
                 .into_iter()
-                .map(|(c, ok)| Row {
-                    label: c.label.to_string(),
-                    right: if ok { c.keys } else { state.why_not(c.when) }.to_string(),
-                    ok,
-                    pick: Pick::Fire(c.fire.clone()),
-                    check: state.checked(c.check),
+                .map(|(s, c, ok)| {
+                    let right = if ok { keys_text(c.label, c.keys, state) } else { state.why_not(c.when).to_string() };
+                    (s, Row { label: c.label.to_string(), right, ok, pick: Pick::Fire(c.fire.clone()), check: state.checked(c.check) })
                 })
-                .collect()
+                .collect();
+            // The actions of one's own, among the commands.
+            for (name, ok) in &state.actions {
+                let used = uses.get(name).copied().unwrap_or(0);
+                let s = if palette.query.trim().is_empty() { Some(used.min(i32::MAX as u32) as i32) } else { score(&palette.query, name).map(|s| s + use_bonus(used)) };
+                if let Some(s) = s {
+                    let right = if *ok { keys_text(name, "", state) } else { "not for what is marked".to_string() };
+                    found.push((s, Row { label: name.clone(), right, ok: *ok, pick: Pick::Action(name.clone()), check: None }));
+                }
+            }
+            found.sort_by_key(|(s, r)| (!r.ok, -s));
+            found.into_iter().map(|(_, r)| r).collect()
         };
         // Room at the left for the check marks, when the list has any.
         let gutter = if rows.iter().any(|r| r.check.is_some()) { 20.0 } else { 0.0 };
@@ -924,7 +1021,7 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
                 ui.label(egui::RichText::new(none).color(text.gamma_multiply(0.5)));
             }
             for (i, row) in rows.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), if row.ok { egui::Sense::click() } else { egui::Sense::hover() });
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
                 if row.ok && resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                     // The mouse moves it: straight there, as the pointer is already.
                     snap |= palette.cursor != i;
@@ -945,9 +1042,15 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
                 }
                 ui.painter().text(rect.left_center() + egui::vec2(8.0 + gutter, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), ink);
                 ui.painter().text(rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, &row.right, font.clone(), ink.gamma_multiply(if row.ok { 0.6 } else { 1.0 }));
-                if resp.clicked() {
+                if resp.clicked() && row.ok {
                     pick = Some(row.pick.clone());
                     picked = Some(row.label.clone());
+                }
+                // A right-click sets its key, as Ctrl+Enter does, whether it can run now or not.
+                if resp.secondary_clicked() {
+                    if let Some(p) = set_key_for(row) {
+                        pick = Some(p);
+                    }
                 }
             }
             let fill = ui.visuals().selection.bg_fill;
@@ -959,43 +1062,24 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
                 picked = Some(r.label.clone());
             }
         }
+        if set_key {
+            if let Some(p) = rows.get(palette.cursor).filter(|r| r.ok).and_then(set_key_for) {
+                pick = Some(p);
+            }
+        }
         // A command picked from the first list is counted; one that opens a second list opens
         // it here, the palette staying.
         if palette.step.is_none() {
-            if let (Some(Pick::Fire(fire)), Some(label)) = (&pick, &picked) {
-                uses::count(label);
-                match fire {
-                    Fire::Step(step) => {
-                        palette.step = Some(*step);
-                        palette.query.clear();
-                        palette.cursor = 0;
-                        pick = None;
+            match (pick.clone(), &picked) {
+                (Some(Pick::Fire(fire)), Some(label)) => {
+                    uses::count(label);
+                    pick = begin(palette, &fire, state);
+                    if pick.is_none() {
                         ui.ctx().request_repaint();
                     }
-                    // A plain new file at once when there are no templates to choose from.
-                    Fire::Menu(Menu::NewFile) => {
-                        palette.templates = crate::fileops::templates();
-                        if !palette.templates.is_empty() {
-                            palette.step = Some(Step::NewFile);
-                            palette.query.clear();
-                            palette.cursor = 0;
-                            pick = None;
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                    Fire::Transfer { copy } => {
-                        if state.other_panes.len() == 1 {
-                            pick = Some(Pick::Transfer { pane: state.other_panes[0].0, copy: *copy });
-                        } else {
-                            palette.step = Some(if *copy { Step::CopyToPane } else { Step::MoveToPane });
-                            palette.query.clear();
-                            palette.cursor = 0;
-                            pick = None;
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                    _ => {}
                 }
+                (Some(Pick::Action(_)), Some(label)) => uses::count(label),
+                _ => {}
             }
         }
         // A column is ticked where it is, the list staying open for the next.
@@ -1088,6 +1172,8 @@ mod tests {
             hdr_preview: false,
             sdr_preview: false,
             volumes: Vec::new(),
+            keys: Default::default(),
+            actions: Vec::new(),
         }
     }
 
@@ -1233,6 +1319,21 @@ mod tests {
         assert_eq!(typed.len(), 1);
         assert!(typed[0].ok && matches!(&typed[0].pick, Pick::SelectMatching(p) if p == "*.JPG"));
         assert!(!step_rows(Step::SelectMatching, "", &state(), None, &[])[0].ok);
+    }
+
+    #[test]
+    fn a_key_runs_its_command_as_the_palette_would() {
+        let st = State { actions: vec![("Shrink".into(), true), ("Compare".into(), false)], ..state() };
+        let mut p = Palette::default();
+        assert!(matches!(run_by_key(&mut p, "New tab".into(), &st), Some(Pick::Fire(Fire::Key(Key::T, _)))));
+        // One pane: a refusal, said.
+        assert!(matches!(run_by_key(&mut p, "Close this pane".into(), &st), Some(Pick::Refused(w)) if w == "Close this pane: there is only one pane"));
+        // A second list opens, the palette shown at it.
+        assert!(run_by_key(&mut p, "Sort by...".into(), &st).is_none());
+        assert_eq!(p.step, Some(Step::SortBy));
+        assert!(matches!(run_by_key(&mut Palette::default(), "Shrink".into(), &st), Some(Pick::Action(a)) if a == "Shrink"));
+        assert!(matches!(run_by_key(&mut Palette::default(), "Compare".into(), &st), Some(Pick::Refused(_))));
+        assert!(run_by_key(&mut Palette::default(), "Gone since".into(), &st).is_none());
     }
 
     #[test]

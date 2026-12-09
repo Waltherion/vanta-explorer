@@ -163,6 +163,14 @@ pub const DEFAULT_LOCAL: &str = r##"// Vanta Explorer, this machine only: kept w
   //   { "name": "Compare", "command": ["meld", "{files}"] },
   //   { "name": "Checksums", "command": "sha256sum -- {files} > SHA256SUMS", "on": ["file"] },
   // "actions": [],
+
+  // Keys of your own: a command by its name in the palette (Ctrl+Shift+P), or one of your
+  // actions by its name, and its key or a list of keys. They take the place of its own keys;
+  // "" takes its key away. A key goes with Ctrl or Alt, or is F1 to F12, Delete or Insert.
+  // Set them in Settings, under Keys, or with Ctrl+Enter on a command in the palette. E.g.:
+  //   "Close tab": ["Ctrl+W", "Ctrl+F4"], "Terminal in this folder": "Ctrl+Alt+Enter",
+  //   "Shrink to 1920 px": "Alt+S", "Split side by side": "",
+  // "keys": {},
 }
 "##;
 

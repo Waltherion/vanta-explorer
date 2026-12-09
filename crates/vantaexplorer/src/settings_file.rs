@@ -52,6 +52,22 @@ pub fn to_json(s: &Settings) -> Map<String, Value> {
     m.insert("nameFills".into(), json!(s.name_fills));
     m.insert("alternatingRows".into(), json!(s.alternating_rows));
     m.insert("actions".into(), serde_json::to_value(&s.actions).unwrap_or_else(|_| json!([])));
+    m.insert(
+        "keys".into(),
+        Value::Object(
+            s.keys
+                .iter()
+                .map(|(name, keys)| {
+                    let v = match keys.as_slice() {
+                        [] => json!(""),
+                        [one] => json!(one),
+                        many => json!(many),
+                    };
+                    (name.clone(), v)
+                })
+                .collect(),
+        ),
+    );
     m
 }
 
@@ -114,6 +130,7 @@ mod tests {
             "animations": false, "columns": ["git", "type"], "folderSizes": true, "columnWidths": "manual",
             "nameFills": true, "alternatingRows": false,
             "actions": [{ "name": "A", "command": ["a", "{file}"], "on": ["jpg"] }, { "name": "B", "command": "b {files}" }],
+            "keys": { "Close tab": ["Ctrl+W", "Ctrl+F4"], "Split side by side": "", "A": "Alt+A" },
         });
         let mut text = first.to_string();
         for (k, v) in changed.as_object().unwrap() {
