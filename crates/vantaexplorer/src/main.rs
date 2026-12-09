@@ -2777,8 +2777,7 @@ fn status_bar(
             }
             ui.add_space(2.0);
         }
-        if ui
-            .selectable_label(preview_open, "Preview")
+        if crate::browser::selectable(ui, preview_open, "Preview")
             .on_hover_text("Preview panel")
             .clicked()
         {
@@ -2786,8 +2785,7 @@ fn status_bar(
         }
         ui.separator();
         // Clickable, not just an indicator: ctrl+scroll alone was too hidden to discover.
-        if ui
-            .selectable_label(
+        if crate::browser::selectable(ui, 
                 is_grid,
                 egui::RichText::new(format!(
                     "{}  {:.0}px",

@@ -354,6 +354,13 @@ fn lookup(themes: &[String], name: &str, px: u32, bucket: Option<u16>) -> Option
             .find()
             .filter(|p| p.extension().is_some_and(|e| e == "svg"))
             .or_else(|| freedesktop_icons::lookup(name).with_theme(theme).with_size(want).find());
+        // A size pinned for the file view is a size of artwork, not of a screen's scale: a
+        // folder for 24 px at 3x (`24@3x`) counted as 72, nearer 96 than the 64 one, and the
+        // small outline came out where the full folder was asked for.
+        let found = match (found, bucket) {
+            (Some(p), Some(_)) => Some(unscaled(&p, want).unwrap_or(p)),
+            (found, _) => found,
+        };
         if let Some(p) = found {
             if p.extension().is_some_and(|e| e == "svg") || is_png(&p) {
                 return Some(p);
@@ -361,6 +368,53 @@ fn lookup(themes: &[String], name: &str, px: u32, bucket: Option<u16>) -> Option
         }
     }
     None
+}
+
+/// For an icon found in a folder meant for a screen's scale (`places/24@3x`, `24x24@2/apps`),
+/// the same icon in the plain size folder beside it nearest `want`, the larger first.
+fn unscaled(path: &Path, want: u16) -> Option<PathBuf> {
+    let file = path.file_name()?;
+    let size_dir = path.parent()?;
+    let up = size_dir.parent()?;
+    // The size is in the folder over the file (`places/24@3x`) or the one over that
+    // (`24x24@2/places`).
+    let (sizes, context): (&Path, Option<&std::ffi::OsStr>) = if size_dir.file_name()?.to_string_lossy().contains('@') {
+        (up, None)
+    } else if up.file_name()?.to_string_lossy().contains('@') {
+        (up.parent()?, Some(size_dir.file_name()?))
+    } else {
+        return None;
+    };
+    let size_of = |n: &str| n.split(['x', '@']).next()?.parse::<u16>().ok();
+    let mut best: Option<(u16, PathBuf)> = None;
+    for e in std::fs::read_dir(sizes).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.contains('@') {
+            continue;
+        }
+        let Some(size) = size_of(&name) else { continue };
+        let candidate = match context {
+            Some(c) => e.path().join(c).join(file),
+            None => e.path().join(file),
+        };
+        if !candidate.exists() {
+            continue;
+        }
+        // At least the size wanted, as small as can be; else the largest there is.
+        let better = match &best {
+            None => true,
+            Some((b, _)) => match (size >= want, *b >= want) {
+                (true, true) => size < *b,
+                (true, false) => true,
+                (false, true) => false,
+                (false, false) => size > *b,
+            },
+        };
+        if better {
+            best = Some((size, candidate));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn hex(c: [u8; 3]) -> String {
@@ -580,5 +634,29 @@ mod tests {
         assert_eq!(on_folder([0xbd, 0x97, 0xf7], "#bd97f7"), ON_FOLDER);
         assert_eq!(on_folder([0x23, 0x26, 0x29], "#3daee9"), "#232629");
         assert_eq!(on_folder([0x23, 0x26, 0x29], "#1d2a3a"), ON_FOLDER);
+    }
+}
+
+
+#[cfg(test)]
+mod unscaled_tests {
+    /// A folder for a screen's scale is not a size: the plain size nearest the one wanted is
+    /// taken instead, in both ways themes lay their folders out.
+    #[test]
+    fn a_scaled_folder_gives_way_to_the_plain_size() {
+        let d = std::env::temp_dir().join(format!("vx-unscaled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for dir in ["mimetypes/24", "mimetypes/24@3x", "mimetypes/32", "mimetypes/64", "16x16/places", "48x48@2/places", "48x48/places"] {
+            std::fs::create_dir_all(d.join(dir)).unwrap();
+            std::fs::write(d.join(dir).join("inode-directory.svg"), "<svg/>").unwrap();
+        }
+        let got = super::unscaled(&d.join("mimetypes/24@3x/inode-directory.svg"), 96).unwrap();
+        assert!(got.ends_with("mimetypes/64/inode-directory.svg"), "{got:?}: the largest when none is as big");
+        let got = super::unscaled(&d.join("mimetypes/24@3x/inode-directory.svg"), 30).unwrap();
+        assert!(got.ends_with("mimetypes/32/inode-directory.svg"), "{got:?}: the smallest at least as big");
+        let got = super::unscaled(&d.join("48x48@2/places/inode-directory.svg"), 40).unwrap();
+        assert!(got.ends_with("48x48/places/inode-directory.svg"), "{got:?}");
+        assert_eq!(super::unscaled(&d.join("mimetypes/64/inode-directory.svg"), 96), None, "a plain size is kept");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -407,7 +407,7 @@ fn icons(ui: &mut egui::Ui, st: &mut State) {
         }
         egui::ComboBox::from_id_salt("settings-add-theme").selected_text("Add a theme...").show_ui(ui, |ui| {
             for name in std::iter::once("desktop".to_string()).chain(st.themes.iter().cloned()) {
-                if !list.contains(&name) && ui.selectable_label(false, &name).clicked() {
+                if !list.contains(&name) && crate::browser::selectable(ui, false, &name).clicked() {
                     list.push(name);
                     changed = true;
                 }
@@ -630,4 +630,6 @@ mod layout_tests {
         assert!(rect.height() < 760.0, "{rect:?}");
     }
 }
+
+
 

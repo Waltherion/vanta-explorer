@@ -504,6 +504,19 @@ pub fn dialog_owns_keys(ctx: &egui::Context) {
     }
 }
 
+/// egui's `selectable_label`, the same size whatever its state. egui takes a button's resting
+/// border off its padding even where it draws no border (one not chosen, at rest), so such a
+/// label was a pixel smaller each side until the pointer came, and grew under it, pushing
+/// everything after it along: the path, the tabs, Hidden. Without a resting border, every state
+/// has the same padding.
+pub fn selectable(ui: &mut egui::Ui, selected: bool, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let rest = ui.visuals().widgets.inactive.bg_stroke;
+    ui.visuals_mut().widgets.inactive.bg_stroke.width = 0.0;
+    let r = ui.selectable_label(selected, text);
+    ui.visuals_mut().widgets.inactive.bg_stroke = rest;
+    r
+}
+
 /// A button in a question's row. Every one is the same size and drawn the same; the marking
 /// on the chosen one is the glider's (`choice_marking`), so it glides from button to button. A
 /// thicker border on the chosen one made it grow and the row shift each time the choice moved.
@@ -1239,15 +1252,15 @@ fn partial_tab_marked(ui: &mut egui::Ui, selected: bool, title: &str, shown: f32
     if let Some(red) = red {
         let text = egui::RichText::new(format!("Admin: {title}")).color(red).strong();
         if shown >= 1.0 {
-            return ui.selectable_label(selected, text);
+            return crate::browser::selectable(ui, selected, text);
         }
         let (rect, _) = ui.allocate_exact_size(egui::vec2(0.0, ui.spacing().interact_size.y), egui::Sense::hover());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(rect.min, egui::vec2(400.0, rect.height()))));
         child.multiply_opacity(shown);
-        return child.selectable_label(selected, text);
+        return crate::browser::selectable(&mut child, selected, text);
     }
     if shown >= 1.0 {
-        return ui.selectable_label(selected, title);
+        return crate::browser::selectable(ui, selected, title);
     }
     let font = egui::TextStyle::Button.resolve(ui.style());
     let text_w = ui.fonts_mut(|f| f.layout_no_wrap(title.to_string(), font, egui::Color32::WHITE).size().x);
@@ -1256,7 +1269,7 @@ fn partial_tab_marked(ui: &mut egui::Ui, selected: bool, title: &str, shown: f32
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(rect.min, full)));
     child.shrink_clip_rect(rect);
     child.multiply_opacity(shown);
-    child.selectable_label(selected, title)
+    crate::browser::selectable(&mut child, selected, title)
 }
 
 #[allow(clippy::too_many_arguments)] // a context struct here would just move the noise
@@ -1478,8 +1491,7 @@ fn show_pane(
 
         // Right-side toggles first (right_to_left), breadcrumb takes the rest.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .selectable_label(pane.show_hidden, "Hidden")
+            if crate::browser::selectable(ui, pane.show_hidden, "Hidden")
                 .on_hover_text("Show hidden files")
                 .clicked()
             {
@@ -1614,8 +1626,7 @@ fn show_pane(
                         // Clicking the marker opens the editable field, so the full path is
                         // always one click away.
                         let full_path = tab.path().to_string_lossy().into_owned();
-                        if ui
-                            .selectable_label(false, "…")
+                        if crate::browser::selectable(ui, false, "…")
                             .on_hover_text(&full_path)
                             .clicked()
                         {
@@ -1639,7 +1650,7 @@ fn show_pane(
                                 navigate = Some(p);
                             }
                         }
-                        let seg = ui.selectable_label(false, label);
+                        let seg = crate::browser::selectable(ui, false, label);
                         if seg.clicked() {
                             navigate = Some(comp.clone());
                         }
@@ -1855,21 +1866,21 @@ fn show_pane(
             // What the search looks at: the names, or the text inside the files.
             if recursive {
                 let contents = pane.tab_ref().contents;
-                if ui.selectable_label(!contents, "Names").on_hover_text("Files and folders whose name holds it").clicked() && contents {
+                if crate::browser::selectable(ui, !contents, "Names").on_hover_text("Files and folders whose name holds it").clicked() && contents {
                     contents_picked = Some(false);
                 }
-                if ui.selectable_label(contents, "Contents").on_hover_text("Text files that hold it, with the line it is on").clicked() && !contents {
+                if crate::browser::selectable(ui, contents, "Contents").on_hover_text("Text files that hold it, with the line it is on").clicked() && !contents {
                     contents_picked = Some(true);
                 }
             }
             ui.separator();
             // Narrowed to one kind of file; the one picked again lets everything through.
             let now = pane.tab_ref().kind;
-            if ui.selectable_label(now.is_none(), "All").clicked() {
+            if crate::browser::selectable(ui, now.is_none(), "All").clicked() {
                 kind_picked = Some(None);
             }
             for k in crate::filter::Kind::ALL {
-                if ui.selectable_label(now == Some(k), k.title()).clicked() {
+                if crate::browser::selectable(ui, now == Some(k), k.title()).clicked() {
                     kind_picked = Some(if now == Some(k) { None } else { Some(k) });
                 }
             }
@@ -6182,6 +6193,31 @@ pub fn line_numbers(ui: &mut egui::Ui, text: &str, theme: &Theme) {
 
 #[cfg(test)]
 mod tests {
+
+    /// A selectable label stays the size it was when the pointer comes over it, chosen or not,
+    /// in Explorer's own look: what is after it does not move.
+    #[test]
+    fn a_selectable_label_keeps_its_size_under_the_pointer() {
+        let ctx = egui::Context::default();
+        vanta_ui::theme::apply_visuals(&ctx, &crate::config::Config::default().colors);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut seen = Vec::new();
+        for f in 0..6 {
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            if f >= 3 {
+                input.events.push(egui::Event::PointerMoved(egui::pos2(20.0, 9.0)));
+            }
+            let _ = ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| {
+                    let a = super::selectable(ui, false, "Hidden");
+                    let b = super::selectable(ui, true, "Preview");
+                    let after = ui.label("after");
+                    seen.push((a.rect, b.rect, after.rect.min));
+                });
+            });
+        }
+        assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+    }
     use super::*;
 
     /// A dark palette keeps the light red and its own accent for letters; a light one gets its

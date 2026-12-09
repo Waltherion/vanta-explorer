@@ -290,7 +290,7 @@ impl State {
                         (Mode::Add, "Add text", "Put text before or after every name"),
                         (Mode::Case, "Change case", "lower case, UPPER CASE or Title Case"),
                     ] {
-                        if ui.selectable_label(self.rule.mode == mode, label).on_hover_text(tip).clicked() && self.rule.mode != mode {
+                        if crate::browser::selectable(ui, self.rule.mode == mode, label).on_hover_text(tip).clicked() && self.rule.mode != mode {
                             self.rule.mode = mode;
                             self.focus = true;
                         }
