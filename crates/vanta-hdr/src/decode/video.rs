@@ -1,11 +1,11 @@
 //! Video first-frame decode for thumbnails and the preview pane.
 //!
-//! The colour rules for video frames:
+//! The color rules for video frames:
 //! - Read transfer/primaries/range from the DECODED FRAME, not the container; containers
 //!   routinely lie or say nothing.
 //! - Full-range flag matters: AV1 files from many encoders ARE full range, and treating them as
 //!   limited lifts black and dulls white.
-//! - PQ/HLG frames must be linearised, or the thumbnail comes out grey/washed. The same
+//! - PQ/HLG frames must be linearized, or the thumbnail comes out gray/washed. The same
 //!   failure an ffmpeg thumbnail without zscale+tonemap shows.
 //!
 //! Pixel-format plumbing is delegated to swscale (every YUV layout, bit depth and matrix in
@@ -37,6 +37,46 @@ pub fn media_info(path: &Path) -> Option<(Option<(u32, u32)>, Option<f64>)> {
     let d = ictx.duration();
     let secs = (d > 0).then(|| d as f64 / ffmpeg::ffi::AV_TIME_BASE as f64);
     (size.is_some() || secs.is_some()).then_some((size, secs))
+}
+
+/// The best video stream's color, as ffprobe gives it (`color_transfer`, `color_primaries`), and
+/// its light levels when the container carries them (MaxCLL, the mastering display's peak). Read
+/// from the stream's parameters, which opening the file fills in from the first frames; the
+/// decode above goes by the frame itself, and for a column the stream's word is enough.
+pub fn color_info(path: &Path) -> Option<super::ColorInfo> {
+    use ffmpeg::ffi::{av_packet_side_data_get, AVPacketSideDataType};
+    INIT.call_once(|| {
+        ffmpeg::init().ok();
+        ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Error);
+    });
+    let ictx = ffmpeg::format::input(&path).ok()?;
+    let stream = ictx.streams().best(ffmpeg::media::Type::Video)?;
+    let p = stream.parameters();
+    // SAFETY: the parameters and their side data belong to the stream, alive as long as `ictx`;
+    // each block is checked for the size of what is read from it.
+    unsafe {
+        let par = &*p.as_ptr();
+        let side = |kind: AVPacketSideDataType, need: usize| -> Option<&[u8]> {
+            let sd = av_packet_side_data_get(par.coded_side_data, par.nb_coded_side_data, kind);
+            if sd.is_null() || (*sd).data.is_null() || (*sd).size < need {
+                return None;
+            }
+            Some(std::slice::from_raw_parts((*sd).data, (*sd).size))
+        };
+        // AVContentLightMetadata: two unsigned ints, MaxCLL first, in nits.
+        let max_cll = side(AVPacketSideDataType::AV_PKT_DATA_CONTENT_LIGHT_LEVEL, 8)
+            .map(|d| u32::from_ne_bytes(d[..4].try_into().unwrap_or_default()))
+            .filter(|v| *v > 0)
+            .map(|v| v as f32);
+        // AVMasteringDisplayMetadata: eight rationals (primaries and white point), min and max
+        // luminance as rationals, then has_primaries and has_luminance.
+        let mastering = side(AVPacketSideDataType::AV_PKT_DATA_MASTERING_DISPLAY_METADATA, 88).and_then(|d| {
+            let int = |at: usize| i32::from_ne_bytes(d[at..at + 4].try_into().unwrap_or_default());
+            let (num, den, has_luminance) = (int(72), int(76), int(84));
+            (has_luminance != 0 && den > 0 && num > 0).then(|| num as f32 / den as f32)
+        });
+        Some(super::colorinfo::from_stream(par.color_primaries as u16, par.color_trc as u16, max_cll, mastering))
+    }
 }
 
 pub fn decode_first_frame(path: &Path, max_dim: u32, page: u32) -> Result<HdrImage, DecodeError> {
@@ -103,7 +143,7 @@ pub fn decode_first_frame(path: &Path, max_dim: u32, page: u32) -> Result<HdrIma
         return Err(DecodeError::Decode("no decodable frame".into()));
     }
 
-    // --- colour metadata, from the frame ---
+    // --- color metadata, from the frame ---
     use ffmpeg::util::color;
     let tf = match frame.color_transfer_characteristic() {
         color::TransferCharacteristic::SMPTE2084 => Tf::Pq,

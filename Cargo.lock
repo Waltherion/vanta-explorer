@@ -4511,6 +4511,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "json5",
+ "libc",
  "serde_json",
 ]
 
@@ -4541,6 +4542,7 @@ dependencies = [
  "png",
  "rayon",
  "sha1",
+ "tiff",
 ]
 
 [[package]]
@@ -4602,6 +4604,7 @@ dependencies = [
  "wayland-protocols",
  "winit",
  "xdg-mime",
+ "zbus",
  "zip",
 ]
 

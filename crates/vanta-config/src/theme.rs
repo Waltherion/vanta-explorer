@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 use crate::paths;
 
 /// Pictures and videos a wallpaper folder may hold, as Vanta Paper plays them.
-pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "avif", "jxl", "heic", "heif", "webp", "tiff", "tif", "bmp"];
-pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v"];
+/// `exr` and `hdr` (Radiance) are scene-linear HDR, decoded as such.
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "avif", "jxl", "heic", "heif", "webp", "tiff", "tif", "bmp", "exr", "hdr"];
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi"];
 
 /// The file that says which theme is in use.
 pub fn state_file() -> PathBuf {
@@ -88,7 +89,7 @@ pub fn wallpapers(dir: &Path) -> Option<PathBuf> {
 
 /// Whether a folder counts as a theme: it holds a Vanta file, a `meta.toml`, wallpapers, or both.
 pub fn is_theme(dir: &Path) -> bool {
-    const APPS: [&str; 7] = ["colors", "bar", "lock", "paper", "organizer", "explorer", "viewer"];
+    const APPS: [&str; 8] = ["colors", "bar", "lock", "paper", "organizer", "explorer", "viewer", "snipper"];
     dir.is_dir() && (dir.join("meta.toml").exists() || APPS.iter().any(|a| file(dir, a).is_some()) || wallpapers(dir).is_some())
 }
 

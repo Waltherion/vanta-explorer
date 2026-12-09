@@ -1,6 +1,6 @@
 //! AVIF via the system libavif (bindgen; see build.rs).
 //!
-//! Colour handling order matters:
+//! Color handling order matters:
 //! read CICP/nclx first, then let an ICC profile OVERRIDE it, because real HDR exports set
 //! CICP = unspecified and describe the space only in ICC.
 
@@ -53,7 +53,7 @@ pub fn decode(path: &Path, max_dim: u32) -> Result<HdrImage, DecodeError> {
             return Err(DecodeError::Decode("no image".into()));
         }
 
-        // --- colour space: CICP first ---
+        // --- color space: CICP first ---
         // bindgen emits these as plain consts, not enum variants, so they cannot be match
         // patterns, so compare instead.
         let cicp_tf = (*image).transferCharacteristics as u32;
@@ -97,7 +97,7 @@ pub fn decode(path: &Path, max_dim: u32) -> Result<HdrImage, DecodeError> {
         let axis = (flags & sys::avifTransformFlag_AVIF_TRANSFORM_IMIR != 0).then_some((*image).imir.axis);
         let orientation = exif_orientation(angle, axis);
 
-        // --- downscale BEFORE linearising, as vantaviewer does ---
+        // --- downscale BEFORE linearizing, as vantaviewer does ---
         let (mut w, mut h) = ((*image).width, (*image).height);
         if max_dim > 0 && (w > max_dim || h > max_dim) {
             let scale = max_dim as f32 / w.max(h) as f32;

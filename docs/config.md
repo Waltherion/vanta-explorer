@@ -13,7 +13,7 @@ anything else, a list included, is replaced whole):
 2. the **theme** in use, if there is one (see below): its palette, then its file for the app;
 3. **`colors.jsonc`**, the palette all of them share: the sections `color`, `font`, `rainbow`
    and `shape`, and nothing else;
-4. **`<app>.jsonc`**: the app's own look and behaviour. It may also override any of the palette
+4. **`<app>.jsonc`**: the app's own look and behavior. It may also override any of the palette
    for that app alone;
 5. **`<app>.local.jsonc`**: what belongs to the machine rather than the look (commands, actions,
    screen order, folders, the terminal).
@@ -26,7 +26,7 @@ Beside them:
 
 | File | What | Read by |
 |---|---|---|
-| `display.jsonc` | where SDR content sits on an HDR screen (`sdrWhite`) | every app; an app's own `sdrWhite` wins |
+| `display.jsonc` | where SDR content sits on an HDR screen (`sdrWhite`) | Vanta Bar, Lock, Paper, Viewer and Explorer; an app's own `sdrWhite` wins |
 | `viewer-keys.jsonc` | the viewer's keybindings | Vanta Viewer |
 | `explorer-sidebar.jsonc` | Explorer's Places sections; the app edits it too | Vanta Explorer |
 | `calendar.jsonc`, `weather.jsonc` | the bar's calendar and weather panel | Vanta Bar |
@@ -41,7 +41,7 @@ A theme is a folder in `~/.config/vanta/themes/` (`selector.themesDir` in `bar.l
 it) holding any of:
 
 - the same files as `~/.config/vanta/`: `colors.jsonc`, `bar.jsonc`, `lock.jsonc`, `paper.jsonc`,
-  `organizer.jsonc`, `explorer.jsonc`, `viewer.jsonc`. The same names with `vanta` in front
+  `organizer.jsonc`, `explorer.jsonc`, `viewer.jsonc`, `snipper.jsonc`. The same names with `vanta` in front
   (`vanta-colors.jsonc`, `vantabar.jsonc`, ...) work too, for a theme folder shared with other
   programs. A theme holds only what it changes; the rest comes from the defaults;
 - a `wallpapers` folder, which Vanta Paper plays from while the theme is in use (unless a `path`
@@ -50,6 +50,19 @@ it) holding any of:
   nothing else;
 - optionally a `meta.toml` with `name = "..."` for the name the selector shows, and
   `status = "..."` other than `"active"` to keep a theme out of the selector.
+
+Vanta comes with five themes, in `/usr/share/vanta/themes`: Vanta, Breeze Dark, Breeze Light,
+Catppuccin Mocha and Nord Polar Night, each with three wallpapers. They are offered in the
+selector next to your own, also next to one of yours with the same name; hide the one you do
+not want (below). To change one, copy its folder to `~/.config/vanta/themes/` and change the
+copy, or to `~/.local/share/vanta/themes/`, where a copy stands in for the installed theme so it
+is listed once. Breeze's first picture is KDE's "Next";
+see the `CREDITS` file next to it.
+
+A theme you do not want in the selector can be hidden there: Delete, or a right click on its
+drum. Ctrl+H shows the hidden ones, dimmed, and the same key or click brings one back. The theme
+in use cannot be hidden. The hidden ones are written down in `~/.local/state/vantabar/hidden-themes`,
+one a line; taking a line out shows that theme again.
 
 Switch in the selector in the bar, or with `vantabar ctl theme <name>` (the folder's name or the
 theme's). Every app follows by itself, and Vanta Paper moves to the new wallpapers with its own
@@ -65,7 +78,7 @@ ready ones for matugen and wallust.
 
 ## Values
 
-- Colours are `"#RRGGBB"` or `"#AARRGGBB"`, **alpha first**.
+- Colors are `"#RRGGBB"` or `"#AARRGGBB"`, **alpha first**.
 - `~` and `$HOME` are expanded in paths and commands.
 - JSONC: `//` and `/* */` comments and trailing commas are fine.
 - Fonts are named as fontconfig knows them (`"Poppins"`, `"Inter"`). A family the machine does
@@ -81,15 +94,16 @@ ready ones for matugen and wallust.
 | `VANTABAR_CONFIG`, `VANTALOCK_CONFIG`, `VANTAPAPER_CONFIG`, `VANTAORGANIZER_CONFIG`, `VANTAEXPLORER_CONFIG`, `VANTAVIEWER_CONFIG` | another file in place of that app's `<app>.jsonc` |
 | `VANTA_HDR=off` | every app in SDR |
 
-Each app's own test switches (`VANTALOCK_TIMEOUT`, `VANTAPAPER_DEV` and the like) are listed at
+Each app's own test switches (`VANTAPAPER_DEV`, `VANTABAR_DRY_RUN` and the like) are listed at
 the top of its `main.rs`.
 
 ## The palette: `colors.jsonc`
 
 ```jsonc
 // The palette every Vanta app paints with (JSONC: comments and trailing commas are fine).
-// A theme usually makes this file a link into its own folder. Any app's own file can override
-// any of it for that app alone. Colours are "#RRGGBB" or "#AARRGGBB" (alpha first).
+// The theme in use lies under it: what is turned on here wins over the theme, through every
+// switch. Any app's own file can override any of it for that app alone. Colors are "#RRGGBB"
+// or "#AARRGGBB" (alpha first).
 //
 // Everything below is commented out: as long as it is, each app uses its own built-in look.
 // Turn on what you want every app to share.
@@ -107,9 +121,9 @@ the top of its `main.rs`.
   //   "size": 16,
   //   "weight": 300,
   // },
-  // // A band of colours running through text and outlines.
+  // // A band of colors running through text and outlines.
   // "rainbow": {
-  //   "enabled": true,
+  //   "enabled": false, // true to let it run
   //   "stops": ["#6a2cc4", "#a23be0", "#e04fd0", "#ff7ab8"], // two or more
   //   "period": 3000, // pixels of desktop per trip through the stops
   //   "speed": 3,     // how fast it rolls; 0 holds it still, negative runs it backwards
@@ -121,7 +135,7 @@ the top of its `main.rs`.
 }
 ```
 
-`rainbow` also takes `brightness` (a multiplier on the band's colours; Vanta Lock uses it to lift
+`rainbow` also takes `brightness` (a multiplier on the band's colors; Vanta Lock uses it to lift
 the band on HDR screens).
 
 Vanta Explorer's disk map colors its folders from `stops`, whether or not the band is
@@ -148,7 +162,7 @@ Vanta Explorer's disk map colors its folders from `stops`, whether or not the ba
 ```jsonc
 // Vanta Bar (JSONC: comments and trailing commas are fine).
 //
-// Colours, font, the rainbow band and corner/border shape come from colors.jsonc, shared by
+// Colors, font, the rainbow band and corner/border shape come from colors.jsonc, shared by
 // every Vanta app. Any of those sections written here overrides it for the bar only, e.g.
 //   "shape": { "cornerRadius": 12 },
 // Commands, actions and the selector's commands belong to this machine and are in
@@ -158,8 +172,12 @@ Vanta Explorer's disk map colors its folders from `stops`, whether or not the ba
 {
   // The pill's opacity, 0 to 1.
   // "opacity": 1,
+  // The room between the screen's edge and the pill, in points. Unset, it is Hyprland's outer
+  // gap (general:gaps_out), so the pill sits as far from the edge as the windows do. Below the
+  // pill the bar keeps no room of its own: Hyprland's gap is the room down to the windows.
+  // "margin": 10,
   // Blur the desktop behind the pill, the panels and the notifications wherever they can be seen
-  // through (an opacity or a background colour below full). An opaque pill gets none, since
+  // through (an opacity or a background color below full). An opaque pill gets none, since
   // nothing would show it. Asked of the compositor by the bar itself, no compositor rule needed.
   // "blur": true,
   // The glow around the pill's outline and text. strength 0 to 1 (0 costs nothing);
@@ -183,14 +201,14 @@ Vanta Explorer's disk map colors its folders from `stops`, whether or not the ba
   // "rainbow": {
   //   "axis": "diagonal",
   // },
-  // The visualizer's own band, so it can be the one thing in colour (turn the band off in
-  // colors.jsonc and on here). Unset, it is the bar's band, or the text colour without one.
-  // mode "position" runs the band along the curve; "level" colours it by how loud it is, the
+  // The visualizer's own band, so it can be the one thing in color (turn the band off in
+  // colors.jsonc and on here). Unset, it is the bar's band, or the text color without one.
+  // mode "position" runs the band along the curve; "level" colors it by how loud it is, the
   // first stop at rest and the last at the peaks; "fit" lays the stops once across the curve,
   // left to right in the order they are written, standing still.
   // hdr: on an HDR screen, how many times brighter than the rest of the bar its peaks may get
   // (1 to 6; 1 keeps them level with the bar). SDR screens are not affected.
-  // fill: how strongly the area under the curve takes its colour, 0 (the line alone) to 1.
+  // fill: how strongly the area under the curve takes its color, 0 (the line alone) to 1.
   // height: how far the curve rises, as a share of the room between its floor and the pill's
   // edge, so 1 is as tall as it can be without its peaks being cut off. Its floor is the foot of
   // the clock's own digits, whatever the font and size, so the two line up.
@@ -209,7 +227,7 @@ Vanta Explorer's disk map colors its folders from `stops`, whether or not the ba
   // },
   // The fill of the power buttons; unset, the pill's own background, so only the outline shows.
   // The dot for the workspace you are on: pink, the band's crown, and "auto" makes it the band,
-  // or the accent without one. Its own key so a theme can have one colour appear when something
+  // or the accent without one. Its own key so a theme can have one color appear when something
   // happens and nowhere else.
   // "color": {
   //   "workspaceActive": "#ff7ab8",
@@ -220,15 +238,25 @@ Vanta Explorer's disk map colors its folders from `stops`, whether or not the ba
   //   // "shown" or "hidden" when the bar starts (Super+B toggles it).
   //   "startState": "shown",
   // },
+  // The opacity of the notifications under the bar, 0 to 1. Unset, the pill's opacity.
+  // "notifications": {
+  //   "opacity": 1,
+  // },
   // What the pill holds, in order: "clock", "workspaces".
   // "modules": ["clock"],
+  // On a machine with a battery, a thin line under the weekday that fills with the charge: the
+  // band's color, amber under 20 %, red under 10 %, green while charging. "off" leaves it to
+  // the system panel. A warning comes at 15 % and 5 % either way.
+  // "battery": "line",
+  // When the volume or the screen's brightness changes, by a key or another program, it shows
+  // in the clock's place for a moment. false leaves the clock alone.
+  // "osd": true,
   // What the system panel writes temperatures in: "celsius" or "fahrenheit".
   // "system": {
   //   "temperature": "celsius",
   // },
   // How the pill writes the time and the date (strftime): "%H:%M:%S" and "%Y-%m-%d" here,
-  // "%I:%M:%S %p" and "%m/%d/%Y" for the American way. Leaving the seconds out lets the bar
-  // sleep until the minute turns.
+  // "%I:%M:%S %p" and "%m/%d/%Y" for the American way, "%H:%M" without the seconds.
   // "clock": {
   //   "time": "%H:%M:%S",
   //   "date": "%Y-%m-%d",
@@ -243,6 +271,11 @@ Vanta Explorer's disk map colors its folders from `stops`, whether or not the ba
   // "hub": {
   //   // The buttons in the row that folds out of the pill: "square", "circle" or "squircle".
   //   "buttonShape": "squircle",
+  //   // false leaves the actions button out of the row (`vantabar ctl 'hub menu'` still opens it).
+  //   "showActions": true,
+  //   // Which buttons the row has, in order, left to right. Leave one out and the row is without
+  //   // it; `vantabar ctl 'hub <name>'` still opens its panel.
+  //   "buttons": ["launcher", "actions", "selector", "notifications", "audio", "network", "system", "power"],
   // },
   // How the hub folds out, written as in Hyprland: the bezier's two middle points and the speed
   // in tenths of a second (2 = 200 ms). A y above 1 runs past the end and comes back; this one is
@@ -321,12 +354,44 @@ Vanta Explorer's disk map colors its folders from `stops`, whether or not the ba
 
 ### `weather.jsonc` and `calendar.jsonc`
 
-Not written on first run; the panel says what is missing. `weather.jsonc`: `latitude`,
-`longitude` (or `location` and `country` to look them up), `units` (`"metric"` or `"imperial"`),
-`windUnit` (`"ms"`, `"kmh"`, `"mph"` or `"kn"`), `hourFormat` (`12` or `24`), `model`, `refreshMinutes`. `calendar.jsonc`: `weekStart`
-(`"monday"` or `"sunday"`), `showWeekNumbers`, `dateFormat`, `events` (a list of `{ "date":
-"YYYY-MM-DD", "time", "title", "location" }`), and `graph: { "clientId", "refreshMinutes" }` to
-read a Microsoft calendar.
+The weather and the calendar are in the panel that opens on a click on the date. Neither file is
+written on first run, and the panel says what is missing. The weather is fetched by a small Python
+script the bar carries inside itself, so `python3` has to be installed; it runs only while the
+panel is open, and what it fetched is kept in `~/.cache/vantabar/` for the next time it opens.
+
+`weather.jsonc`, from [Open-Meteo](https://open-meteo.com) (no account or key):
+
+```jsonc
+{
+  // Where: a latitude and longitude, or a place name to look up. With a name, the country
+  // (a two-letter code) picks the right one of several places by that name.
+  "location": "Aarhus",
+  "country": "DK",
+  // "latitude": 56.16,
+  // "longitude": 10.20,
+  "units": "metric",        // or "imperial"
+  "windUnit": "ms",         // "ms", "kmh" (the default), "mph" or "kn"
+  "hourFormat": 24,         // or 12
+  // An Open-Meteo weather model; "best_match" lets Open-Meteo choose. A local one can be
+  // better, such as "dmi_harmonie_arome_europe" or "metno_nordic" in the Nordics.
+  "model": "best_match",
+  "refreshMinutes": 30,
+}
+```
+
+`calendar.jsonc`, with appointments written into it by hand:
+
+```jsonc
+{
+  "weekStart": "monday",       // or "sunday"
+  "showWeekNumbers": true,
+  "dateFormat": "dd-mm-yyyy",  // dd, mm and yyyy are replaced
+  "events": [
+    { "date": "2026-12-24", "title": "Christmas Eve" },
+    { "date": "2027-01-04", "time": "09:30", "title": "Dentist", "location": "Main Street 4" },
+  ],
+}
+```
 
 ## Vanta Lock
 
@@ -335,22 +400,22 @@ read a Microsoft calendar.
 ```jsonc
 // Vanta Lock (JSONC: // and /* */ comments + trailing commas OK).
 //
-// The text, accent and error colours, the font family and the rainbow band come from
+// The text, accent and error colors, the font family and the rainbow band come from
 // colors.jsonc, shared by every Vanta app. Any of those written here overrides them for the
 // lock screen only, e.g.
 //   "color": { "text": "#ffffff", "accent": "#ffffff", "error": "#ff1a3c" },
 //   "font": { "family": "Poppins" },
 //   "rainbow": {
 //     "enabled": true,
-//     "stops": ["#ff5555", "#ffb86c", "#50fa7b", "#8be9fd", "#bd93f9"], // >= 2 colours
-//     "period": 0,       // px per cycle on the 1920-wide reference (0 = span the width once)
+//     "stops": ["#ff5555", "#ffb86c", "#50fa7b", "#8be9fd", "#bd93f9"], // >= 2 colors
+//     "period": 0,       // the screen's own pixels per trip through the stops (0 = one trip corner to corner)
 //     "brightness": 2.5, // band luminance (1 = faithful; >1 lifts it on HDR screens)
 //     "speed": 0,        // cycles per second (0 = still, near-zero cost; negative = reverse);
 //                        // >0 renders continuously while a screen is on
 //   },
-// Colours are "#RRGGBB" or "#AARRGGBB" (alpha first). Sizes are points and positions are
+// Colors are "#RRGGBB" or "#AARRGGBB" (alpha first). Sizes are points and positions are
 // fractions (0..1) of a canvas 1080 points tall and as wide as the screen's shape; text
-// rasterises at the screen's own resolution, so it stays sharp on 4K.
+// rasterizes at the screen's own resolution, so it stays sharp on 4K.
 // Things that belong to this machine rather than a theme go in lock.local.jsonc.
 //
 // Lines starting with // are options left at their default: remove the // to use one.
@@ -369,11 +434,11 @@ read a Microsoft calendar.
   // "thumbnail": {
   //   "show": false, // true = a sharp, framed copy of the wallpaper as well
   //   "height": 0.24, // height as a fraction of screen height
-  //   "y": 0.55, // vertical centre as a fraction
+  //   "y": 0.55, // vertical center as a fraction
   //   "radius": 0, // corner rounding, fraction of thumbnail height (0 = square)
   //   "border": 1, // border thickness in points (0 = off); rides the rainbow band
   // },
-  // ---- Clock and date: size in points, vertical centre as a fraction of screen height ----
+  // ---- Clock and date: size in points, vertical center as a fraction of screen height ----
   // "clock": {
   //   "time": {
   //     "size": 52,
@@ -389,7 +454,7 @@ read a Microsoft calendar.
   //   },
   //   "format": "24h", // "24h" (14:05) or "12h" (2:05 PM)
   //   "locale": "", // "" = system locale; else e.g. "da_DK", "en_US"
-  //   "dateFormat": "", // "" = "d MMMM yyyy" (localised); else e.g. "yyyy-MM-dd"
+  //   "dateFormat": "", // "" = "d MMMM yyyy" (localized); else e.g. "yyyy-MM-dd"
   // },
   // ---- Password field ----
   // "field": {
@@ -409,13 +474,12 @@ read a Microsoft calendar.
   //   "offset": 0, // points (0 = none)
   //   "strength": 0.5, // alpha multiplier (0..1)
   // },
-  // ---- Bloom: a soft glow around the text (rainbow colour, or the text colour). 0 = off ----
+  // ---- Bloom: a soft glow around the text (rainbow color, or the text color). 0 = off ----
   // "bloom": {
   //   "strength": 1.5,
   // },
 
-  // Environment overrides for quick tests: VANTALOCK_BLUR, VANTALOCK_DIM, VANTALOCK_BLOOM;
-  // VANTALOCK_TIMEOUT=<seconds> unlocks by itself (testing only).
+  // Environment overrides for quick tests: VANTALOCK_BLUR, VANTALOCK_DIM, VANTALOCK_BLOOM.
 }
 ```
 
@@ -444,19 +508,29 @@ read a Microsoft calendar.
 {
   // --- Source ---
   // Folder to read wallpapers from. "~" and $ENV are expanded.
-  // Left out, the active theme's wallpapers are used, and without a theme the ones installed
-  // (~/.local/share/vanta/wallpapers or /usr/share/vanta/wallpapers), failing those
-  // ~/Pictures/wallpapers.
+  // Left out, the active theme's wallpapers are used, and without a theme
+  // ~/.local/share/vanta/wallpapers or Vanta's own theme's (/usr/share/vanta/themes/vanta),
+  // failing those ~/Pictures/wallpapers.
   // "path": "",
 
   // --- Autorotation ---
-  // "durationSecs": 300, // seconds between automatic wallpaper changes
-  // "startPaused": false, // start with autorotation paused (toggle with the keybind)
+  // "durationSecs": 300, // seconds between automatic wallpaper changes; 0 = never
+  // "startPaused": false, // the first start only; after that it remembers whether it was paused
 
   // --- Playback order ---
-  // "ascending" -> alphabetical by filename. "random" -> shuffle-bag: every image
-  // shows once before any repeats, never repeating across a reshuffle.
+  // "ascending" -> by filename, as a file manager lists them; "descending" the other way.
+  // "newest" / "oldest" -> by when each file last changed. "random" -> shuffle-bag: every
+  // image shows once before any repeats, never repeating across a reshuffle.
   // "sort": "ascending",
+  // "recursive": false, // true takes in the folders inside the folder too (not hidden ones)
+  // "samePicture": true, // false gives each screen that plays the same folder a picture of its
+  //                      // own from it, instead of one picture on all of them
+
+  // --- When the wallpaper changes ---
+  // A command run each time a screen takes a new wallpaper, for a script of your own to follow
+  // along. {path} becomes the file and {output} the screen's connector, each quoted already, so
+  // leave quotes off them, e.g. "my-script {output} {path}".
+  // "onChange": "",
 
   // --- Video wallpapers ---
   // Videos (.mp4/.mkv/.webm/.mov/.m4v) rotate alongside stills: the first frame
@@ -498,7 +572,8 @@ read a Microsoft calendar.
 // Lines starting with // are options left at their default: remove the // to use one.
 {
   // Give specific monitors their own source folder; any monitor not listed uses "path" from
-  // paper.jsonc. Keys are connector names (see `hyprctl monitors`). Each output rotates its own
+  // paper.jsonc. Keys are connector names (see `hyprctl monitors`), or "desc:" and the start of
+  // the screen's description, which stays the same when connector names change. Each output rotates its own
   // playlist, so monitors show different wallpapers; with "sort": "random" even outputs that
   // share a folder draw independently.
   // "outputs": {
@@ -513,11 +588,11 @@ read a Microsoft calendar.
 ```jsonc
 // Vanta Organizer: the workspace board (JSONC: comments and trailing commas are fine).
 //
-// Colours, font, the rainbow band and corner/border shape come from colors.jsonc, shared by
+// Colors, font, the rainbow band and corner/border shape come from colors.jsonc, shared by
 // every Vanta app. Any of those sections written here overrides it for the organizer only, e.g.
 //   "shape": { "borderWidth": 2 },
-// The workspace you are on has a colour of its own, pink unless a theme says otherwise, so the
-// board marks it without every hover and outline taking the same colour ("auto" to leave it to
+// The workspace you are on has a color of its own, pink unless a theme says otherwise, so the
+// board marks it without every hover and outline taking the same color ("auto" to leave it to
 // the band and the accent):
 //   "color": { "active": "#ff7ab8" },
 // Things that belong to this machine rather than a theme go in organizer.local.jsonc.
@@ -537,11 +612,9 @@ read a Microsoft calendar.
   //   // Space between monitors' grids, and between workspaces, in logical pixels.
   //   "spacing": 28,
   //   "cellGap": 10,
-  //   // Size of a workspace tile against the monitor it stands for (0.18 = 18 %).
-  //   "scale": 0.18,
   //   // How dark the desktop behind the board goes, 0 to 1.
   //   "backdropOpacity": 0.45,
-  //   // Live window thumbnails; false shows each window as its icon.
+  //   // Live window thumbnails; false shows each window by its name, and needs no capture.
   //   "livePreviews": true,
   //   // Scratchpads beside each monitor's grid, this many side by side before the next row: 1
   //   // stacks them one above the other.
@@ -554,7 +627,7 @@ read a Microsoft calendar.
   //   // Monitor names above each grid.
   //   "headers": true,
   // },
-  // The workspace you are on, in a colour of its own; "auto" to leave it to the band and accent.
+  // The workspace you are on, in a color of its own; "auto" to leave it to the band and accent.
   // "color": {
   //   "active": "#ff7ab8",
   // },
@@ -583,8 +656,8 @@ read a Microsoft calendar.
 ```jsonc
 // Vanta Explorer (JSONC: comments and trailing commas are fine).
 //
-// Colours and font come from colors.jsonc, shared by every Vanta app. Written here, they apply
-// to Explorer alone. Behaviour (date format, terminal, icon themes) belongs to this machine and
+// Colors and font come from colors.jsonc, shared by every Vanta app. Written here, they apply
+// to Explorer alone. Behavior (date format, terminal, icon themes) belongs to this machine and
 // is in explorer.local.jsonc. Where the interface puts SDR white on an HDR screen is shared by
 // every Vanta app, in display.jsonc. Changes are picked up within a second, without a restart.
 //
@@ -661,8 +734,8 @@ read a Microsoft calendar.
   // switches it off for a look at the real thing. A light theme always shows pages as they are.
   // "darkPages": "off",
 
-  // List or grid, and its size, remembered for each folder: Pictures can stay a grid while
-  // everything else is a list. Right-click a folder, Folder view, to use its view in its
+  // List, tree or grid, and its size, remembered for each folder: Pictures can stay a grid
+  // while everything else is a list. Right-click a folder, Folder view, to use its view in its
   // subfolders too or for every folder. "pane": each pane keeps one view, whatever it shows.
   // "viewPer": "folder",
 
@@ -673,17 +746,19 @@ read a Microsoft calendar.
 
   // Motion that shows where you went: into a folder its list slides in from the right and
   // pushes the old one out to the left, out of it the other way; a jump somewhere else fades
-  // over. The marking moved by the keys glides to its new place, in the list, the sidebar,
-  // menus, the palette and dialogs. Quick, and never in the way: what you move to takes clicks
-  // and keys from the first frame. false: no motion.
+  // over. A folder opened in the tree unfolds, its rows fading in as the ones below glide down,
+  // and folds away again when closed. The marking moved by the keys glides to its new place, in
+  // the list, the sidebar, menus, the palette and dialogs. Quick, and never in the way: what you
+  // move to takes clicks and keys from the first frame. false: no motion.
   // "animations": true,
 
   // More columns in the list, after Name, Size and Modified. Free (read with the folder):
   // "type", "extension", "created", "accessed", "permissions", "owner", "group", "target"
   // (where a link points). Read from the files in the background as they come into view:
   // "items" (in a folder), "dimensions" (images and video), "duration" (video and audio),
-  // "pages" (PDF), "git" (the file's state in its repository). "usage": a bar for each entry's
-  // share of the folder, with folderSizes below. Right-click a title to tick columns on and
+  // "color" (images and video: PQ, HLG, Linear, SDR or Gain map, the primaries, and the peak in
+  // nits when the file says it; HDR in the accent), "pages" (PDF), "git" (the file's state in
+  // its repository). "usage": a bar for each entry's share of the folder, with folderSizes below. Right-click a title to tick columns on and
   // off, kept until this setting is changed. Drag a title to move its column; when the
   // columns are wider than the pane, the list scrolls sideways (Shift and the wheel). The trash
   // shows where each item came from and when it was trashed by itself. [] for Name, Size and
@@ -709,6 +784,23 @@ read a Microsoft calendar.
   // Tint every second row in the list view so a wide row is easier to follow across columns.
   // false: plain background on every row.
   // "alternatingRows": true,
+
+  // Actions of your own in the right-click menu, under Actions. Each has a "name", a
+  // "command" and what it is "on". The command is the program and its arguments, in which
+  //   {file}  the item's path      {name}  its name     {stem}  its name without extension
+  //   {ext}   its extension        {dir}   the folder it is in
+  //   {files} every marked item: the command runs once with all of them (an argument that is
+  //           "{files}" alone becomes one argument each); without it, once for each item.
+  // Written as one string instead of a list, the command is run by sh -c, the paths quoted, so
+  // pipes and && work. "on": extensions ("jpg"), "file", "folder", or "here" for the menu of
+  // the folder itself (right-click its background, where {file} and {dir} are that folder).
+  // Left out: any marked files or folders. It runs in the background in the item's folder; a
+  // line says when it is done, or why it failed. For example:
+  //   { "name": "Shrink to 1920 px", "command": ["magick", "{file}", "-resize", "1920x1920>",
+  //     "{dir}/{stem}-1920.{ext}"], "on": ["jpg", "jpeg", "png", "webp"] },
+  //   { "name": "Compare", "command": ["meld", "{files}"] },
+  //   { "name": "Checksums", "command": "sha256sum -- {files} > SHA256SUMS", "on": ["file"] },
+  // "actions": [],
 }
 ```
 
@@ -770,6 +862,10 @@ read a Microsoft calendar.
 {
   // "next":           ["Right", "space"],
   // "prev":           "Left",
+  // "first":          "Home",
+  // "last":           "End",
+  // "jumpForward":    "PageDown",
+  // "jumpBack":       "PageUp",
   // "fit":            "0",
   // "oneToOne":       "1",
   // "zoomIn":         ["+", "="],
@@ -787,6 +883,7 @@ read a Microsoft calendar.
   // "crop":           "c",
   // "cropRatio":      "x",
   // "cropRatioPrev":  "z",
+  // "undo":           "Ctrl+Z",
   // "save":           "Ctrl+S",
   // "saveAs":         "Ctrl+Shift+S",
   // "trash":          "Delete",
@@ -797,5 +894,68 @@ read a Microsoft calendar.
   // "gallery":        "g",
   // "fullscreen":     "f",
   // "quit":           ["q", "Escape"],
+}
+```
+
+## Vanta Snipper
+
+Where screenshots go and how they are saved. The tool, color and widths last used are remembered
+across restarts in `~/.local/state/vantasnipper/state.json` rather than in `snipper.jsonc`
+(unless `defaultTool` fixes the starting tool). Its toolbar and selection frame take the theme's
+font and colors, and the default drawing color starts from the theme's `error` color until you
+pick another.
+
+`vantasnipper shot` saves with the same settings. For one screenshot, `--format` stands in for
+`format` and `sdrFormat`, `--sdr` and `--copy` do what `alwaysSdr` and `copyOnSave` do, and a file
+named on its command line goes there rather than into the folder. `vantasnipper --help` lists
+its options.
+
+The snipper does not read `display.jsonc`. Its picture comes from Hyprland, with SDR white
+already where Hyprland puts it on that screen, and the SDR copy of an HDR screenshot is made from
+that level, so it comes out as the SDR the windows were.
+
+### `snipper.jsonc`
+
+```jsonc
+// Vanta Snipper: screenshots (JSONC: comments and trailing commas are fine).
+//
+// Lines starting with // are options left at their default: remove the // to use one.
+// The folder screenshots go to is in snipper.local.jsonc.
+{
+  // The file's name, without its extension, in strftime codes (%Y year, %m month, %d day,
+  // %H hour, %M minute, %S second). Two in the same second are both kept: -1, -2 is added.
+  // "fileName": "Screenshot_%Y-%m-%d_%H-%M-%S",
+  // The format of a screenshot of an HDR screen: "avif", "png", "jxl" or "heic", all of which
+  // keep the HDR. "jpg" and "webp" save it tone mapped to SDR.
+  // "format": "avif",
+  // The format of a screenshot of an SDR screen, or one saved as SDR: "png", "jpg", "webp",
+  // "avif", "jxl" or "heic".
+  // "sdrFormat": "png",
+  // How hard the lossy formats squeeze, 1 to 100. JXL is always saved lossless.
+  // "quality": 90,
+  // true saves every screenshot of an HDR screen tone mapped to SDR, as the toolbar's SDR box does.
+  // "alwaysSdr": false,
+  // true puts a saved screenshot on the clipboard as well (as SDR, which is all it takes).
+  // "copyOnSave": false,
+  // How dark the screen outside the selection gets, 0 (not dimmed) to 1 (solid black).
+  // "dim": 0.8,
+  // The tool selected when the snipper opens: "last" (remember the last one used), or any of
+  // select, pen, highlighter, text, redact, rectangle, circle, ellipse, line, arrow.
+  // "defaultTool": "last",
+  // true closes the snipper after Copy, Save or Save As. false keeps it open so you can copy
+  // and save, or keep drawing, until you press Escape.
+  // "autoClose": true,
+}
+```
+
+### `snipper.local.jsonc`
+
+```jsonc
+// Vanta Snipper, this machine only: kept when the theme changes.
+//
+// Lines starting with // are options left at their default: remove the // to use one.
+{
+  // The folder screenshots are saved in. Empty: Screenshots in your pictures folder.
+  // "saveDir": "",
 }
 ```

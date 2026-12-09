@@ -30,6 +30,10 @@ pub enum OpKind {
     Extract,
     /// Pack `sources` into one archive in `dest`, format from `Request::format`.
     Compress,
+    /// A symbolic link in `dest` to each of `sources` (Link here, Paste as link).
+    Link,
+    /// Give each of `modes` its permission bits (Properties, and the undo of that).
+    SetMode,
 }
 
 impl OpKind {
@@ -44,6 +48,8 @@ impl OpKind {
             OpKind::EmptyTrash => "Emptying trash",
             OpKind::Extract => "Extracting",
             OpKind::Compress => "Compressing",
+            OpKind::Link => "Linking",
+            OpKind::SetMode => "Changing permissions",
         }
     }
 
@@ -65,6 +71,10 @@ pub struct Request {
     pub trash_items: Vec<trash::TrashItem>,
     /// Compress only: the archive suffix, e.g. "tar.zst". bsdtar picks the format from it.
     pub format: Option<String>,
+    /// SetMode only: each path with the permission bits it is to have.
+    pub modes: Vec<(PathBuf, u32)>,
+    /// Done as root, from an administrator tab (`admin`).
+    pub admin: bool,
 }
 
 impl Request {
@@ -89,6 +99,8 @@ pub enum UndoAction {
     /// Items that were put back from the trash.
     Restored(Vec<PathBuf>),
     Renamed { from: PathBuf, to: PathBuf },
+    /// Each path with the permission bits it had before, which undo gives back.
+    Mode(Vec<(PathBuf, u32)>),
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +131,12 @@ pub enum ConflictAnswer {
 }
 
 pub enum Event {
+    /// Taken in and waiting its turn behind the operations ahead of it on the same drive.
+    Queued {
+        id: u64,
+        kind: OpKind,
+        items: u64,
+    },
     Started {
         id: u64,
         kind: OpKind,
@@ -165,41 +183,140 @@ pub enum Event {
     },
 }
 
+/// One operation handed to the workers: its id, what to do, and its cancel and pause flags.
+type Job = (u64, Request, Arc<AtomicBool>, Arc<AtomicBool>);
+
+/// Which queue an operation waits in. Copying, moving and packing go one at a time per drive
+/// they write to, so two copies to the same disk do not fight over it, while a copy to another
+/// drive runs beside them. Everything else (trash, delete, rename, links, permissions) is quick
+/// and has a queue of its own, so it never waits behind a long copy.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Lane {
+    Quick,
+    Drive(u64),
+    /// Everything done as administrator: the helper does one thing at a time anyway.
+    Admin,
+}
+
+fn lane(req: &Request) -> Lane {
+    use std::os::unix::fs::MetadataExt;
+    if req.admin {
+        return Lane::Admin;
+    }
+    match req.kind {
+        OpKind::Copy | OpKind::Move | OpKind::Extract | OpKind::Compress => {
+            // The drive written to: the destination, or for packing and unpacking with none
+            // given, the folder of the first source, where the result lands.
+            let target = req.dest.clone().or_else(|| req.sources.first().and_then(|s| s.parent().map(Path::to_path_buf)));
+            let dev = target.as_deref().and_then(|p| p.ancestors().find_map(|a| std::fs::metadata(a).ok())).map_or(0, |m| m.dev());
+            Lane::Drive(dev)
+        }
+        _ => Lane::Quick,
+    }
+}
+
+thread_local! {
+    /// The pause flag of the operation this worker is running, for the copy loops to wait on.
+    static PAUSE: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Waits while the running operation is paused, and returns at once when it is cancelled, so
+/// a cancel still stops a paused copy.
+fn hold(cancel: &AtomicBool) {
+    let Some(pause) = PAUSE.with(|p| p.borrow().clone()) else { return };
+    while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 pub struct FileOps {
-    tx: Sender<(u64, Request, Arc<AtomicBool>)>,
+    /// The tab acting is an administrator tab: what is submitted is done as root. Set every
+    /// frame from the active tab.
+    pub admin: bool,
+    tx: Sender<Job>,
     pub rx: Receiver<Event>,
     next_id: u64,
     /// Cancellation flags for in-flight ops, by id.
     cancels: std::collections::HashMap<u64, Arc<AtomicBool>>,
+    pauses: std::collections::HashMap<u64, Arc<AtomicBool>>,
+    /// The folder each operation writes in, for opening it as administrator when it may not.
+    folders: std::collections::HashMap<u64, PathBuf>,
 }
 
 impl FileOps {
     pub fn new() -> Self {
-        let (req_tx, req_rx) = channel::<(u64, Request, Arc<AtomicBool>)>();
+        let (req_tx, req_rx) = channel::<Job>();
         let (ev_tx, ev_rx) = channel::<Event>();
+        // The dispatcher finds each operation's queue (which can mean asking a slow drive what
+        // it is, so not on the UI thread) and hands it to that queue's worker, started the
+        // first time the queue is used.
         std::thread::Builder::new()
             .name("vx-fileops".into())
             .spawn(move || {
-                while let Ok((id, req, cancel)) = req_rx.recv() {
-                    run(id, req, &cancel, &ev_tx);
+                // Each queue's worker, and how many operations are in it, running or waiting.
+                let mut lanes: std::collections::HashMap<Lane, (Sender<Job>, Arc<std::sync::atomic::AtomicUsize>)> = Default::default();
+                while let Ok(job) = req_rx.recv() {
+                    let lane = lane(&job.1);
+                    let items = (job.1.sources.len() + job.1.pairs.len() + job.1.trash_items.len() + job.1.modes.len()) as u64;
+                    let (worker, pending) = lanes.entry(lane).or_insert_with(|| {
+                        let (tx, rx) = channel::<Job>();
+                        let ev = ev_tx.clone();
+                        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        let left = pending.clone();
+                        let _ = std::thread::Builder::new().name("vx-fileops-lane".into()).spawn(move || {
+                            while let Ok((id, req, cancel, pause)) = rx.recv() {
+                                // Cancelled while it waited: it never starts, and goes quietly.
+                                if cancel.load(Ordering::Relaxed) {
+                                    let _ = ev.send(Event::Done { id, affected: Vec::new(), undo: None, warning: None });
+                                    left.fetch_sub(1, Ordering::AcqRel);
+                                    continue;
+                                }
+                                PAUSE.with(|p| *p.borrow_mut() = Some(pause));
+                                if req.admin {
+                                    run_admin(id, req, &ev);
+                                } else {
+                                    run(id, req, &cancel, &ev);
+                                }
+                                PAUSE.with(|p| *p.borrow_mut() = None);
+                                left.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        });
+                        (tx, pending)
+                    });
+                    // Only an operation that has to wait is shown waiting; one that starts at
+                    // once shows when it starts, as before.
+                    if pending.fetch_add(1, Ordering::AcqRel) > 0 {
+                        let _ = ev_tx.send(Event::Queued { id: job.0, kind: job.1.kind, items });
+                    }
+                    let _ = worker.send(job);
                 }
             })
             .expect("spawn fileops worker");
         Self {
+            admin: false,
             tx: req_tx,
             rx: ev_rx,
             next_id: 1,
             cancels: Default::default(),
+            pauses: Default::default(),
+            folders: Default::default(),
         }
     }
 
-    pub fn submit(&mut self, req: Request) -> u64 {
+    pub fn submit(&mut self, mut req: Request) -> u64 {
+        req.admin |= self.admin;
+        let folder = req.dest.clone().or_else(|| req.sources.first().and_then(|s| s.parent().map(Path::to_path_buf)));
         log::debug!("op {}: {:?} {:?} -> {:?}", self.next_id, req.kind, req.sources, req.dest);
         let id = self.next_id;
         self.next_id += 1;
         let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
         self.cancels.insert(id, Arc::clone(&cancel));
-        let _ = self.tx.send((id, req, cancel));
+        self.pauses.insert(id, Arc::clone(&pause));
+        if let Some(f) = folder {
+            self.folders.insert(id, f);
+        }
+        let _ = self.tx.send((id, req, cancel, pause));
         id
     }
 
@@ -209,8 +326,22 @@ impl FileOps {
         }
     }
 
+    /// Holds a copy or move where it is, or lets it go on.
+    pub fn pause(&mut self, id: u64, on: bool) {
+        if let Some(p) = self.pauses.get(&id) {
+            p.store(on, Ordering::Relaxed);
+        }
+    }
+
     pub fn forget(&mut self, id: u64) {
         self.cancels.remove(&id);
+        self.pauses.remove(&id);
+        self.folders.remove(&id);
+    }
+
+    /// The folder operation `id` writes in (its destination, or where its first item is).
+    pub fn folder_of(&self, id: u64) -> Option<PathBuf> {
+        self.folders.get(&id).cloned()
     }
 }
 
@@ -297,6 +428,29 @@ pub fn new_folder(parent: &Path) -> Result<PathBuf, String> {
     Err("ran out of names".into())
 }
 
+/// An operation from an administrator tab, done by the helper as root. Moving to the trash is a
+/// deletion there: root's trash is not one's own to restore from. Nothing of it can be undone.
+fn run_admin(id: u64, req: Request, ev: &Sender<Event>) {
+    let mut affected: Vec<PathBuf> = req.sources.iter().filter_map(|s| s.parent().map(Into::into)).collect();
+    affected.extend(req.dest.clone());
+    affected.extend(req.modes.iter().filter_map(|(p, _)| p.parent().map(Into::into)));
+    let items = (req.sources.len() + req.modes.len()) as u64;
+    let _ = ev.send(Event::Started { id, kind: req.kind, total_bytes: 0, total_items: items });
+    let result = match req.kind {
+        OpKind::Copy | OpKind::Move => match &req.dest {
+            Some(dest) => crate::admin::transfer(&req.sources, dest, req.kind == OpKind::Move).map(|_| ()),
+            None => Err("no destination".into()),
+        },
+        OpKind::Trash | OpKind::Delete => crate::admin::delete(&req.sources),
+        OpKind::SetMode => req.modes.iter().try_for_each(|(p, m)| crate::admin::chmod(p, *m)),
+        other => Err(format!("{} is not available as administrator", other.label())),
+    };
+    let _ = ev.send(match result {
+        Ok(()) => Event::Done { id, affected, undo: None, warning: None },
+        Err(error) => Event::Failed { id, error, affected },
+    });
+}
+
 fn run(id: u64, req: Request, cancel: &AtomicBool, ev: &Sender<Event>) {
     let mut affected: Vec<PathBuf> = req
         .sources
@@ -314,6 +468,9 @@ fn run(id: u64, req: Request, cancel: &AtomicBool, ev: &Sender<Event>) {
     }
     for item in &req.trash_items {
         affected.push(item.original_parent.clone());
+    }
+    for (path, _) in &req.modes {
+        affected.extend(path.parent().map(Into::into));
     }
     if matches!(req.kind, OpKind::Trash | OpKind::RestoreTrash | OpKind::EmptyTrash) {
         // The trash view is a pane like any other and must refresh too.
@@ -381,6 +538,8 @@ fn run(id: u64, req: Request, cancel: &AtomicBool, ev: &Sender<Event>) {
         OpKind::Copy | OpKind::Move => transfer(id, &req, cancel, ev, &mut undo, &mut warning),
         OpKind::Extract => extract(id, &req, cancel, ev, &mut undo),
         OpKind::Compress => compress(id, &req, cancel, ev, &mut undo),
+        OpKind::Link => link(id, &req, ev, &mut undo),
+        OpKind::SetMode => set_modes(id, &req, ev, &mut undo),
 
         // --- undo operations ---
         OpKind::MoveExact => {
@@ -512,6 +671,113 @@ fn run(id: u64, req: Request, cancel: &AtomicBool, ev: &Sender<Event>) {
     }
 }
 
+/// A symbolic link in `dest` to each source, by its absolute path, so the link keeps working
+/// wherever it is moved. A name that is taken gets a number, as a kept copy does, and undo
+/// trashes the links the way it trashes copies.
+fn link(id: u64, req: &Request, ev: &Sender<Event>, undo: &mut Option<UndoRecord>) -> Result<(), String> {
+    let _ = ev.send(Event::Started { id, kind: req.kind, total_bytes: 0, total_items: req.sources.len() as u64 });
+    let dest = req.dest.as_deref().ok_or("nowhere to link into")?;
+    let mut claimed = std::collections::HashSet::new();
+    let mut created = Vec::new();
+    let r = req.sources.iter().try_for_each(|src| {
+        let name = src.file_name().ok_or_else(|| format!("{} has no name", src.display()))?;
+        let free = free_name(dest, name, &claimed);
+        claimed.insert(free.clone());
+        let at = dest.join(&free);
+        std::os::unix::fs::symlink(src, &at).map_err(|e| format!("{}: {e}", display_name(src)))?;
+        created.push(at);
+        Ok(())
+    });
+    // What was made before a failure is still recorded, so undo can take it away again.
+    if !created.is_empty() {
+        *undo = Some(UndoRecord { action: UndoAction::Copied(created), displaced: Vec::new(), emptied: Vec::new() });
+    }
+    r
+}
+
+/// Sets each path's permission bits, recording the ones it had so undo can give them back.
+fn set_modes(id: u64, req: &Request, ev: &Sender<Event>, undo: &mut Option<UndoRecord>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = ev.send(Event::Started { id, kind: req.kind, total_bytes: 0, total_items: req.modes.len() as u64 });
+    let mut before = Vec::new();
+    let r = req.modes.iter().try_for_each(|(path, mode)| {
+        let old = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", display_name(path)))?.permissions().mode() & 0o7777;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777)).map_err(|e| format!("{}: {e}", display_name(path)))?;
+        before.push((path.clone(), old));
+        Ok(())
+    });
+    if !before.is_empty() {
+        *undo = Some(UndoRecord { action: UndoAction::Mode(before), displaced: Vec::new(), emptied: Vec::new() });
+    }
+    r
+}
+
+/// The folder new files are made from (xdg-user-dirs' TEMPLATES, else ~/Templates). None when
+/// there is none, or when it is the home folder itself, which is how xdg-user-dirs turns it off.
+pub fn templates_dir() -> Option<PathBuf> {
+    let home = crate::panes::home_dir();
+    let dir = crate::panes::xdg_user_dir("TEMPLATES").unwrap_or_else(|| home.join("Templates"));
+    (dir.is_dir() && dir.components().ne(home.components())).then_some(dir)
+}
+
+/// The files in the templates folder, by name as the list sorts them. Hidden files and
+/// folders are left out. Read again only when the folder changes, since a menu asks every
+/// frame it is open.
+pub fn templates() -> Vec<PathBuf> {
+    /// The folder read, its date then, and the templates in it.
+    type Read = (PathBuf, Option<std::time::SystemTime>, Vec<PathBuf>);
+    thread_local! {
+        static READ: std::cell::RefCell<Option<Read>> = const { std::cell::RefCell::new(None) };
+    }
+    let Some(dir) = templates_dir() else { return Vec::new() };
+    let stamp = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+    READ.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.as_ref().is_none_or(|(d, s, _)| *d != dir || *s != stamp) {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+                        .collect()
+                })
+                .unwrap_or_default();
+            found.sort_by(|a, b| crate::model::natural_cmp(&display_name(a), &display_name(b)));
+            *r = Some((dir, stamp, found));
+        }
+        r.as_ref().map(|(_, _, v)| v.clone()).unwrap_or_default()
+    })
+}
+
+/// A copy of `template` in `parent` under the template's own name, numbered when that is
+/// taken. Its permission bits come along, so a script stays runnable. Made with `create_new`,
+/// so a file that appears meanwhile is never written over.
+pub fn new_from_template(parent: &Path, template: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let name = template.file_name().ok_or("the template has no name")?;
+    let mode = std::fs::metadata(template).map_err(|e| e.to_string())?.permissions().mode() & 0o7777;
+    let mut taken = std::collections::HashSet::new();
+    for _ in 0..100 {
+        let free = free_name(parent, name, &taken);
+        let path = parent.join(&free);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut out) => {
+                let copied = std::fs::File::open(template).and_then(|mut src| std::io::copy(&mut src, &mut out)).and_then(|_| out.set_permissions(std::fs::Permissions::from_mode(mode)));
+                if let Err(e) = copied {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.to_string());
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                taken.insert(free);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("ran out of names".into())
+}
+
 /// The home trash's `files` directory: what the sidebar's Trash entry opens.
 pub fn trash_files_dir() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
@@ -525,6 +791,11 @@ pub fn trash_files_dir() -> PathBuf {
 /// Is this folder the trash view?
 pub fn in_trash(dir: &Path) -> bool {
     dir == trash_files_dir()
+}
+
+/// Whether `path` is an item in one of the trashes (its payload, beside its `.trashinfo`).
+pub fn is_trashed(path: &Path) -> bool {
+    info_file_of(path).is_some()
 }
 
 /// Where a trashed item's file lives. On freedesktop the id is the .trashinfo path
@@ -1822,6 +2093,7 @@ fn copy_file(
     }
     let mut buf = vec![0u8; CHUNK];
     loop {
+        hold(cancel);
         if cancel.load(Ordering::Relaxed) {
             drop(w);
             let _ = std::fs::remove_file(dst); // no half files on cancel
@@ -1876,6 +2148,7 @@ fn copy_in_kernel(r: &std::fs::File, w: &std::fs::File, len: u64, cancel: &Atomi
     }
     let mut done = 0u64;
     loop {
+        hold(cancel);
         if cancel.load(Ordering::Relaxed) {
             return InKernel::Cancelled;
         }
@@ -1904,6 +2177,45 @@ const IN_KERNEL_CHUNK: usize = 16 << 20;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_work_queues_per_drive_and_quick_work_has_its_own() {
+        let tmp = std::env::temp_dir();
+        let copy = Request::new(OpKind::Copy, vec![tmp.join("a")], Some(tmp.clone()));
+        let pack = Request::new(OpKind::Compress, vec![tmp.join("a")], None);
+        let trash = Request::new(OpKind::Trash, vec![tmp.join("a")], None);
+        let Lane::Drive(dev) = lane(&copy) else { panic!("a copy waits for its drive") };
+        assert_ne!(dev, 0, "the drive is found from the destination");
+        assert_eq!(lane(&pack), Lane::Drive(dev), "packing writes beside the source");
+        assert_eq!(lane(&trash), Lane::Quick);
+        // A destination not there yet is on the drive of the folder above it.
+        let later = Request::new(OpKind::Copy, vec![], Some(tmp.join("not-yet/deeper")));
+        assert_eq!(lane(&later), Lane::Drive(dev));
+    }
+
+    #[test]
+    fn a_paused_copy_waits_and_a_cancel_still_stops_it() {
+        let pause = Arc::new(AtomicBool::new(true));
+        PAUSE.with(|p| *p.borrow_mut() = Some(pause.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (c, p) = (cancel.clone(), pause.clone());
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            p.store(false, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            c.store(true, Ordering::Relaxed);
+        });
+        let start = std::time::Instant::now();
+        hold(&cancel);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(200), "held while paused");
+        pause.store(true, Ordering::Relaxed);
+        let_go.join().unwrap();
+        // Paused again, but cancelled: it returns at once.
+        let start = std::time::Instant::now();
+        hold(&cancel);
+        assert!(start.elapsed() < std::time::Duration::from_millis(50));
+        PAUSE.with(|p| *p.borrow_mut() = None);
+    }
     use std::sync::atomic::AtomicBool;
 
     /// On the home directory's filesystem: a reflink where it is btrfs, so the time says which
@@ -2699,6 +3011,76 @@ mod new_file_tests {
 
         let b = new_file(&d).unwrap();
         assert_eq!(b.file_name().unwrap(), "New File (2)");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn fresh(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vantaexplorer-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A template lands under its own name, numbered when that is taken, with its contents
+    /// and its permission bits.
+    #[test]
+    fn a_template_is_copied_under_its_own_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = fresh("template");
+        let templates = d.join("Templates");
+        let here = d.join("here");
+        std::fs::create_dir_all(&templates).unwrap();
+        std::fs::create_dir_all(&here).unwrap();
+        let script = templates.join("Script.sh");
+        std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let a = new_from_template(&here, &script).unwrap();
+        assert_eq!(a, here.join("Script.sh"), "no Templates folder in the new path");
+        assert_eq!(std::fs::read(&a).unwrap(), b"#!/bin/sh\n");
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o755, "still runnable");
+        let b = new_from_template(&here, &script).unwrap();
+        assert_eq!(b.file_name().unwrap(), "Script (1).sh");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Links point at the sources by their whole path, a taken name gets a number, and undo
+    /// knows what was made.
+    #[test]
+    fn links_are_made_beside_what_is_there() {
+        let d = fresh("link");
+        std::fs::write(d.join("a.txt"), b"x").unwrap();
+        std::fs::create_dir(d.join("sub")).unwrap();
+        let (tx, _rx) = channel();
+        let mut undo = None;
+        let req = Request::new(OpKind::Link, vec![d.join("a.txt"), d.join("sub")], Some(d.clone()));
+        link(1, &req, &tx, &mut undo).unwrap();
+        assert_eq!(std::fs::read_link(d.join("a (1).txt")).unwrap(), d.join("a.txt"));
+        assert_eq!(std::fs::read_link(d.join("sub (1)")).unwrap(), d.join("sub"));
+        match undo.map(|u| u.action) {
+            Some(UndoAction::Copied(made)) => assert_eq!(made, vec![d.join("a (1).txt"), d.join("sub (1)")]),
+            other => panic!("expected the links in the undo record, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A change of permissions records the bits it replaced, and giving those back is the undo.
+    #[test]
+    fn a_mode_change_records_the_old_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = fresh("mode");
+        let f = d.join("f");
+        std::fs::write(&f, b"").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (tx, _rx) = channel();
+        let mut undo = None;
+        let req = Request { kind: OpKind::SetMode, modes: vec![(f.clone(), 0o755)], ..Default::default() };
+        set_modes(1, &req, &tx, &mut undo).unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777, 0o755);
+        match undo.map(|u| u.action) {
+            Some(UndoAction::Mode(before)) => assert_eq!(before, vec![(f.clone(), 0o644)]),
+            other => panic!("expected the old mode, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

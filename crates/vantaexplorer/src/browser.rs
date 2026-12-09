@@ -15,9 +15,13 @@ const HEADER_H: f32 = 24.0;
 /// Requests the UI cannot execute itself (they mutate the filesystem or app state).
 pub enum Action {
     Submit(crate::fileops::Request),
+    /// Opens this folder in a new tab acting as administrator (`admin`).
+    OpenAdmin(PathBuf),
     SetClipboard { paths: Vec<std::path::PathBuf>, cut: bool },
     OpenDropMenu { sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf },
     Paste { dest: std::path::PathBuf },
+    /// Ctrl+Shift+V: symbolic links in `dest` to the files on the clipboard.
+    PasteLink { dest: std::path::PathBuf },
     Drop { sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, copy: bool },
     OpenWith(Vec<PathBuf>),
     /// The Properties window for these (Alt+Enter).
@@ -33,6 +37,8 @@ pub enum Action {
     RecordCreated(PathBuf),
     /// Start the configured terminal in this folder.
     OpenTerminal(PathBuf),
+    /// Run an action of one's own (`actions`): its name and the commands made for the items.
+    Custom(String, Vec<(Vec<String>, PathBuf)>),
     /// Ask before deleting permanently. Routed through the action queue rather than
     /// submitted straight to the worker because permanent deletion is the ONE operation
     /// undo cannot reverse (see `OpKind::undoable`).
@@ -73,6 +79,8 @@ fn dragging(ui: &egui::Ui) -> bool {
 /// whatever is under the pointer this frame; read and cleared by the overlay.
 /// Set by main.rs for one Ctrl+Alt+C (copy path), read by the shortcuts below.
 pub const COPY_PATH_KEY: &str = "vx-copy-path-key";
+/// Ctrl+Shift+V seen by main.rs: paste the clipboard's files as links.
+pub const PASTE_LINK_KEY: &str = "vx-paste-link-key";
 /// Set by main.rs for one press of the Menu key, which egui has no key for.
 pub const MENU_KEY: &str = "vx-menu-key";
 /// A menu opened from the keyboard: which, where, and where in it the keys are.
@@ -317,7 +325,7 @@ fn menu_key(ui: &egui::Ui, tab: &mut crate::panes::Tab, visible: &[usize], view:
     }
     match keyboard_position(tab, visible).filter(|_| !tab.selection.is_empty()) {
         Some(vi) => {
-            tab.menu_for = visible.get(vi).and_then(|&ei| tab.listing.entries.get(ei)).map(|e| e.name.clone());
+            tab.menu_for = visible.get(vi).and_then(|&ei| tab.entry(ei)).map(|e| e.name.clone());
             tab.scroll_to = Some(vi);
             false
         }
@@ -538,6 +546,58 @@ fn drop_into(ui: &egui::Ui, view: &View, dest: &std::path::Path) {
     }
 }
 
+/// Most folders the breadcrumb's arrow lists; the rest are a scroll or a typed path away.
+const SUBFOLDER_MENU_MAX: usize = 200;
+
+/// The folders directly in `dir`, by name as the list sorts them, hidden ones only when they
+/// are shown, at most `SUBFOLDER_MENU_MAX`. A link to a folder counts as one.
+fn subfolders(dir: &std::path::Path, show_hidden: bool) -> Vec<(String, PathBuf)> {
+    let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir())))
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .filter(|(n, _)| show_hidden || !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort_by(|a, b| crate::model::natural_cmp(&a.0, &b.0));
+    found.truncate(SUBFOLDER_MENU_MAX);
+    found
+}
+
+/// A folder and the folders in it, by name, as a breadcrumb arrow's menu lists them.
+type Listed = std::sync::Arc<(PathBuf, Vec<(String, PathBuf)>)>;
+
+/// The menu a breadcrumb arrow opens: the folders in `dir`. Read once as it opens, not every
+/// frame it stays open. Returns the folder clicked.
+fn subfolder_menu(sep: &egui::Response, dir: &std::path::Path, show_hidden: bool) -> Option<PathBuf> {
+    let key = egui::Id::new("vx-crumb-subfolders");
+    if sep.clicked() {
+        let found = subfolders(dir, show_hidden);
+        sep.ctx.data_mut(|d| d.insert_temp::<Listed>(key, std::sync::Arc::new((dir.to_path_buf(), found))));
+    }
+    let mut picked = None;
+    // Clicks inside are for the scroll bar too; a folder picked closes it itself.
+    egui::Popup::menu(sep).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let listed: Option<Listed> = ui.ctx().data(|d| d.get_temp(key));
+        let Some(listed) = listed.filter(|l| l.0 == dir) else { return };
+        if listed.1.is_empty() {
+            ui.weak("No folders in here");
+            return;
+        }
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            for (name, path) in &listed.1 {
+                if ui.button(name).clicked() {
+                    picked = Some(path.clone());
+                    ui.close();
+                }
+            }
+        });
+    });
+    picked
+}
+
 /// Read-only presentation context handed down the pane tree.
 pub struct View<'a> {
     /// Ctrl+Right from the rightmost pane put the keys in the preview (`preview_keys`).
@@ -600,8 +660,8 @@ fn folder_view_menu(ui: &mut egui::Ui, folder: &std::path::Path, view: &View) {
             ui.close();
         }
         if ui.button("Use this view as the default").on_hover_text("For every folder without a view of its own").clicked() {
-            let zoom = views.effective(folder);
-            views.set_default(zoom);
+            let look = views.effective(folder);
+            views.set_default(look);
             ui.close();
         }
         if own.is_some() && ui.button("Forget this folder's view").on_hover_text("Show it as its parent or the default says").clicked() {
@@ -617,10 +677,87 @@ fn folder_view_menu(ui: &mut egui::Ui, folder: &std::path::Path, view: &View) {
 /// or by the letters beginning its words, `filter::rank`), of the kind picked, and what the
 /// chooser lets through.
 pub fn entry_visible(e: &crate::model::Entry, show_hidden: bool, typed: &str, kind: Option<crate::filter::Kind>, chooser: Option<&crate::chooser::State>) -> bool {
-    (show_hidden || !e.hidden)
-        && kind.is_none_or(|k| k.holds(e))
-        && crate::filter::rank(&e.name, typed).is_some()
-        && chooser.is_none_or(|c| c.passes(&e.name, e.is_dir))
+    (show_hidden || !e.hidden) && entry_matches(e, &e.name, typed, kind, chooser)
+}
+
+/// Whether the filter lets `e` through, judged by `name`: what is typed, the kind picked, and
+/// the chooser's filter. In the tree `name` is the entry's own, without the folders it is in.
+fn entry_matches(e: &crate::model::Entry, name: &str, typed: &str, kind: Option<crate::filter::Kind>, chooser: Option<&crate::chooser::State>) -> bool {
+    let q = crate::filter::query(typed);
+    // Found inside the file: the words were in its text, not its name.
+    let named = e.meta.hit.is_some() || crate::filter::rank(name, &q.text).is_some();
+    kind.is_none_or(|k| k.holds(e)) && named && q.passes(e) && chooser.is_none_or(|c| c.passes(name, e.is_dir))
+}
+
+/// What a tab shows, in order, as indices into its index space (`Tab::entry`), with how many
+/// steps in each is in the tree (empty in the list): the entries the filter lets through and,
+/// in the tree, the rows of the open folders, a folder kept for what matches under it
+/// (`tree::flatten`).
+fn shown_rows(tab: &crate::panes::Tab, show_hidden: bool, typed: &str, kind: Option<crate::filter::Kind>, chooser: Option<&crate::chooser::State>) -> (Vec<usize>, Vec<usize>) {
+    if tab.tree.is_on() {
+        let listed = |e: &crate::model::Entry| show_hidden || !e.hidden;
+        let matches = |e: &crate::model::Entry| entry_matches(e, crate::tree::own_name(&e.name, true), typed, kind, chooser);
+        return crate::tree::flatten(&tab.listing.entries, &tab.tree, listed, matches);
+    }
+    let visible = tab.listing.entries.iter().enumerate().filter(|(_, e)| entry_visible(e, show_hidden, typed, kind, chooser)).map(|(i, _)| i).collect();
+    (visible, Vec::new())
+}
+
+/// How many entries the status bar counts in a tab: what it shows with no filter typed, the
+/// rows of the folders open in the tree included.
+pub fn shown_count(tab: &crate::panes::Tab, show_hidden: bool, chooser: Option<&crate::chooser::State>) -> usize {
+    shown_rows(tab, show_hidden, "", None, chooser).0.len()
+}
+
+/// How far in each level of the tree is, which is also the width of the place for a folder's
+/// triangle: an icon's width and a little, so a folder's rows have their triangles under its
+/// icon.
+fn tree_step(icon_sz: f32) -> f32 {
+    icon_sz.max(14.0) + 4.0
+}
+
+/// Where `drawer` keeps how far open a folder of the tree is.
+fn fold_id(pane_idx: usize, folder: &std::path::Path) -> egui::Id {
+    egui::Id::new(("tree-fold", pane_idx, folder))
+}
+
+/// The tree's folders turning this frame (`Tree::moving`), and how far open each is, 0 to 1,
+/// eased by `drawer` as the sidebar and the preview are, and turned round from where it is when
+/// it is clicked again halfway. A folder still being read stays closed until it is in, so its
+/// rows unfold rather than pop in; one that has come to rest is let go (`Tree::settle`), and the
+/// rows of one folding away with it. With the animations off each is at rest at once.
+fn tree_motion(ctx: &egui::Context, pane_idx: usize, tab: &mut crate::panes::Tab, enabled: bool) -> std::collections::HashMap<PathBuf, f32> {
+    let mut out = std::collections::HashMap::new();
+    let moving: Vec<PathBuf> = tab.tree.moving.iter().cloned().collect();
+    for folder in moving {
+        let open = tab.tree.is_open(&folder);
+        let state = tab.tree.state(&folder);
+        let target = open && state == Some(ListingState::Ready);
+        let shown = drawer(ctx, fold_id(pane_idx, &folder), target, enabled);
+        let rest = (shown - if target { 1.0 } else { 0.0 }).abs() < 1e-3;
+        if rest && (target || !open || state == Some(ListingState::Error)) {
+            tab.tree.settle(&folder);
+        }
+        out.insert(folder, shown);
+    }
+    out
+}
+
+/// Opens or closes `folder` in the tree (`all`: every level under it as well, up to the caps in
+/// `tree`), its triangle turning from where it stands.
+#[allow(clippy::too_many_arguments)]
+fn tree_turn(ctx: &egui::Context, pane_idx: usize, tab: &mut crate::panes::Tab, folder: &std::path::Path, open: bool, all: bool, show_hidden: bool, enabled: bool) {
+    // `drawer` sets out from where it was last asked to be; one never asked about is put at rest
+    // where the folder stands now, so it does not jump to the end.
+    let was = tab.tree.is_open(folder) && tab.tree.state(folder) == Some(ListingState::Ready);
+    drawer(ctx, fold_id(pane_idx, folder), was, enabled);
+    if open && all {
+        tab.tree.expand_all(folder, show_hidden);
+    } else if open {
+        tab.tree.open(folder);
+    } else {
+        tab.tree_close(folder);
+    }
 }
 
 pub struct Theme {
@@ -823,6 +960,7 @@ pub fn show_workspace(
     // The sidebar's button is in the pane that stands against it, the top left one. The chooser
     // has no sidebar toggle (F9 does nothing there either).
     let beside_sidebar = ws.visual_order().first().copied().filter(|_| view.chooser.is_none());
+
     let sidebar_hidden = ws.sidebar_hidden;
 
     for (idx, r) in pane_rects {
@@ -838,7 +976,7 @@ pub fn show_workspace(
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("pane", idx)).max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
         // `max_rect` bounds LAYOUT only, painting still inherits the parent's clip rect, so
         // anything drawn with an explicit painter position (headers, row columns, breadcrumbs)
-        // escapes the pane. Clip so a pane can never smear over its neighbour or under the
+        // escapes the pane. Clip so a pane can never smear over its neighbor or under the
         // preview panel, whatever the split tree hands us.
         child.shrink_clip_rect(r);
         let act = show_pane(&mut child, pane, idx, is_active, pane_count, sidebar, icons, view);
@@ -1067,7 +1205,47 @@ const TAB_MOTION: std::time::Duration = std::time::Duration::from_millis(180);
 
 /// A tab in the strip, `shown` of the way in (1 all of it): that much of its width, fading.
 /// Its own width is what the label needs; the part not yet shown is cut off at its right.
+/// A folder that holds only hidden files looks empty; it says so, and how to see them.
+fn only_hidden_hint(ui: &mut egui::Ui, tab: &crate::panes::Tab, show_hidden: bool) {
+    let entries = &tab.listing.entries;
+    if !show_hidden && tab.listing.state == ListingState::Ready && !entries.is_empty() && entries.iter().all(|e| e.hidden) && tab.typeahead.is_empty() {
+        ui.weak(format!("Only hidden files here ({}): Ctrl+H shows them", entries.len()));
+    }
+}
+
+/// Why the folder could not be read, and, when it is a matter of rights, the way to read it as
+/// administrator.
+fn listing_error(ui: &mut egui::Ui, tab: &crate::panes::Tab, view: &View) {
+    let error = tab.listing.error.clone().unwrap_or_else(|| "Error".into());
+    if tab.admin && crate::admin::starting() {
+        ui.weak(error);
+        return;
+    }
+    ui.colored_label(view.theme.error, &error);
+    if !tab.admin && view.chooser.is_none() && crate::admin::denied(&error) {
+        ui.add_space(6.0);
+        if ui.button("Open as administrator").on_hover_text("In a new tab acting as root, after the password").clicked() {
+            view.actions.borrow_mut().push(Action::OpenAdmin(tab.path().to_path_buf()));
+        }
+    }
+}
+
 fn partial_tab(ui: &mut egui::Ui, selected: bool, title: &str, shown: f32) -> egui::Response {
+    partial_tab_marked(ui, selected, title, shown, None)
+}
+
+/// A tab, red and marked when it acts as administrator (`red`).
+fn partial_tab_marked(ui: &mut egui::Ui, selected: bool, title: &str, shown: f32, red: Option<egui::Color32>) -> egui::Response {
+    if let Some(red) = red {
+        let text = egui::RichText::new(format!("Admin: {title}")).color(red).strong();
+        if shown >= 1.0 {
+            return ui.selectable_label(selected, text);
+        }
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(0.0, ui.spacing().interact_size.y), egui::Sense::hover());
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(rect.min, egui::vec2(400.0, rect.height()))));
+        child.multiply_opacity(shown);
+        return child.selectable_label(selected, text);
+    }
     if shown >= 1.0 {
         return ui.selectable_label(selected, title);
     }
@@ -1151,7 +1329,7 @@ fn show_pane(
             }
             // A tab is dragged to move it: along the strip, to another pane, to a pane's edge
             // to split it, or out of the window (`tab_drag`).
-            let resp = partial_tab(ui, selected, &tab.title(), shown).interact(egui::Sense::drag());
+            let resp = partial_tab_marked(ui, selected, &tab.title(), shown, tab.admin.then_some(theme.error)).interact(egui::Sense::drag());
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(TAB_DRAG), TabDrag { pane: idx, tab: i, title: tab.title() }));
             }
@@ -1181,10 +1359,19 @@ fn show_pane(
         let strip = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), ui.min_rect().y_range());
         let rects = if moving { None } else { Some(tab_rects) };
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new((TAB_STRIP, idx)), (strip, rects)));
-        if ui.button("+").on_hover_text("New tab").clicked() {
+        let plus = ui.button("+").on_hover_text("New tab (right-click: as administrator)");
+        if plus.clicked() {
             let path = pane.tab_ref().path().to_path_buf();
             pane.open_tab(path);
             action = Some(PaneAction::Focus(idx));
+        }
+        if view.chooser.is_none() {
+            plus.context_menu(|ui| {
+                if ui.button("New administrator tab").on_hover_text("Ctrl+Alt+T: acting as root, after the password").clicked() {
+                    view.actions.borrow_mut().push(Action::OpenAdmin(pane.tab_ref().path().to_path_buf()));
+                    ui.close();
+                }
+            });
         }
         if let Some(i) = close_tab {
             pane.close_tab(i);
@@ -1195,8 +1382,12 @@ fn show_pane(
         }
 
         if is_active && !ui.ctx().text_edit_focused() && !view.modal_open {
+            let admin_tab = ui.input(|i| i.modifiers.ctrl && i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::T));
+            if admin_tab && view.chooser.is_none() {
+                view.actions.borrow_mut().push(Action::OpenAdmin(pane.tab_ref().path().to_path_buf()));
+            }
             let (new_tab, close_tab, next_tab, prev_tab, move_tab_left, move_tab_right, reopen_tab) = ui.input(|i| (
-                i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::T),
+                i.modifiers.ctrl && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::T),
                 i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::W),
                 (i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::PageDown)) || (i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab)),
                 (i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::PageUp)) || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab)),
@@ -1299,6 +1490,7 @@ fn show_pane(
                 // Whatever does not fit is cut off here rather than drawn under the Hidden
                 // button.
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                let show_hidden = pane.show_hidden;
                 let tab = pane.tab();
                 if let Some(edit) = &mut tab.path_edit {
                     // Exactly the room there is: wider, the end of a long path hid under the
@@ -1434,16 +1626,18 @@ fn show_pane(
                     for (i, comp) in comps.iter().enumerate().skip(first) {
                         let label = if i + 1 == labels.len() { last_label.clone() } else { labels[i].clone() };
                         if i > 0 {
-                            let (r, _) = ui.allocate_exact_size(
-                                egui::vec2(10.0, 14.0),
-                                egui::Sense::hover(),
-                            );
-                            glyph::paint(
-                                ui.painter(),
-                                r,
-                                Glyph::ChevronRight,
-                                theme.text.gamma_multiply(0.45),
-                            );
+                            // The arrow lists the folders in the one before it, to go
+                            // sideways in one step.
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+                            let sep = ui.interact(r.expand2(egui::vec2(2.0, 4.0)), ui.id().with(("crumb-sep", &comps[i - 1])), egui::Sense::click());
+                            let lit = sep.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&sep));
+                            if lit {
+                                ui.painter().rect_filled(sep.rect, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                            }
+                            glyph::paint(ui.painter(), r, Glyph::ChevronRight, if lit { theme.accent_text } else { theme.text.gamma_multiply(0.45) });
+                            if let Some(p) = subfolder_menu(&sep, &comps[i - 1], show_hidden) {
+                                navigate = Some(p);
+                            }
                         }
                         let seg = ui.selectable_label(false, label);
                         if seg.clicked() {
@@ -1506,7 +1700,7 @@ fn show_pane(
         if hidden {
             pane.show_hidden = !pane.show_hidden;
         }
-        let (home, find, zoom_in, zoom_out, zoom_reset, list_view, grid_view, map_view) = ui.input(|i| {
+        let (home, find, zoom_in, zoom_out, zoom_reset, list_view, grid_view, tree_view, map_view) = ui.input(|i| {
             let ctrl = i.modifiers.ctrl && !i.modifiers.alt;
             (
                 i.modifiers.alt && !i.modifiers.ctrl && i.key_pressed(egui::Key::Home),
@@ -1517,13 +1711,21 @@ fn show_pane(
                 ctrl && i.key_pressed(egui::Key::Num1),
                 ctrl && i.key_pressed(egui::Key::Num2),
                 ctrl && i.key_pressed(egui::Key::Num3),
+                ctrl && i.key_pressed(egui::Key::Num4),
             )
         });
-        // Ctrl+3 shows the disk map and hides it again; picking the list or grid hides it too.
+        // Ctrl+4 shows the disk map and hides it again; picking the list, grid or tree hides it
+        // too. Ctrl+3 is the list with its folders opened in place (`tree`), so it is the list's
+        // size, and Ctrl+1 and Ctrl+2 leave it.
         if map_view && view.chooser.is_none() {
             pane.map = if pane.map.is_some() { None } else { Some(crate::diskmap::Map::new()) };
-        } else if list_view || grid_view {
+        } else if list_view || grid_view || tree_view {
             pane.map = None;
+        }
+        if list_view || grid_view {
+            pane.tree = false;
+        } else if tree_view {
+            pane.tree = true;
         }
         if home {
             pane.tab().navigate(crate::panes::home_dir());
@@ -1551,7 +1753,7 @@ fn show_pane(
                 pane.zoom = (pane.zoom / 1.25).clamp(MIN_ZOOM, MAX_ZOOM);
             } else if zoom_reset {
                 pane.zoom = if pane.is_grid() { grid_default } else { DEFAULT_ZOOM };
-            } else if list_view && pane.is_grid() {
+            } else if (list_view || tree_view) && pane.is_grid() {
                 pane.zoom = DEFAULT_ZOOM;
             } else if grid_view && !pane.is_grid() {
                 pane.zoom = grid_default;
@@ -1566,16 +1768,22 @@ fn show_pane(
             } else if up {
                 tab.up();
             } else if reload {
-                tab.reload();
+                tab.reload_all();
             } else if edit_path {
                 tab.path_edit = Some(tab.path().to_string_lossy().into_owned());
             }
         }
 
         let (events, ctrl_held) = ui.input(|i| (i.events.clone(), i.modifiers.ctrl));
+        let tree_on = pane.is_tree() && pane.map.is_none();
         let tab = pane.tab();
         for event in events {
             match event {
+                // In the tree, `*` with nothing typed opens every level under the marked folder,
+                // as in Windows Explorer and Dolphin; typed after other letters it is one of them.
+                egui::Event::Text(s) if !ctrl_held && s == "*" && tree_on && tab.typeahead.is_empty() && !tab.search_open => {
+                    tab.tree.star = true;
+                }
                 // Space with nothing typed shows or hides the preview; once a filter has begun,
                 // it is part of the name being looked for. Ignored with Ctrl (Ctrl+Space marks).
                 egui::Event::Text(s) if !ctrl_held && s == " " && tab.typeahead.is_empty() && !tab.search_open => {
@@ -1590,6 +1798,7 @@ fn show_pane(
                     tab.typeahead.clear();
                     tab.search_open = false;
                     tab.kind = None;
+                    tab.contents = false;
                     if tab.recursive {
                         tab.recursive = false;
                         tab.reload();
@@ -1620,9 +1829,14 @@ fn show_pane(
 
     if !pane.tab_ref().typeahead.is_empty() || pane.tab_ref().search_open || pane.tab_ref().kind.is_some() {
         let mut toggled: Option<bool> = None;
+        let mut contents_picked: Option<bool> = None;
         let mut kind_picked: Option<Option<crate::filter::Kind>> = None;
         ui.horizontal_wrapped(|ui| {
-            let what = if pane.tab_ref().recursive { "Search:" } else { "Filter:" };
+            let what = match (pane.tab_ref().recursive, pane.tab_ref().contents) {
+                (true, true) => "Search in files:",
+                (true, false) => "Search:",
+                _ => "Filter:",
+            };
             ui.label(egui::RichText::new(what).color(theme.text.gamma_multiply(0.6)));
             if pane.tab_ref().typeahead.is_empty() {
                 ui.label(egui::RichText::new("type to narrow, Esc to close").color(theme.text.gamma_multiply(0.4)));
@@ -1638,6 +1852,16 @@ fn show_pane(
             {
                 toggled = Some(recursive);
             }
+            // What the search looks at: the names, or the text inside the files.
+            if recursive {
+                let contents = pane.tab_ref().contents;
+                if ui.selectable_label(!contents, "Names").on_hover_text("Files and folders whose name holds it").clicked() && contents {
+                    contents_picked = Some(false);
+                }
+                if ui.selectable_label(contents, "Contents").on_hover_text("Text files that hold it, with the line it is on").clicked() && !contents {
+                    contents_picked = Some(true);
+                }
+            }
             ui.separator();
             // Narrowed to one kind of file; the one picked again lets everything through.
             let now = pane.tab_ref().kind;
@@ -1649,9 +1873,23 @@ fn show_pane(
                     kind_picked = Some(if now == Some(k) { None } else { Some(k) });
                 }
             }
+            // HDR is known file by file as the headers are read; say how many are still to come,
+            // so a short list is not taken for the whole answer.
+            if now == Some(crate::filter::Kind::Hdr) {
+                let shown = |e: &&crate::model::Entry| pane.show_hidden || !e.hidden;
+                let pending = pane.tab_ref().entries().filter(shown).filter(|e| crate::columns::hdr_state(e, false).is_none()).count();
+                if pending > 0 {
+                    ui.label(egui::RichText::new(format!("reading {pending} more…")).color(theme.text.gamma_multiply(0.4)));
+                }
+            }
         });
         if let Some(k) = kind_picked {
             pane.tab().kind = k;
+        }
+        if let Some(contents) = contents_picked {
+            let tab = pane.tab();
+            tab.contents = contents;
+            tab.reload();
         }
         if let Some(recursive) = toggled {
             let tab = pane.tab();
@@ -1663,12 +1901,43 @@ fn show_pane(
         ui.add_space(4.0);
     }
 
+    // Acting as administrator: a red band that says so, with the way out, and a red frame round
+    // the pane, so it is not forgotten.
+    let admin = pane.tab_ref().admin;
+    if admin {
+        let red = theme.error;
+        egui::Frame::new()
+            .fill(red.gamma_multiply(0.16))
+            .stroke(egui::Stroke::new(1.0, red))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let what = if crate::admin::starting() { "Waiting for the administrator password" } else { "Acting as administrator: everything in this tab is done as root" };
+                    ui.label(egui::RichText::new(what).color(red).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Leave").on_hover_text("Back to an ordinary tab").clicked() {
+                            let tab = pane.tab();
+                            tab.admin = false;
+                            tab.reload();
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.0);
+    }
+    let pane_rect = ui.max_rect();
+
     let list_rect = ui.available_rect_before_wrap();
 
     let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect).layout(egui::Layout::top_down(egui::Align::Min)));
     let focus = show_list(&mut list_ui, pane, idx, is_active, icons, view);
     if focus {
         action = Some(PaneAction::Focus(idx));
+    }
+    if admin {
+        ui.painter().rect_stroke(pane_rect.shrink(1.0), 4.0, egui::Stroke::new(2.0, theme.error), egui::StrokeKind::Inside);
     }
 
     action
@@ -1788,6 +2057,8 @@ struct Fitted {
     complete: bool,
     columns: Vec<crate::columns::Column>,
     icon: u32,
+    /// The tree's step (`tree_step`), when it is the tree that is measured.
+    tree: Option<u32>,
     probes: u64,
     at: std::time::Instant,
     name: f32,
@@ -1799,17 +2070,18 @@ struct Fitted {
 /// times a second). In the same folder they only grow, so a column does not jump narrower
 /// under the pointer as things arrive or a filter is typed.
 #[allow(clippy::too_many_arguments)]
-fn fitted(ui: &egui::Ui, key: egui::Id, tab: &crate::panes::Tab, columns: &[crate::columns::Column], icon_sz: f32, show_hidden: bool, settings: &Settings) -> Fitted {
+fn fitted(ui: &egui::Ui, key: egui::Id, tab: &crate::panes::Tab, columns: &[crate::columns::Column], icon_sz: f32, tree_step: Option<f32>, show_hidden: bool, settings: &Settings) -> Fitted {
     let probes = crate::probe::revision();
     let old = ui.ctx().data(|d| d.get_temp::<Fitted>(key));
     let complete = tab.listing.state == ListingState::Ready && !tab.listing.stale;
     let fresh = |f: &Fitted| {
         f.path == tab.listing.path
             && f.generation == tab.generation
-            && f.entries == tab.listing.entries.len()
+            && f.entries == tab.entry_count()
             && f.complete == complete
             && f.columns == columns
             && f.icon == icon_sz.to_bits()
+            && f.tree == tree_step.map(f32::to_bits)
             && (f.probes == probes || f.at.elapsed() < std::time::Duration::from_millis(300))
     };
     if let Some(f) = old.as_ref().filter(|f| fresh(f)) {
@@ -1819,8 +2091,22 @@ fn fitted(ui: &egui::Ui, key: egui::Id, tab: &crate::panes::Tab, columns: &[crat
     let widest = |texts: &mut dyn Iterator<Item = String>| -> f32 {
         texts.map(|t| ui.ctx().fonts_mut(|f| f.layout_no_wrap(t, font.clone(), egui::Color32::WHITE)).size().x).fold(0.0, f32::max)
     };
-    let shown = || tab.listing.entries.iter().filter(|e| show_hidden || !e.hidden).take(3000);
-    let name = (icon_sz + 6.0 + widest(&mut shown().map(|e| e.name.clone())) + 12.0).max(MIN_NAME_W);
+    // In the tree the rows of the open folders too, each name as far in as its level, with its
+    // own name only.
+    let shown = || tab.entries().filter(|e| show_hidden || !e.hidden).take(3000);
+    let name = match tree_step {
+        Some(step) => {
+            let font = &font;
+            let indented = shown().map(|e| {
+                let own = crate::tree::own_name(&e.name, true).to_string();
+                let text = ui.ctx().fonts_mut(|f| f.layout_no_wrap(own, font.clone(), egui::Color32::WHITE)).size().x;
+                (e.name.matches('/').count() + 1) as f32 * step + text
+            });
+            icon_sz + 6.0 + indented.fold(0.0, f32::max) + 12.0
+        }
+        None => icon_sz + 6.0 + widest(&mut shown().map(|e| e.name.clone())) + 12.0,
+    }
+    .max(MIN_NAME_W);
     let cells: Vec<(crate::columns::Column, f32)> = columns
         .iter()
         .map(|&c| {
@@ -1832,9 +2118,21 @@ fn fitted(ui: &egui::Ui, key: egui::Id, tab: &crate::panes::Tab, columns: &[crat
             (c, w.max(title_width(ui, c)))
         })
         .collect();
-    let mut f = Fitted { path: tab.listing.path.clone(), generation: tab.generation, entries: tab.listing.entries.len(), complete, columns: columns.to_vec(), icon: icon_sz.to_bits(), probes, at: std::time::Instant::now(), name, cells };
-    // Grown only, in the same folder with the same columns.
-    if let Some(o) = old.filter(|o| o.path == f.path && o.columns == f.columns && o.icon == f.icon) {
+    let mut f = Fitted {
+        path: tab.listing.path.clone(),
+        generation: tab.generation,
+        entries: tab.entry_count(),
+        complete,
+        columns: columns.to_vec(),
+        icon: icon_sz.to_bits(),
+        tree: tree_step.map(f32::to_bits),
+        probes,
+        at: std::time::Instant::now(),
+        name,
+        cells,
+    };
+    // Grown only, in the same folder with the same columns, and in the list or the tree alike.
+    if let Some(o) = old.filter(|o| o.path == f.path && o.columns == f.columns && o.icon == f.icon && o.tree == f.tree) {
         f.name = f.name.max(o.name);
         for (cell, prev) in f.cells.iter_mut().zip(o.cells.iter()) {
             cell.1 = cell.1.max(prev.1);
@@ -1931,6 +2229,10 @@ fn show_list(
     icons: &mut IconCache,
     view: &View,
 ) -> bool {
+    // The tree is the list's: on when the pane is a tree and nothing else takes the list's place
+    // (the disk map, a search of the subfolders, whose results are a list of their own).
+    let tree = pane.is_tree() && pane.map.is_none() && pane.tab_ref().search_query().is_none();
+    pane.tab().tree.set_on(tree);
     slide_list(ui, pane, pane_idx, view.settings.animations, |ui, pane| {
         if pane.map.is_some() {
             return crate::diskmap::show(ui, pane, pane_idx, view);
@@ -2147,7 +2449,7 @@ fn glide_entry(ctx: &egui::Context, pane_idx: usize, tab_idx: usize, tab: &crate
     let id = egui::Id::new(("entry-glide", pane_idx));
     let prev: Option<Glide> = ctx.data(|d| d.get_temp(id));
     let one = (tab.selection.len() == 1).then(|| tab.selection.iter().next()).flatten();
-    let vi = one.and_then(|name| visible.iter().position(|&ei| tab.listing.entries.get(ei).is_some_and(|e| &e.name == name)));
+    let vi = one.and_then(|name| visible.iter().position(|&ei| tab.entry(ei).is_some_and(|e| &e.name == name)));
     let (Some(name), Some(vi), true) = (one, vi, enabled) else {
         ctx.data_mut(|d| d.remove::<Glide>(id));
         return None;
@@ -2394,6 +2696,10 @@ const CHANGE_FLASH: std::time::Duration = std::time::Duration::from_millis(900);
 /// fade where they stood, and the rest move from where they were to where they are. The list
 /// is laid out where everything is now; each entry's shapes are then moved back toward where
 /// it was, which keeps the virtualized list's arithmetic as it is.
+///
+/// The tree's folders opening and closing (`Fold`) are shown the same way: the rows are laid
+/// out as they are once the folder is open, and moved back up toward where they stood while it
+/// was closed, the folder's own rows coming out from under its row as they fade in.
 struct ListMotion {
     /// How much of the way back an entry still is, 1 at the start, eased.
     left: f32,
@@ -2406,36 +2712,93 @@ struct ListMotion {
     gone: Vec<(usize, crate::model::Entry)>,
     stride: egui::Vec2,
     cols: usize,
-    /// Each entry drawn: where its shapes begin, its place in the visible order, its rect, and
-    /// how far it is to be moved.
-    marks: Vec<(egui::layers::ShapeIdx, usize, egui::Rect, egui::Vec2, bool)>,
+    /// The tree's folders opening or closing, in the visible order.
+    folds: Vec<Fold>,
+    /// Each entry drawn: where its shapes begin, its place in the visible order, its rect, how
+    /// far it is to be moved, whether it is new, and how far it is faded in and from where down
+    /// it shows (a row coming out from under its folder's).
+    marks: Vec<(egui::layers::ShapeIdx, usize, egui::Rect, egui::Vec2, bool, f32, f32)>,
+}
+
+/// A folder of the tree opening or closing: where its row is in the visible order, how many
+/// rows under it are its own (every level), how far open it is (0 to 1), and how many rows of
+/// it move at most: a folder longer than the view moves only a view's worth, so its rows do not
+/// race past.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fold {
+    at: usize,
+    rows: usize,
+    shown: f32,
+    most: usize,
+}
+
+impl Fold {
+    /// How many rows up from their places the rows under it and after it are.
+    fn lift(&self) -> f32 {
+        self.rows.min(self.most) as f32 * (1.0 - self.shown)
+    }
+
+    /// Whether the row at `vi` is one of its own.
+    fn holds(&self, vi: usize) -> bool {
+        vi > self.at && vi <= self.at + self.rows
+    }
+}
+
+/// The folds of the tree around row `vi`: how many rows up it is drawn, how far it is faded in,
+/// and from which row (in the visible order, fractional while that row moves) down it shows,
+/// the row of the folder it comes out from under.
+fn folded(folds: &[Fold], vi: usize) -> (f32, f32, Option<f32>) {
+    let lift = |v: usize| folds.iter().filter(|f| v > f.at).map(Fold::lift).sum::<f32>();
+    let (mut alpha, mut below) = (1.0, None::<f32>);
+    for f in folds.iter().filter(|f| f.holds(vi)) {
+        alpha *= f.shown;
+        let edge = (f.at + 1) as f32 - lift(f.at);
+        below = Some(below.map_or(edge, |b| b.max(edge)));
+    }
+    (lift(vi), alpha, below)
 }
 
 impl ListMotion {
-    /// The change to show in `tab` now, if any. Drops it from the tab once it is over.
-    fn new(ctx: &egui::Context, tab: &mut crate::panes::Tab, visible: impl Fn(&crate::model::Entry) -> bool, stride: egui::Vec2, cols: usize, enabled: bool) -> Option<Self> {
-        let ch = tab.change.as_ref()?;
-        let age = ch.at.elapsed();
-        if !enabled || age >= CHANGE_MOVE.max(CHANGE_FLASH) {
-            tab.change = None;
-            return None;
-        }
-        ctx.request_repaint();
-        let p = (age.as_secs_f32() / CHANGE_MOVE.as_secs_f32()).min(1.0);
-        let left = (1.0 - p).powi(3);
-        let f = (age.as_secs_f32() / CHANGE_FLASH.as_secs_f32()).min(1.0);
-        let lit = (1.0 - f).powi(2);
-        let has: std::collections::HashSet<&str> = tab.listing.entries.iter().map(|e| e.name.as_str()).collect();
-        let mut old_at = std::collections::HashMap::new();
-        let mut gone = Vec::new();
-        for (i, e) in ch.old.iter().filter(|e| visible(e)).enumerate() {
-            if has.contains(e.name.as_str()) {
-                old_at.insert(e.name.clone(), i);
-            } else if left > 0.0 {
-                gone.push((i, e.clone()));
+    /// The change to show in `tab` now, and the folds of the tree, if any. Drops the change
+    /// from the tab once it is over.
+    fn new(ctx: &egui::Context, tab: &mut crate::panes::Tab, visible: impl Fn(&crate::model::Entry) -> bool, stride: egui::Vec2, cols: usize, enabled: bool, folds: Vec<Fold>) -> Option<Self> {
+        let mut m = ListMotion {
+            left: 0.0,
+            lit: 0.0,
+            old_at: Default::default(),
+            added: Default::default(),
+            gone: Vec::new(),
+            stride,
+            cols: cols.max(1),
+            folds,
+            marks: Vec::new(),
+        };
+        let changed = match tab.change.as_ref() {
+            Some(ch) if enabled && ch.at.elapsed() < CHANGE_MOVE.max(CHANGE_FLASH) => {
+                let age = ch.at.elapsed();
+                ctx.request_repaint();
+                let p = (age.as_secs_f32() / CHANGE_MOVE.as_secs_f32()).min(1.0);
+                m.left = (1.0 - p).powi(3);
+                let f = (age.as_secs_f32() / CHANGE_FLASH.as_secs_f32()).min(1.0);
+                m.lit = (1.0 - f).powi(2);
+                let has: std::collections::HashSet<&str> = tab.entries().map(|e| e.name.as_str()).collect();
+                for (i, e) in ch.old.iter().filter(|e| visible(e)).enumerate() {
+                    if has.contains(e.name.as_str()) {
+                        m.old_at.insert(e.name.clone(), i);
+                    } else if m.left > 0.0 {
+                        m.gone.push((i, e.clone()));
+                    }
+                }
+                m.added = ch.added.clone();
+                true
             }
-        }
-        Some(ListMotion { left, lit, old_at, added: ch.added.clone(), gone, stride, cols: cols.max(1), marks: Vec::new() })
+            Some(_) => {
+                tab.change = None;
+                false
+            }
+            None => false,
+        };
+        (changed || !m.folds.is_empty()).then_some(m)
     }
 
     /// Where place `i` in the visible order stands, from the first's.
@@ -2443,15 +2806,26 @@ impl ListMotion {
         egui::vec2((i % self.cols) as f32 * self.stride.x, (i / self.cols) as f32 * self.stride.y)
     }
 
+    /// How many rows past the last one in view are to be drawn too: the folds move rows up
+    /// into view from below it.
+    fn extra_rows(&self) -> usize {
+        self.folds.iter().map(Fold::lift).sum::<f32>().ceil() as usize
+    }
+
     /// Called before an entry is drawn, at place `vi` in `rect`.
     fn mark(&mut self, ui: &egui::Ui, vi: usize, name: &str, rect: egui::Rect) {
         let idx = ui.painter().add(egui::Shape::Noop);
         let new = self.added.contains(name);
-        let by = match self.old_at.get(name) {
+        let mut by = match self.old_at.get(name) {
             Some(&old) if old != vi => (self.at(old) - self.at(vi)) * self.left,
             _ => egui::Vec2::ZERO,
         };
-        self.marks.push((idx, vi, rect, by, new));
+        let (lift, alpha, below) = folded(&self.folds, vi);
+        by.y -= lift * self.stride.y;
+        // The row it comes out from under, as a y on screen: the first row's place is known
+        // from this one's.
+        let top = below.map_or(f32::NEG_INFINITY, |b| rect.min.y + (b - vi as f32) * self.stride.y - (self.stride.y - rect.height()));
+        self.marks.push((idx, vi, rect, by, new, alpha, top));
     }
 
     /// Called once every entry is drawn: lights the new ones, moves each entry's shapes, and
@@ -2460,25 +2834,30 @@ impl ListMotion {
         let end = ui.painter().add(egui::Shape::Noop);
         let clip = ui.clip_rect();
         let layer = ui.layer_id();
-        for (k, &(start, _, rect, by, new)) in self.marks.iter().enumerate() {
+        for (k, &(start, _, rect, by, new, alpha, top)) in self.marks.iter().enumerate() {
             if new && self.lit > 0.0 {
                 ui.painter().set(start, egui::Shape::rect_filled(rect, 3.0, light.gamma_multiply(0.45 * self.lit)));
             }
-            if by != egui::Vec2::ZERO {
+            if by != egui::Vec2::ZERO || alpha < 1.0 || top.is_finite() {
                 let stop = self.marks.get(k + 1).map_or(end, |m| m.0);
                 let t = egui::emath::TSTransform::from_translation(by);
+                let mut keep = clip;
+                keep.min.y = keep.min.y.max(top);
                 ui.ctx().graphics_mut(|g| {
                     let list = g.entry(layer);
                     for i in start.0..stop.0 {
                         list.mutate_shape(egui::layers::ShapeIdx(i), |cs| {
                             cs.shape.transform(t);
-                            cs.clip_rect = t.mul_rect(cs.clip_rect).intersect(clip);
+                            if alpha < 1.0 {
+                                fade(&mut cs.shape, alpha);
+                            }
+                            cs.clip_rect = t.mul_rect(cs.clip_rect).intersect(keep);
                         });
                     }
                 });
             }
         }
-        let Some(&(_, vi0, rect0, _, _)) = self.marks.first() else { return };
+        let Some(&(_, vi0, rect0, ..)) = self.marks.first() else { return };
         let origin = rect0.min - self.at(vi0);
         for (old, e) in &self.gone {
             let r = egui::Rect::from_min_size(origin + self.at(*old), rect0.size());
@@ -2486,6 +2865,38 @@ impl ListMotion {
                 ghost(ui, e, r, self.left);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::{folded, outermost, Fold};
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_folder_and_what_is_in_it_are_acted_on_once() {
+        let p = |s: &str| PathBuf::from(s);
+        let marked = vec![p("/r/Docs"), p("/r/Docs/Old/c.txt"), p("/r/a.txt"), p("/r/Docsx")];
+        assert_eq!(outermost(marked), [p("/r/Docs"), p("/r/a.txt"), p("/r/Docsx")]);
+    }
+
+    #[test]
+    fn rows_under_an_opening_folder_come_out_from_under_it_and_the_rest_follow() {
+        // Row 2 is a folder of three rows (3, 4, 5), halfway open.
+        let f = Fold { at: 2, rows: 3, shown: 0.5, most: 100 };
+        assert_eq!(folded(&[f], 1), (0.0, 1.0, None), "rows before it stay");
+        assert_eq!(folded(&[f], 2), (0.0, 1.0, None), "and so does its own row");
+        assert_eq!(folded(&[f], 3), (1.5, 0.5, Some(3.0)), "its rows are lifted, half faded, shown below its row");
+        assert_eq!(folded(&[f], 6), (1.5, 1.0, None), "the rows after it are lifted as far");
+        // A long folder moves no more than a view's worth.
+        let long = Fold { at: 0, rows: 500, shown: 0.0, most: 20 };
+        assert_eq!(folded(&[long], 501).0, 20.0);
+        // One inside another: the inner one's rows are lifted by both, faded by both, and show
+        // below the lower of the two folder rows as they are drawn (the outer's, here, as the
+        // inner one's is still lifted up under it).
+        let outer = Fold { at: 0, rows: 4, shown: 0.5, most: 100 };
+        let inner = Fold { at: 1, rows: 2, shown: 0.5, most: 100 };
+        assert_eq!(folded(&[outer, inner], 2), (3.0, 0.25, Some(1.0)));
     }
 }
 
@@ -2511,13 +2922,21 @@ const PREVIEW_FADE: std::time::Duration = std::time::Duration::from_millis(160);
 /// go: put there by `show_preview` every frame it draws.
 pub const PREVIEW_SETTLED: &str = "vx-preview-settled";
 
-/// One preview image the GPU draws beneath the UI: where, how far faded in, its primaries.
+/// One preview image the GPU draws beneath the UI: where, how far faded in, its primaries, and
+/// whether it is HDR and to be shown as SDR instead (`Preview::show_sdr`).
 #[derive(Clone, Copy)]
 pub struct HdrPlace {
     pub rect: egui::Rect,
     pub opacity: f32,
     pub primaries: vanta_hdr::Primaries,
+    pub hdr: bool,
+    pub as_sdr: bool,
 }
+
+/// Whether the window is drawn in HDR this frame (an HDR swapchain on an HDR screen), put in the
+/// context's data by main.rs: an HDR picture on an SDR screen is always tone mapped, and the
+/// preview's mark says so.
+pub const HDR_SCREEN: &str = "vx-hdr-screen";
 
 /// The GPU's two preview images: the one there now, and the one before it while that fades in.
 #[derive(Clone, Copy, Default)]
@@ -2702,23 +3121,23 @@ fn keyboard_position(tab: &crate::panes::Tab, visible: &[usize]) -> Option<usize
             _ => return None,
         }
     };
-    visible.iter().position(|&i| tab.listing.entries[i].name == *at)
+    visible.iter().position(|&i| tab.entry(i).is_some_and(|e| e.name == *at))
 }
 
 /// Selects everything from the anchor to `vi` in the visible order, the anchor staying where
 /// it is, as Shift+arrow and Shift+click do.
 fn select_range_to(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
-    let Some(name) = visible.get(vi).and_then(|&ei| tab.listing.entries.get(ei)).map(|e| e.name.clone()) else { return };
+    let Some(name) = visible.get(vi).and_then(|&ei| tab.entry(ei)).map(|e| e.name.clone()) else { return };
     let anchor_vi = tab
         .select_anchor
         .as_ref()
-        .and_then(|a| visible.iter().position(|&i| tab.listing.entries[i].name == *a))
+        .and_then(|a| visible.iter().position(|&i| tab.entry(i).is_some_and(|e| e.name == *a)))
         .unwrap_or(vi);
     let (lo, hi) = if anchor_vi <= vi { (anchor_vi, vi) } else { (vi, anchor_vi) };
     tab.selection.clear();
     for &i in &visible[lo..=hi] {
-        if let Some(e) = tab.listing.entries.get(i) {
-            tab.selection.insert(e.name.clone());
+        if let Some(name) = tab.entry(i).map(|e| e.name.clone()) {
+            tab.selection.insert(name);
         }
     }
     let anchor = tab.select_anchor.clone().unwrap_or_else(|| name.clone());
@@ -2731,16 +3150,16 @@ fn select_range_to(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
 /// Adds the range from the anchor to `vi` onto the existing selection (Ctrl+Shift+arrows,
 /// Ctrl+Shift+Home/End). Starting from an independent focus frame re-anchors the new range there.
 fn extend_range_to(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
-    let Some(name) = visible.get(vi).and_then(|&ei| tab.listing.entries.get(ei)).map(|e| e.name.clone()) else { return };
+    let Some(name) = visible.get(vi).and_then(|&ei| tab.entry(ei)).map(|e| e.name.clone()) else { return };
     let anchor_name = if let Some(f) = tab.focus_cursor.take() {
         tab.select_cursor = None;
         f
     } else {
         tab.select_anchor.clone().unwrap_or_else(|| name.clone())
     };
-    let anchor_vi = visible.iter().position(|&i| tab.listing.entries[i].name == anchor_name).unwrap_or(vi);
+    let anchor_vi = visible.iter().position(|&i| tab.entry(i).is_some_and(|e| e.name == anchor_name)).unwrap_or(vi);
     let prev_vi = match &tab.select_cursor {
-        Some((a, c)) if *a == anchor_name => visible.iter().position(|&i| tab.listing.entries[i].name == *c),
+        Some((a, c)) if *a == anchor_name => visible.iter().position(|&i| tab.entry(i).is_some_and(|e| e.name == *c)),
         _ => None,
     };
     let (lo, hi) = if anchor_vi <= vi { (anchor_vi, vi) } else { (vi, anchor_vi) };
@@ -2749,15 +3168,15 @@ fn extend_range_to(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
         let (plo, phi) = if anchor_vi <= pvi { (anchor_vi, pvi) } else { (pvi, anchor_vi) };
         for idx in plo..=phi {
             if idx < lo || idx > hi {
-                if let Some(e) = visible.get(idx).and_then(|&ei| tab.listing.entries.get(ei)) {
-                    tab.selection.remove(&e.name);
+                if let Some(name) = visible.get(idx).and_then(|&ei| tab.entry(ei)).map(|e| e.name.clone()) {
+                    tab.selection.remove(&name);
                 }
             }
         }
     }
     for &i in &visible[lo..=hi] {
-        if let Some(e) = tab.listing.entries.get(i) {
-            tab.selection.insert(e.name.clone());
+        if let Some(name) = tab.entry(i).map(|e| e.name.clone()) {
+            tab.selection.insert(name);
         }
     }
     tab.select_anchor = Some(anchor_name.clone());
@@ -2765,20 +3184,112 @@ fn extend_range_to(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
     tab.scroll_to = Some(vi);
 }
 
+/// The entries a tab shows, as indices into its listing in the order shown: what the list and
+/// grid draw, so a command that marks "what is shown" marks what is on screen.
+pub fn visible_indices(tab: &crate::panes::Tab, show_hidden: bool, chooser: Option<&crate::chooser::State>) -> Vec<usize> {
+    shown_rows(tab, show_hidden, &tab.typeahead.to_lowercase(), tab.kind, chooser).0
+}
+
+/// Whether `name` matches `pattern`, upper and lower case alike: `*` stands for any run of
+/// characters and `?` for any one. A pattern with neither matches the names containing it,
+/// since a whole name typed out is seldom what is meant.
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    let lower = pattern.to_lowercase();
+    let wild = if lower.contains(['*', '?']) { lower } else { format!("*{lower}*") };
+    let p: Vec<char> = wild.chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    // The usual two-pointer match: on a mismatch, go back to the last star and let it take
+    // one more character.
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+/// Marks exactly the shown entries `keep` takes, anchored on the first of them so Shift+arrows
+/// go on from there. Returns how many were marked.
+pub fn select_where(tab: &mut crate::panes::Tab, visible: &[usize], keep: impl Fn(&crate::model::Entry) -> bool) -> usize {
+    tab.selection.clear();
+    let mut first = None;
+    for (vi, &ei) in visible.iter().enumerate() {
+        if let Some(name) = tab.entry(ei).filter(|e| keep(e)).map(|e| e.name.clone()) {
+            tab.selection.insert(name.clone());
+            first.get_or_insert((vi, name));
+        }
+    }
+    tab.select_anchor = first.as_ref().map(|(_, n)| n.clone());
+    tab.select_cursor = None;
+    tab.focus_cursor = None;
+    tab.scroll_to = first.map(|(vi, _)| vi);
+    tab.selection.len()
+}
+
+/// Marks what is shown and not marked, and unmarks the rest; marked entries the filter hides
+/// are let go too, so nothing out of sight is acted on.
+pub fn invert_selection(tab: &mut crate::panes::Tab, visible: &[usize]) -> usize {
+    let was = std::mem::take(&mut tab.selection);
+    select_where(tab, visible, |e| !was.contains(&e.name))
+}
+
+/// What "the same type" means for an entry: folders are one type, and a file's type is its
+/// extension, without regard to case (none is a type too).
+fn type_of(e: &crate::model::Entry) -> Option<Option<String>> {
+    if e.is_dir {
+        None
+    } else {
+        Some(std::path::Path::new(crate::tree::own_name(&e.name, true)).extension().map(|x| x.to_string_lossy().to_lowercase()))
+    }
+}
+
+/// Marks everything shown of the same type as the entry at the cursor, or the first marked
+/// one. Returns how many were marked; none when nothing is at the cursor.
+pub fn select_same_type(tab: &mut crate::panes::Tab, visible: &[usize]) -> usize {
+    let at = tab
+        .focus_cursor
+        .clone()
+        .or_else(|| tab.select_anchor.clone().filter(|a| tab.selection.contains(a)))
+        .or_else(|| tab.entries().find(|e| tab.selection.contains(&e.name)).map(|e| e.name.clone()));
+    let Some(wanted) = at.and_then(|n| tab.find(&n)).map(type_of) else { return 0 };
+    select_where(tab, visible, |e| type_of(e) == wanted)
+}
+
 /// Selected entries as absolute paths, in listing order.
 /// The selected entries in the order listed, each with whether it is a folder, for renaming
 /// them together.
 pub fn selected_entries(tab: &crate::panes::Tab) -> Vec<(std::path::PathBuf, bool)> {
-    tab.listing.entries.iter().filter(|e| tab.selection.contains(&e.name)).map(|e| (e.path.clone(), e.is_dir)).collect()
+    tab.entries().filter(|e| tab.selection.contains(&e.name)).map(|e| (e.path.clone(), e.is_dir)).collect()
 }
 
+/// What is marked, as absolute paths, wherever it is: in the folder, or in a folder open in
+/// the tree. What is inside another marked folder is left out (`outermost`): the copy, the move
+/// or the trash takes it along with its folder.
 pub fn selected_paths(tab: &crate::panes::Tab) -> Vec<std::path::PathBuf> {
-    tab.listing
-        .entries
-        .iter()
-        .filter(|e| tab.selection.contains(&e.name))
-        .map(|e| e.path.clone())
-        .collect()
+    outermost(tab.entries().filter(|e| tab.selection.contains(&e.name)).map(|e| e.path.clone()).collect())
+}
+
+/// `paths` without those inside another of them. In the tree a folder and something in it can
+/// both be marked; acting on both would copy that twice, or trash the folder and then fail to
+/// find what was in it. Dolphin does the same.
+fn outermost(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    if paths.len() < 2 {
+        return paths;
+    }
+    let all: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
+    paths.into_iter().filter(|p| !p.ancestors().skip(1).any(|a| all.contains(a))).collect()
 }
 
 /// A new folder (or empty file) in the tab's folder, selected and straight into rename, recorded
@@ -2791,11 +3302,32 @@ fn create_in_place(tab: &mut crate::panes::Tab, view: &View, folder: bool) {
 /// Folder and New File, the palette's New file). Returns what records it, or says why not.
 pub fn create_here(tab: &mut crate::panes::Tab, folder: bool) -> Action {
     let here = tab.path().to_path_buf();
-    let result = if folder {
+    let result = if tab.admin {
+        crate::admin::create(&here, folder).map_err(|e| format!("new {}: {e}", if folder { "folder" } else { "file" }))
+    } else if folder {
         crate::fileops::new_folder(&here).map_err(|e| format!("new folder: {e}"))
     } else {
         crate::fileops::new_file(&here).map_err(|e| format!("new file: {e}"))
     };
+    rename_created(tab, result)
+}
+
+/// Copies `template` into the tab's folder under its own name and starts renaming it, as New
+/// File does (the menu's New File submenu, the palette's second list). Undo trashes the copy.
+pub fn create_from_template(tab: &mut crate::panes::Tab, template: &std::path::Path) -> Action {
+    let here = tab.path().to_path_buf();
+    let result = if tab.admin {
+        crate::admin::transfer(&[template.to_path_buf()], &here, false).and_then(|p| p.into_iter().next().ok_or_else(|| "nothing made".into()))
+    } else {
+        crate::fileops::new_from_template(&here, template)
+    }
+    .map_err(|e| format!("new file from {}: {e}", template.display()));
+    rename_created(tab, result)
+}
+
+/// What was just made, marked and put into rename, with the record that lets Ctrl+Z trash it;
+/// or why it could not be made.
+fn rename_created(tab: &mut crate::panes::Tab, result: Result<PathBuf, String>) -> Action {
     match result {
         Ok(path) => {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -2805,7 +3337,7 @@ pub fn create_here(tab: &mut crate::panes::Tab, folder: bool) -> Action {
             tab.select_anchor = Some(name.clone());
             tab.select_cursor = None;
             tab.focus_cursor = None;
-            tab.renaming = Some((name.clone(), name));
+            tab.start_rename(&name);
             Action::RecordCreated(path)
         }
         Err(e) => {
@@ -2858,7 +3390,7 @@ fn entry_context_menu(
     // The chooser's menu ends here, with the one thing a save now and then needs.
     if view.chooser.is_some() {
         if single && ui.button("Rename").clicked() {
-            tab.renaming = Some((entry_name.to_string(), entry_name.to_string()));
+            tab.start_rename(entry_name);
             ui.close();
         }
         return;
@@ -2871,7 +3403,7 @@ fn entry_context_menu(
     }
     // Files only: a folder is opened here. One file or many, of one type or several; for
     // several, only the applications that take all of them are offered.
-    let files_only = if single { !entry_is_dir } else { paths.iter().all(|p| tab.listing.entries.iter().find(|e| e.path == *p).is_some_and(|e| !e.is_dir)) };
+    let files_only = if single { !entry_is_dir } else { paths.iter().all(|p| tab.entries().find(|e| e.path == *p).is_some_and(|e| !e.is_dir)) };
     if !paths.is_empty() && files_only {
         let targets = paths.clone();
         submenu(ui, "Open with", |ui| {
@@ -2908,6 +3440,24 @@ fn entry_context_menu(
                 ui.close();
             }
         });
+    }
+    // Actions of one's own: the ones made for everything marked.
+    if view.chooser.is_none() && !tab.admin && !paths.is_empty() {
+        let items: Vec<(PathBuf, bool)> = paths
+            .iter()
+            .map(|p| (p.clone(), tab.entries().find(|e| e.path == *p).map_or(entry_is_dir && single, |e| e.is_dir)))
+            .collect();
+        let offered: Vec<&crate::actions::CustomAction> = view.settings.actions.iter().filter(|a| crate::actions::applies(a, &items)).collect();
+        if !offered.is_empty() {
+            submenu(ui, "Actions", |ui| {
+                for a in offered {
+                    if ui.button(&a.name).clicked() {
+                        push(Action::Custom(a.name.clone(), crate::actions::commands(a, &paths)));
+                        ui.close();
+                    }
+                }
+            });
+        }
     }
     ui.separator();
     if ui.button("Copy").clicked() {
@@ -2992,7 +3542,11 @@ fn entry_context_menu(
             .on_hover_text(format!("{} (F4)", view.settings.terminal_command().map_or_else(|| "no terminal".to_string(), |(t, _)| t)))
             .clicked()
         {
-            push(Action::OpenTerminal(dir));
+            push(Action::OpenTerminal(dir.clone()));
+            ui.close();
+        }
+        if !tab.admin && view.chooser.is_none() && ui.button("Open as Administrator").on_hover_text("In a new tab acting as root, after the password").clicked() {
+            push(Action::OpenAdmin(dir));
             ui.close();
         }
     }
@@ -3028,7 +3582,7 @@ fn entry_context_menu(
         ui.close();
     }
     if single && ui.button("Rename").on_hover_text("F2").clicked() {
-        tab.renaming = Some((entry_name.to_string(), entry_name.to_string()));
+        tab.start_rename(entry_name);
         ui.close();
     }
     if !single && ui.button(format!("Rename {} items...", tab.selection.len())).on_hover_text("F2").clicked() {
@@ -3080,7 +3634,7 @@ fn trash_context_menu(ui: &mut egui::Ui, paths: Vec<PathBuf>, view: &View) {
 }
 
 /// "Add to sidebar", a submenu of Special Folders and the user's own sections. A section the
-/// folder is already in is greyed out. This is also how a special folder that was removed from
+/// folder is already in is grayed out. This is also how a special folder that was removed from
 /// the sidebar comes back.
 pub(crate) fn add_to_sidebar_menu(ui: &mut egui::Ui, folder: &std::path::Path, view: &View) {
     if view.sidebar_targets.is_empty() {
@@ -3133,18 +3687,53 @@ fn folder_context_menu(ui: &mut egui::Ui, tab: &mut crate::panes::Tab, view: &Vi
     if view.chooser.is_some() {
         return;
     }
-    if ui.button("New File").clicked() {
-        create_in_place(tab, view, false);
-        ui.close();
+    // With templates there is a choice to make: an empty file, or a copy of one of them.
+    let templates = crate::fileops::templates();
+    if templates.is_empty() {
+        if ui.button("New File").clicked() {
+            create_in_place(tab, view, false);
+            ui.close();
+        }
+    } else {
+        submenu(ui, "New File", |ui| {
+            if ui.button("Empty File").clicked() {
+                create_in_place(tab, view, false);
+                ui.close();
+            }
+            ui.separator();
+            for t in &templates {
+                let name = t.file_name().unwrap_or_default().to_string_lossy();
+                if ui.button(name.as_ref()).on_hover_text(t.display().to_string()).clicked() {
+                    view.actions.borrow_mut().push(create_from_template(tab, t));
+                    ui.close();
+                }
+            }
+        });
     }
     if ui.add_enabled(view.clipboard_filled, egui::Button::new("Paste")).clicked() {
         view.actions.borrow_mut().push(Action::Paste { dest: here.clone() });
         ui.close();
     }
+    if ui.add_enabled(view.clipboard_filled, egui::Button::new("Paste as Link")).on_hover_text("Ctrl+Shift+V").clicked() {
+        view.actions.borrow_mut().push(Action::PasteLink { dest: here.clone() });
+        ui.close();
+    }
+    let offered: Vec<&crate::actions::CustomAction> = view.settings.actions.iter().filter(|a| crate::actions::applies_here(a)).collect();
+    if !offered.is_empty() && view.chooser.is_none() && !tab.admin {
+        ui.separator();
+        submenu(ui, "Actions", |ui| {
+            for a in offered {
+                if ui.button(&a.name).clicked() {
+                    view.actions.borrow_mut().push(Action::Custom(a.name.clone(), crate::actions::commands_here(a, &here)));
+                    ui.close();
+                }
+            }
+        });
+    }
     ui.separator();
     folder_view_menu(ui, &here, view);
     add_to_sidebar_menu(ui, &here, view);
-    if ui.button("Disk map").on_hover_text("What takes the room here (Ctrl+3)").clicked() {
+    if ui.button("Disk map").on_hover_text("What takes the room here (Ctrl+4)").clicked() {
         view.actions.borrow_mut().push(Action::DiskMap(here.clone()));
         ui.close();
     }
@@ -3162,6 +3751,10 @@ fn folder_context_menu(ui: &mut egui::Ui, tab: &mut crate::panes::Tab, view: &Vi
         .clicked()
     {
         view.actions.borrow_mut().push(Action::OpenTerminal(here.clone()));
+        ui.close();
+    }
+    if !tab.admin && view.chooser.is_none() && ui.button("Open as Administrator").on_hover_text("This folder in a new tab acting as root, after the password").clicked() {
+        view.actions.borrow_mut().push(Action::OpenAdmin(here.clone()));
         ui.close();
     }
     ui.separator();
@@ -3187,6 +3780,59 @@ fn paths_as_text(paths: &[std::path::PathBuf]) -> String {
 /// holds text, so without this a file copy would leave the clipboard empty and the following
 /// Ctrl+V would produce no event at all. Pasting the paths into a terminal is a useful
 /// side effect rather than the point.
+/// An entry's name, in italics for a symbolic link as Dolphin writes one. Returns where it went.
+#[allow(clippy::too_many_arguments)]
+fn name_text(p: &egui::Painter, at: egui::Pos2, align: egui::Align2, text: String, font: egui::FontId, color: egui::Color32, italic: bool) -> egui::Rect {
+    if !italic {
+        return p.text(at, align, text, font, color);
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+    if let Some(section) = job.sections.first_mut() {
+        section.format.italics = true;
+    }
+    let galley = p.layout_job(job);
+    let rect = align.anchor_size(at, galley.size());
+    p.galley(rect.min, galley, color);
+    rect
+}
+
+/// The mark on a symbolic link's icon, as other file managers show one: a small round badge in
+/// the icon's lower left corner with an arrow leaving it, so a link never passes for the file it
+/// points to. Drawn by hand, in the theme's colors, so every icon theme gets the same one. A link
+/// whose target is gone has it in the error color.
+fn link_badge(p: &egui::Painter, icon: egui::Rect, theme: &Theme, alpha: f32, broken: bool) {
+    let d = (icon.width() * 0.42).clamp(9.0, 26.0);
+    let c = egui::pos2(icon.min.x + d * 0.42, icon.max.y - d * 0.42);
+    let r = d / 2.0;
+    let ink = if broken { theme.error } else { theme.text }.gamma_multiply(alpha);
+    p.circle_filled(c, r, p.ctx().global_style().visuals.window_fill.gamma_multiply(alpha));
+    p.circle_stroke(c, r - 0.5, egui::Stroke::new(1.0, if broken { theme.error.gamma_multiply(alpha) } else { theme.text.gamma_multiply(0.55 * alpha) }));
+    // An arrow from lower left to upper right, its head two short strokes.
+    let w = (d * 0.11).max(1.2);
+    let (from, to) = (c + egui::vec2(-r * 0.42, r * 0.42), c + egui::vec2(r * 0.42, -r * 0.42));
+    let stroke = egui::Stroke::new(w, ink);
+    p.line_segment([from, to], stroke);
+    p.line_segment([to, to + egui::vec2(-r * 0.5, 0.0)], stroke);
+    p.line_segment([to, to + egui::vec2(0.0, r * 0.5)], stroke);
+}
+
+/// The mark on an HDR picture's or video's thumbnail: "HDR" on a small rounded label in the
+/// picture's lower right corner, across from the link badge, filled with the accent and lettered
+/// in the window's color so it reads on any picture. Drawn by hand, as the link badge is, so
+/// every theme gets the same one.
+fn hdr_badge(p: &egui::Painter, picture: egui::Rect, theme: &Theme, alpha: f32) {
+    let h = (picture.width() * 0.14).clamp(11.0, 18.0);
+    let font = egui::FontId::proportional(h * 0.68);
+    let ink = p.ctx().global_style().visuals.window_fill.gamma_multiply(alpha);
+    let galley = p.layout_no_wrap("HDR".into(), font, ink);
+    let size = egui::vec2(galley.size().x + h * 0.6, h);
+    // Inset a little from the corner, so it sits on the picture rather than on its edge.
+    let inset = (h * 0.25).min(4.0);
+    let rect = egui::Rect::from_min_size(picture.max - size - egui::vec2(inset, inset), size);
+    p.rect_filled(rect, h * 0.3, theme.accent.gamma_multiply(0.92 * alpha));
+    p.galley(rect.center() - galley.size() * 0.5, galley, ink);
+}
+
 fn publish_paths(ctx: &egui::Context, paths: &[std::path::PathBuf]) {
     let text = paths_as_text(paths);
     if !text.is_empty() {
@@ -3208,6 +3854,9 @@ fn handle_shortcuts(
     // to work only because reaching it via the context menu cleared focus on the way.
     // Ctrl+Alt+C, seen as itself by main.rs: taken whatever happens next, so it never lingers.
     let copy_path_key = ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new(COPY_PATH_KEY))).unwrap_or(false);
+    // Ctrl+Shift+V from main.rs, or as the palette presses it.
+    let paste_link = ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new(PASTE_LINK_KEY))).unwrap_or(false)
+        || ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::V));
     if ui.ctx().text_edit_focused() || view.modal_open {
         return false;
     }
@@ -3269,6 +3918,7 @@ fn handle_shortcuts(
     // drops what moves, removes or leaves the window.
     let choosing = view.chooser.is_some();
     let (copy, cut, paste, copy_path, del, shift_del) = if choosing { (false, false, false, false, false, false) } else { (copy, cut, paste, copy_path, del, shift_del) };
+    let paste_link = paste_link && !choosing;
     // Alt+Enter: what is marked, or the folder itself when nothing is.
     if !choosing && ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Enter)) {
         let what = if paths.is_empty() { vec![tab.path().to_path_buf()] } else { paths.clone() };
@@ -3280,7 +3930,7 @@ fn handle_shortcuts(
     // Ctrl+Enter: open the marked folder (or archive) in a new tab of this pane.
     if !choosing && ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::Enter)) {
         if tab.selection.len() == 1 && !paths.is_empty() {
-            let folder = tab.listing.entries.iter().any(|e| e.path == paths[0] && e.is_dir)
+            let folder = tab.entries().any(|e| e.path == paths[0] && e.is_dir)
                 || crate::archive::opens_as_folder(&paths[0]);
             if folder {
                 push(Action::OpenInNewTab(paths[0].clone()));
@@ -3329,15 +3979,15 @@ fn handle_shortcuts(
         // all should mean what is on screen, or you would act on files you cannot see.
         tab.selection.clear();
         for &ei in visible {
-            if let Some(e) = tab.listing.entries.get(ei) {
-                tab.selection.insert(e.name.clone());
+            if let Some(name) = tab.entry(ei).map(|e| e.name.clone()) {
+                tab.selection.insert(name);
             }
         }
         // Anchor at the end so a following shift+arrow extends from there rather than
         // collapsing back to wherever the cursor happened to be.
         tab.select_anchor = visible
             .last()
-            .and_then(|&ei| tab.listing.entries.get(ei))
+            .and_then(|&ei| tab.entry(ei))
             .map(|e| e.name.clone());
         tab.select_cursor = None;
         tab.focus_cursor = None;
@@ -3349,6 +3999,11 @@ fn handle_shortcuts(
     } else if cut && !paths.is_empty() && !in_trash {
         publish_paths(ui.ctx(), &paths);
         push(Action::SetClipboard { paths, cut: true });
+    } else if paste_link {
+        // Before the plain paste: the same keystroke also brought a Paste event.
+        if view.clipboard_filled && !in_trash {
+            push(Action::PasteLink { dest: tab.path().to_path_buf() });
+        }
     } else if (paste || (view.paste_key && !choosing)) && view.clipboard_filled && !in_trash {
         push(Action::Paste { dest: tab.path().to_path_buf() });
     } else if del && !paths.is_empty() && !in_trash {
@@ -3359,12 +4014,12 @@ fn handle_shortcuts(
         push(Action::ConfirmDelete(paths));
     } else if f2 && tab.selection.len() == 1 && !in_trash {
         let name = tab.selection.iter().next().unwrap().clone();
-        tab.renaming = Some((name.clone(), name));
+        tab.start_rename(&name);
     } else if f2 && tab.selection.len() > 1 && !in_trash && view.chooser.is_none() {
         push(Action::BatchRename(selected_entries(tab)));
     } else if enter && !paths.is_empty() {
         // A folder, one inside an archive included, or an archive, which opens as one.
-        let folder = tab.listing.entries.iter().any(|e| e.path == paths[0] && e.is_dir)
+        let folder = tab.entries().any(|e| e.path == paths[0] && e.is_dir)
             || (view.chooser.is_none() && crate::archive::opens_as_folder(&paths[0]));
         if tab.selection.len() == 1 && folder {
             let p = paths[0].clone();
@@ -3386,8 +4041,12 @@ fn rename_editor(
     view: &View,
 ) -> bool {
     let here = tab.path().to_path_buf();
+    // Where the entry is: in the folder, or in a folder open in the tree (or a search's result),
+    // whose name is its path from here.
+    let src = tab.renaming.as_ref().and_then(|(o, _)| tab.find(o)).map(|e| e.path.clone());
     let Some((original, buf)) = &mut tab.renaming else { return false };
     let original = original.clone();
+    let src = src.unwrap_or_else(|| here.join(&original));
     let resp = ui.put(rect, egui::TextEdit::singleline(buf).margin(egui::vec2(2.0, 0.0)));
 
     let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -3403,18 +4062,32 @@ fn rename_editor(
     } else if entered || clicked_away {
         let new_name = buf.trim().to_string();
         tab.renaming = None;
-        if !new_name.is_empty() && new_name != original {
-            let src = tab.path().join(&original);
+        // The name as the list knows it: the new name in the same place as the old one.
+        let renamed = match original.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{new_name}"),
+            None => new_name.clone(),
+        };
+        if !new_name.is_empty() && renamed != original {
             log::debug!("rename '{original}' to '{new_name}' in {}", here.display());
-            match crate::fileops::rename(&src, &new_name) {
+            let result = if tab.admin {
+                let dest = src.with_file_name(&new_name);
+                crate::admin::rename(&src, &dest).map(|_| dest)
+            } else {
+                crate::fileops::rename(&src, &new_name)
+            };
+            match result {
                 Ok(dest) => {
-                    view.actions
-                        .borrow_mut()
-                        .push(Action::RecordRename { from: src, to: dest });
-                    tab.reload();
+                    // Its own folder is read again: this one, or the one open in the tree.
+                    if !src.parent().is_some_and(|dir| dir != here && tab.refresh(dir)) {
+                        tab.reload();
+                    }
+                    // As administrator nothing is undone (`admin`).
+                    if !tab.admin {
+                        view.actions.borrow_mut().push(Action::RecordRename { from: src, to: dest });
+                    }
                     tab.selection.clear();
-                    tab.selection.insert(new_name.clone());
-                    tab.select_anchor = Some(new_name);
+                    tab.selection.insert(renamed.clone());
+                    tab.select_anchor = Some(renamed);
                     tab.select_cursor = None;
                     tab.focus_cursor = None;
                 }
@@ -3434,7 +4107,7 @@ fn rename_editor(
         // Open with the name selected, so typing replaces it: all of a folder's, and a file's
         // up to its extension, which is almost never what is being changed.
         let chars = buf.chars().count();
-        let is_dir = here.join(&original).is_dir();
+        let is_dir = src.is_dir();
         let stem = if is_dir {
             chars
         } else {
@@ -3514,8 +4187,8 @@ fn rubber_band(
         tab.selection.clear();
     }
     for vi in hits {
-        if let Some(e) = visible.get(vi).and_then(|&ei| tab.listing.entries.get(ei)) {
-            tab.selection.insert(e.name.clone());
+        if let Some(name) = visible.get(vi).and_then(|&ei| tab.entry(ei)).map(|e| e.name.clone()) {
+            tab.selection.insert(name);
         }
     }
 
@@ -3543,7 +4216,7 @@ fn mark_first(tab: &mut crate::panes::Tab, visible: &[usize], view: &View) {
 fn select_index(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
     let Some(name) = visible
         .get(vi)
-        .and_then(|&ei| tab.listing.entries.get(ei))
+        .and_then(|&ei| tab.entry(ei))
         .map(|e| e.name.clone())
     else {
         return;
@@ -3560,7 +4233,7 @@ fn select_index(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
 fn focus_index(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
     let Some(name) = visible
         .get(vi)
-        .and_then(|&ei| tab.listing.entries.get(ei))
+        .and_then(|&ei| tab.entry(ei))
         .map(|e| e.name.clone())
     else {
         return;
@@ -3573,7 +4246,7 @@ fn focus_index(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
 fn toggle_index(tab: &mut crate::panes::Tab, visible: &[usize], vi: usize) {
     let Some(name) = visible
         .get(vi)
-        .and_then(|&ei| tab.listing.entries.get(ei))
+        .and_then(|&ei| tab.entry(ei))
         .map(|e| e.name.clone())
     else {
         return;
@@ -3613,6 +4286,18 @@ fn show_rows_view(
     let mut width_change: Option<(Option<crate::columns::Column>, Option<f32>)> = None;
     let tab = pane.tab();
     let mut interacted = false;
+    // The tree: the folders opening and closing turn their triangles and fold (`tree_motion`),
+    // then the rows are laid out for what is open now (`Tab::tree_sync`).
+    let tree_on = tab.tree.is_on();
+    let turning = if tree_on { tree_motion(ui.ctx(), pane_idx, tab, settings.animations) } else { Default::default() };
+    if tree_on {
+        tab.tree_sync();
+    }
+    // How far in each level of the tree is, and the room its triangle takes.
+    let step = tree_step(icon_sz);
+    // A folder to open or close in the tree, once the rows are drawn: which, open or closed,
+    // and every level under it too.
+    let mut turn: Option<(PathBuf, bool, bool)> = None;
 
     // --- header: painter-drawn over the same column geometry the rows use ---
     let mut resort: Option<SortKey> = None;
@@ -3625,10 +4310,14 @@ fn show_rows_view(
     if settings.folder_sizes || usage {
         crate::columns::fill_folder_sizes(tab, true);
     }
+    // Sorted by a column read in the background: sorted again as the values come in.
+    if crate::columns::sort_as_read(tab) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+    }
     let usage_total: u64 = if usage { tab.listing.entries.iter().map(|e| e.size).sum() } else { 0 };
     let git_stamp = tab.generation;
     let pane_w = ui.available_width();
-    let fit = fitted(ui, ui.id().with(("fitted", pane_idx, tab_idx)), tab, &columns, icon_sz, show_hidden, settings);
+    let fit = fitted(ui, ui.id().with(("fitted", pane_idx, tab_idx)), tab, &columns, icon_sz, tree_on.then_some(step), show_hidden, settings);
     let widths = if manual {
         let (name_w, size_w, mod_w, ref extra_w) = manual_w;
         let cells = columns
@@ -3816,10 +4505,7 @@ fn show_rows_view(
 
     match tab.listing.state {
         ListingState::Error => {
-            ui.colored_label(
-                theme.error,
-                tab.listing.error.clone().unwrap_or_else(|| "Error".into()),
-            );
+            listing_error(ui, tab, view);
             return interacted;
         }
         ListingState::Loading if tab.listing.entries.is_empty() => {
@@ -3828,18 +4514,13 @@ fn show_rows_view(
         }
         _ => {}
     }
+    only_hidden_hint(ui, tab, show_hidden);
 
-    // Visible = filtered view; indices map into listing.entries.
+    // Visible = filtered view; indices map into the tab's index space (`Tab::entry`): its
+    // listing, and in the tree the rows of the open folders, each with its depth.
     let filter = tab.typeahead.to_lowercase();
     let kind = tab.kind;
-    let visible: Vec<usize> = tab
-        .listing
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| entry_visible(e, show_hidden, &filter, kind, view.chooser))
-        .map(|(i, _)| i)
-        .collect();
+    let (visible, depths) = shown_rows(tab, show_hidden, &filter, kind, view.chooser);
 
     let mut open_dir: Option<PathBuf> = None;
     let mut open_file: Option<PathBuf> = None;
@@ -3851,7 +4532,7 @@ fn show_rows_view(
     if let Some(name) = tab.pending_reveal.clone() {
         if let Some(vi) = visible
             .iter()
-            .position(|&ei| tab.listing.entries.get(ei).is_some_and(|e| e.name == name))
+            .position(|&ei| tab.entry(ei).is_some_and(|e| e.name == name))
         {
             tab.selection.clear();
             tab.selection.insert(name.clone());
@@ -3877,16 +4558,40 @@ fn show_rows_view(
     }
     // In the list Left and Right walk the tree, as in yazi: Right into the marked folder, Left
     // up to the parent with the folder left marked. A file is never opened by an arrow, only by
-    // Enter. (The grid's arrows move the selection sideways instead.)
+    // Enter. (The grid's arrows move the selection sideways instead.) In the tree they open and
+    // close the folders in place and walk their levels (`tree::arrow`).
     if is_active && !ui.ctx().text_edit_focused() && !view.modal_open {
         let (left, right) = ui.input(|i| (i.modifiers.is_none() && i.key_pressed(egui::Key::ArrowLeft), i.modifiers.is_none() && i.key_pressed(egui::Key::ArrowRight)));
-        if right {
-            if let Some(entry) = current_vi.and_then(|vi| visible.get(vi)).and_then(|&ei| tab.listing.entries.get(ei)).filter(|e| e.is_dir) {
+        if tree_on && (left || right) && current_vi.is_some() {
+            use crate::tree::Arrow;
+            let at = |v: usize| visible.get(v).and_then(|&ei| tab.entry(ei));
+            let went = crate::tree::arrow(
+                &depths,
+                |v| at(v).is_some_and(|e| e.is_dir),
+                |v| at(v).is_some_and(|e| tab.tree.shows_contents(&e.path)),
+                current_vi.unwrap_or(0),
+                right,
+            );
+            match went {
+                Arrow::Open(v) | Arrow::Close(v) => turn = at(v).map(|e| (e.path.clone(), matches!(went, Arrow::Open(_)), false)),
+                Arrow::To(v) => select_index(tab, &visible, v),
+                Arrow::Up => tab.up(),
+                Arrow::Nothing => {}
+            }
+            interacted = true;
+        } else if right {
+            if let Some(entry) = current_vi.and_then(|vi| visible.get(vi)).and_then(|&ei| tab.entry(ei)).filter(|e| e.is_dir) {
                 open_dir = Some(entry.path.clone());
             }
         } else if left {
             tab.up();
             interacted = true;
+        }
+    }
+    // `*` (seen by the pane, `show_pane`): every level under the folder at the keys.
+    if std::mem::take(&mut tab.tree.star) && tree_on {
+        if let Some(e) = current_vi.and_then(|vi| visible.get(vi)).and_then(|&ei| tab.entry(ei)).filter(|e| e.is_dir) {
+            turn = Some((e.path.clone(), true, true));
         }
     }
     if is_active {
@@ -3922,7 +4627,7 @@ fn show_rows_view(
         // chosen from it, so the whole list appeared scrolled down for that frame and
         // snapped back the next. With arrow keys held, that alternated every repeat: a
         // visible flicker whenever the selection sat below the viewport's midpoint (for a
-        // list that fits on screen, the max is 0 and ANY centring target overshoots).
+        // list that fits on screen, the max is 0 and ANY centering target overshoots).
         // show_rows places a row every row_h PLUS the item spacing; counting row_h alone put
         // the target a little higher with every row and capped the scroll short of the end,
         // so near the bottom of a long folder the selection ran out of view.
@@ -3939,14 +4644,31 @@ fn show_rows_view(
     }
     // The marking glides to its new row instead of jumping there (`glide_row`).
     let glide_at = glide_entry(ui.ctx(), pane_idx, tab_idx, tab, &visible, 1, settings.animations);
+    // The tree's folders opening or closing, where they are in the visible order: the rows under
+    // each and after it are lifted toward where they stood while it was closed (`Fold`).
+    let folds: Vec<Fold> = {
+        let most = (ui.available_height() / row_h).ceil() as usize + 1;
+        let mut folds: Vec<Fold> = turning
+            .iter()
+            .filter(|(_, &shown)| shown < 1.0)
+            .filter_map(|(path, &shown)| {
+                let at = visible.iter().position(|&ei| tab.entry(ei).is_some_and(|e| &e.path == path))?;
+                let rows = depths[at + 1..].iter().take_while(|&&d| d > depths[at]).count();
+                (rows > 0).then_some(Fold { at, rows, shown, most })
+            })
+            .collect();
+        folds.sort_by_key(|f| f.at);
+        folds
+    };
     // A change to the folder: new rows light up, gone ones fade, the rest slide (`ListMotion`).
     let mut motion = ListMotion::new(
         ui.ctx(),
         tab,
-        |e| entry_visible(e, show_hidden, &filter, kind, view.chooser),
+        |e| (show_hidden || !e.hidden) && entry_matches(e, crate::tree::own_name(&e.name, tree_on), &filter, kind, view.chooser),
         egui::vec2(0.0, row_h + ui.spacing().item_spacing.y),
         1,
         settings.animations,
+        folds,
     );
     let scroll_out = area.show_rows(ui, row_h, visible.len(), |ui, range| {
             // Held for the gliding marking: painted under the rows once their places are known.
@@ -3970,12 +4692,15 @@ fn show_rows_view(
                 .map(|p| p.x);
             let name_area = probe_x.is_some_and(|x| x < split_x);
 
-            for vi in range {
+            // Folds in the tree lift rows into view from below the last one shown.
+            let extra = motion.as_ref().map_or(0, ListMotion::extra_rows);
+            for vi in range.start..(range.end + extra).min(visible.len()) {
                 let ei = visible[vi];
                 // A menu action or rename commit earlier THIS frame may have reloaded the
                 // tab, emptying `entries` while `visible` still holds stale indices, and
                 // indexing them would panic (reproduced: New Folder crashed the app here).
-                let Some(entry) = tab.listing.entries.get(ei) else { continue };
+                let Some(entry) = tab.entry(ei) else { continue };
+                let depth = depths.get(vi).copied().unwrap_or(0);
                 let selected = tab.selection.contains(&entry.name);
                 if let Some(m) = motion.as_mut() {
                     let at = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
@@ -4020,12 +4745,42 @@ fn show_rows_view(
 
                 // icon + name | size | modified, same Cols geometry as the header
                 let cols = Cols::layout(rect.min.x, widths.name, &widths.cells);
+                // In the tree the Name column is indented a step per level, with the triangle of
+                // a folder in the step before its icon.
+                let indent = if tree_on { (depth + 1) as f32 * step } else { 0.0 };
                 let icon_rect = egui::Rect::from_min_size(
-                    egui::pos2(cols.name_left, rect.min.y + (row_h - icon_sz) / 2.0),
+                    egui::pos2(cols.name_left + indent, rect.min.y + (row_h - icon_sz) / 2.0),
                     egui::vec2(icon_sz, icon_sz),
                 );
                 // Cut, waiting to be pasted: faded, as other file managers show it.
                 let ghost = if view.cut.contains(&entry.path) { CUT_ALPHA } else { 1.0 };
+                if tree_on && entry.is_dir {
+                    let slot = egui::Rect::from_min_size(egui::pos2(cols.name_left + depth as f32 * step, rect.min.y), egui::vec2(step, row_h));
+                    let hit = ui.interact(slot, ui.id().with(("tree-turn", &entry.path)), egui::Sense::click());
+                    let open = tab.tree.is_open(&entry.path);
+                    let state = tab.tree.state(&entry.path);
+                    let error = tab.tree.error(&entry.path);
+                    let mark = egui::Rect::from_center_size(slot.center(), egui::vec2(16.0, 16.0));
+                    if open && state == Some(ListingState::Loading) {
+                        // Being read: a small spinner where the triangle goes, until it is in.
+                        egui::Spinner::new().size(11.0).color(theme.text.gamma_multiply(0.6)).paint_at(ui, mark);
+                    } else {
+                        let shown = turning.get(&entry.path).copied().unwrap_or(if open && state == Some(ListingState::Ready) { 1.0 } else { 0.0 });
+                        // A folder that cannot be read keeps its triangle closed and dimmed, and
+                        // says why under the pointer.
+                        let strength = if error.is_some() { 0.3 } else if hit.hovered() { 1.0 } else { 0.7 };
+                        glyph::disclosure(ui.painter(), mark, shown, theme.text.gamma_multiply(strength * ghost));
+                    }
+                    if let Some(why) = error {
+                        hit.clone().on_hover_text(format!("Cannot be read: {why}"));
+                    }
+                    if hit.clicked() {
+                        // Shift opens every level under it, as `*` does.
+                        let all = ui.input(|i| i.modifiers.shift);
+                        turn = Some((entry.path.clone(), all || !tab.tree.shows_contents(&entry.path), all));
+                        interacted = true;
+                    }
+                }
                 if let Some(tex) = icons.get_for_entry(
                     ui.ctx(),
                     &entry.path,
@@ -4041,27 +4796,49 @@ fn show_rows_view(
                         egui::Color32::WHITE.gamma_multiply(ghost),
                     );
                 }
+                if entry.is_symlink {
+                    link_badge(ui.painter(), icon_rect, theme, ghost, entry.meta.broken_link);
+                }
 
                 let text_col = if entry.hidden { theme.text.gamma_multiply(0.6) } else { theme.text }.gamma_multiply(ghost);
                 let font = egui::TextStyle::Body.resolve(ui.style());
                 let name_left = icon_rect.max.x + 6.0;
                 // Where the name is drawn: clicking it (and nothing else in the row) renames.
-                let name_text_rect = ui.painter().text(
+                let name_text_rect = name_text(
+                    ui.painter(),
                     egui::pos2(name_left, rect.center().y),
                     egui::Align2::LEFT_CENTER,
-                    crate::text::elide_end(ui, &entry.name, cols.name_end() - 6.0 - name_left),
+                    crate::text::elide_end(ui, crate::tree::own_name(&entry.name, tree_on), cols.name_end() - 6.0 - name_left),
                     font.clone(),
                     text_col,
+                    entry.is_symlink,
                 );
+                // Found inside the file: the line it is on, dimmed after the name, in the room
+                // the Name column has left.
+                if let Some((line, text)) = &entry.meta.hit {
+                    let left = name_text_rect.max.x + 12.0;
+                    let room = cols.name_end() - 6.0 - left;
+                    if room > 40.0 {
+                        let shown = crate::text::elide_end(ui, &format!("{line}: {text}"), room);
+                        ui.painter().text(egui::pos2(left, rect.center().y), egui::Align2::LEFT_CENTER, shown, font.clone(), theme.text.gamma_multiply(0.5 * ghost));
+                    }
+                }
                 // Every column after Name, in its order. Size shows a folder's size only when
-                // they are added up (`folderSizes`), "…" until it is.
+                // they are added up (`folderSizes`), "…" until it is. A row in a folder open in
+                // the tree belongs to that folder: its Usage is its share there, and its Git
+                // state is that folder's to say.
+                let own_folder = match entry.path.parent() {
+                    Some(p) if depth > 0 => p,
+                    _ => tab.listing.path.as_path(),
+                };
                 for &(c, left, w) in &cols.cells {
                     let cell = egui::Rect::from_min_max(egui::pos2(left, rect.min.y), egui::pos2(left + w, rect.max.y));
                     if c == crate::columns::Column::Usage {
-                        usage_bar(ui, cell, entry.size, usage_total, theme, text_col);
+                        let total = if depth > 0 { tab.tree.total(own_folder) } else { usage_total };
+                        usage_bar(ui, cell, entry.size, total, theme, text_col);
                         continue;
                     }
-                    let text = crate::columns::cell_text(c, entry, &settings.date_format, &tab.listing.path, git_stamp, true);
+                    let text = crate::columns::cell_text(c, entry, &settings.date_format, own_folder, git_stamp, true);
                     if text.is_empty() {
                         continue;
                     }
@@ -4073,7 +4850,13 @@ fn show_rows_view(
                     // A size keeps its unit when cut short; other text keeps its start.
                     let shown = if c == crate::columns::Column::Size { crate::text::elide_start(ui, &text, w - 8.0) } else { crate::text::elide_end(ui, &text, w - 8.0) };
                     let dim = if c == crate::columns::Column::Size { 0.8 } else { 0.6 };
-                    ui.painter().text(pos, align, shown, font.clone(), text_col.gamma_multiply(dim));
+                    // An HDR file's color stands out in the accent: the list's one mark of it.
+                    let color = if c == crate::columns::Column::Color && crate::columns::hdr_state(entry, false) == Some(true) {
+                        theme.accent_text.gamma_multiply(ghost)
+                    } else {
+                        text_col.gamma_multiply(dim)
+                    };
+                    ui.painter().text(pos, align, shown, font.clone(), color);
                 }
 
                 let entry_name = entry.name.clone();
@@ -4100,10 +4883,11 @@ fn show_rows_view(
                         tab.focus_cursor = None;
                     }
                     for name in &tab.selection {
-                        if let Some(e) = tab.listing.entries.iter().find(|e| &e.name == name) {
+                        if let Some(e) = tab.find(name) {
                             paths.push(e.path.clone());
                         }
                     }
+                    let paths = outermost(paths);
                     let secondary = resp.drag_started_by(egui::PointerButton::Secondary);
                     // Out of an archive: what is dragged is unpacked first, and dropped as copies.
                     let paths = if crate::archive::split(tab.path()).is_some() { crate::archive::materialize(&paths).0 } else { paths };
@@ -4213,8 +4997,10 @@ fn show_rows_view(
             if let Some(m) = &motion {
                 m.finish(ui, theme.accent, |ui, e, r, shown| {
                     let cols = Cols::layout(r.min.x, widths.name, &widths.cells);
+                    // In the tree a row's level is in its name, one step per folder.
+                    let indent = if tree_on { (e.name.matches('/').count() + 1) as f32 * step } else { 0.0 };
                     let icon_rect = egui::Rect::from_min_size(
-                        egui::pos2(cols.name_left, r.min.y + (row_h - icon_sz) / 2.0),
+                        egui::pos2(cols.name_left + indent, r.min.y + (row_h - icon_sz) / 2.0),
                         egui::vec2(icon_sz, icon_sz),
                     );
                     if let Some(tex) = icons.get_for_entry(ui.ctx(), &e.path, e.is_dir, icon_sz, ppp, theme.icon_tint) {
@@ -4224,7 +5010,7 @@ fn show_rows_view(
                     ui.painter().text(
                         egui::pos2(icon_rect.max.x + 6.0, r.center().y),
                         egui::Align2::LEFT_CENTER,
-                        &e.name,
+                        crate::tree::own_name(&e.name, tree_on),
                         egui::TextStyle::Body.resolve(ui.style()),
                         theme.text.gamma_multiply(shown),
                     );
@@ -4339,6 +5125,9 @@ fn show_rows_view(
         }
         interacted = true;
     }
+    if let Some((folder, open, all)) = turn {
+        tree_turn(ui.ctx(), pane_idx, pane.tab(), &folder, open, all, show_hidden, settings.animations);
+    }
     if let Some(p) = new_tab {
         pane.open_tab(p);
         interacted = true;
@@ -4383,7 +5172,7 @@ fn fire_armed_rename(ui: &egui::Ui, tab: &mut crate::panes::Tab) -> bool {
     if tab.renaming.is_some() || tab.selection.len() != 1 || !tab.selection.contains(&name) {
         return false;
     }
-    tab.renaming = Some((name.clone(), name));
+    tab.start_rename(&name);
     // The rows, and with them the rename editor, were drawn earlier THIS frame, so the
     // field first appears in the next one. Ask for it: otherwise the loop goes back to sleep
     // and the edit box stays invisible until some unrelated event happens to wake it, which
@@ -4408,10 +5197,7 @@ fn show_grid(
     let mut interacted = false;
 
     if tab.listing.state == ListingState::Error {
-        ui.colored_label(
-            theme.error,
-            tab.listing.error.clone().unwrap_or_else(|| "Error".into()),
-        );
+        listing_error(ui, tab, view);
         return interacted;
     }
 
@@ -4425,6 +5211,7 @@ fn show_grid(
         .filter(|(_, e)| entry_visible(e, show_hidden, &filter, kind, view.chooser))
         .map(|(i, _)| i)
         .collect();
+    only_hidden_hint(ui, tab, show_hidden);
 
     let pad = 10.0;
     let label_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
@@ -4443,7 +5230,7 @@ fn show_grid(
     if let Some(name) = tab.pending_reveal.clone() {
         if let Some(vi) = visible
             .iter()
-            .position(|&ei| tab.listing.entries.get(ei).is_some_and(|e| e.name == name))
+            .position(|&ei| tab.entry(ei).is_some_and(|e| e.name == name))
         {
             tab.selection.clear();
             tab.selection.insert(name.clone());
@@ -4510,6 +5297,7 @@ fn show_grid(
         egui::vec2(cell_w + spacing.x, cell_h + spacing.y),
         cols,
         view.settings.animations,
+        Vec::new(),
     );
     let scroll_out = area.show_rows(ui, cell_h, rows, |ui, range| {
             let glide_slot = ui.painter().add(egui::Shape::Noop);
@@ -4558,6 +5346,9 @@ fn show_grid(
                         let tint = egui::Color32::WHITE.gamma_multiply(if view.cut.contains(&entry.path) { CUT_ALPHA } else { 1.0 });
                         // A real thumbnail when we can make one, otherwise the MIME icon.
                         let mut drew_thumb = false;
+                        // Where the picture itself is: the thumbnail's own shape once it is
+                        // there, so the HDR mark sits on its corner rather than out in the cell.
+                        let mut picture = img_rect;
                         // Folder preview: a collage of up to four images from inside the
                         // folder, once the cell is big enough for the tiles to read as
                         // anything. Below that the plain folder icon is clearer.
@@ -4590,7 +5381,7 @@ fn show_grid(
                                 // Keep the tiles well inside the folder body. The icon's own
                                 // artwork does not fill `img_rect` edge to edge and its margins
                                 // differ per theme and size bucket, so anchoring to the rect's
-                                // edges put tiles outside the drawn folder. A small centred
+                                // edges put tiles outside the drawn folder. A small centered
                                 // patch, nudged down clear of the tab, is safe for any art.
                                 let (w, h) = (img_rect.width(), img_rect.height());
                                 let face = egui::Rect::from_center_size(
@@ -4647,6 +5438,7 @@ fn show_grid(
                                 let fitted =
                                     crate::preview::fit(img_rect, size.x as u32, size.y as u32);
                                 ui.painter().image(tex.id(), fitted, uv, tint.gamma_multiply(fade));
+                                picture = fitted;
                                 drew_thumb = true;
                             }
                         }
@@ -4662,6 +5454,12 @@ fn show_grid(
                                 ui.painter().image(tex, img_rect, uv, tint);
                             }
                         }
+                        if entry.is_symlink {
+                            link_badge(ui.painter(), img_rect, theme, tint.a() as f32 / 255.0, entry.meta.broken_link);
+                        }
+                        if crate::columns::hdr_state(entry, true) == Some(true) {
+                            hdr_badge(ui.painter(), picture, theme, tint.a() as f32 / 255.0);
+                        }
 
                         let text_col = if entry.hidden {
                             theme.text.gamma_multiply(0.6)
@@ -4669,12 +5467,14 @@ fn show_grid(
                             theme.text
                         }
                         .gamma_multiply(tint.a() as f32 / 255.0);
-                        let name_text_rect = ui.painter().text(
+                        let name_text_rect = name_text(
+                            ui.painter(),
                             egui::pos2(rect.center().x, rect.max.y - label_h * 0.5),
                             egui::Align2::CENTER_CENTER,
                             crate::text::elide_end(ui, &entry.name, cell_w - 6.0),
                             egui::TextStyle::Body.resolve(ui.style()),
                             text_col,
+                            entry.is_symlink,
                         );
 
                         let entry_name = entry.name.clone();
@@ -4886,7 +5686,7 @@ fn show_grid(
 }
 
 /// The window-level preview panel. Shows the ACTIVE pane's selection.
-pub fn show_preview(ui: &mut egui::Ui, pane: &Pane, view: &View) {
+pub fn show_preview(ui: &mut egui::Ui, pane: &Pane, view: &View, icons: &mut IconCache) {
     let theme = view.theme;
     let settings = view.settings;
     if view.preview_focused {
@@ -4905,18 +5705,14 @@ pub fn show_preview(ui: &mut egui::Ui, pane: &Pane, view: &View) {
     ui.heading(egui::RichText::new("Preview").color(theme.accent_text).size(14.0));
 
     let tab = pane.tab_ref();
-    let selected: Vec<&crate::model::Entry> = tab
-        .listing
-        .entries
-        .iter()
-        .filter(|e| tab.selection.contains(&e.name))
-        .collect();
+    let selected: Vec<&crate::model::Entry> = tab.entries().filter(|e| tab.selection.contains(&e.name)).collect();
 
     match selected.as_slice() {
         [] => {
             ui.weak("Nothing selected");
         }
         [e] => {
+            PREVIEW_HIT.with(|h| *h.borrow_mut() = e.meta.hit.as_ref().map(|(line, _)| (e.path.clone(), *line)));
             let editable = !e.is_dir && view.chooser.is_none() && crate::docs::is_text(&e.path) && !e.path.extension().is_some_and(|x| x.eq_ignore_ascii_case("svg"));
             let editing = view.editor.borrow().as_ref().is_some_and(|ed| ed.path == e.path);
             // One row, as high as a line: a right-to-left layout on its own would take all the
@@ -4924,20 +5720,20 @@ pub fn show_preview(ui: &mut egui::Ui, pane: &Pane, view: &View) {
             let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 if editable && !editing {
-                    let why = crate::editor::refusal(&e.path);
+                    let why = crate::editor::refusal(&e.path, tab.admin);
                     let button = ui.add_enabled(why.is_none(), egui::Button::new("Edit").small());
                     let button = match why {
                         Some(w) => button.on_disabled_hover_text(w),
                         None => button.on_hover_text("Edit the text here (Ctrl+E)"),
                     };
                     if button.clicked() || view.edit_key {
-                        match crate::editor::Editor::open(&e.path) {
+                        match crate::editor::Editor::open(&e.path, tab.admin) {
                             Ok(ed) => *view.editor.borrow_mut() = Some(ed),
                             Err(why) => view.editor_event.set(Some(crate::editor::Event::Failed(why))),
                         }
                     }
                 }
-                ui.add(egui::Label::new(egui::RichText::new(&e.name).strong()).truncate());
+                ui.add(egui::Label::new(egui::RichText::new(crate::tree::own_name(&e.name, tab.tree.is_on())).strong()).truncate());
             });
             if !e.is_dir {
                 ui.label(human_size(e.size));
@@ -4972,6 +5768,9 @@ pub fn show_preview(ui: &mut egui::Ui, pane: &Pane, view: &View) {
                     view.editor_event.set(Some(crate::editor::Event::Cancel));
                 }
                 return;
+            }
+            if e.is_dir {
+                folder_contents(ui, view, icons, e, pane.show_hidden);
             }
             if !e.is_dir && crate::preview::supported(&e.path) {
                 let current_page = if view.preview.current_path() == Some(&e.path) {
@@ -5011,12 +5810,82 @@ pub fn show_preview(ui: &mut egui::Ui, pane: &Pane, view: &View) {
     }
 }
 
+/// A marked folder in the preview: how many folders and files it holds, a mosaic of its first
+/// pictures, and its first names with their icons. Read in the background (`peek`), so until it
+/// is, it says so.
+fn folder_contents(ui: &mut egui::Ui, view: &View, icons: &mut IconCache, e: &crate::model::Entry, show_hidden: bool) {
+    let Some(peek) = crate::peek::get(ui.ctx(), &e.path, show_hidden, e.modified) else {
+        ui.weak("Reading...");
+        return;
+    };
+    // In an archive, or not readable: the lines above say what there is to say.
+    if peek.failed {
+        return;
+    }
+    ui.label(crate::peek::counts(peek.folders, peek.files));
+    let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    if !peek.pictures.is_empty() {
+        ui.add_space(6.0);
+        const COLS: usize = 3;
+        let gap = 4.0;
+        let cell = ((ui.available_width() - gap * (COLS - 1) as f32) / COLS as f32).clamp(24.0, 140.0);
+        let rows = peek.pictures.len().div_ceil(COLS);
+        let (area, _) = ui.allocate_exact_size(egui::vec2(cell * COLS as f32 + gap * (COLS - 1) as f32, rows as f32 * (cell + gap) - gap), egui::Sense::hover());
+        let mut thumbs = view.thumbs.borrow_mut();
+        for (i, (path, mtime)) in peek.pictures.iter().enumerate() {
+            let r = egui::Rect::from_min_size(area.min + egui::vec2((i % COLS) as f32 * (cell + gap), (i / COLS) as f32 * (cell + gap)), egui::vec2(cell, cell));
+            ui.painter().rect_filled(r, 3.0, view.theme.text.gamma_multiply(0.06));
+            let key = crate::thumbs::Thumbs::key(path, *mtime);
+            thumbs.request(&key, path);
+            if let Some(crate::thumbs::Slot::Ready(tex, born)) = thumbs.get(&key) {
+                // Square tiles, each picture cut to fill its own from the middle.
+                let sz = tex.size_vec2();
+                let uv = if sz.x > sz.y {
+                    let cut = (1.0 - sz.y / sz.x) / 2.0;
+                    egui::Rect::from_min_max(egui::pos2(cut, 0.0), egui::pos2(1.0 - cut, 1.0))
+                } else {
+                    let cut = (1.0 - sz.x / sz.y.max(1.0)) / 2.0;
+                    egui::Rect::from_min_max(egui::pos2(0.0, cut), egui::pos2(1.0, 1.0 - cut))
+                };
+                let fade = thumb_fade(ui.ctx(), *born, view.settings.animations);
+                ui.painter().image(tex.id(), r, uv, egui::Color32::WHITE.gamma_multiply(fade));
+            }
+        }
+    }
+    if !peek.first.is_empty() {
+        ui.add_space(6.0);
+        let ppp = ui.ctx().pixels_per_point();
+        let icon = 16.0;
+        for item in &peek.first {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(icon, icon), egui::Sense::hover());
+                if let Some(tex) = icons.get_for_entry(ui.ctx(), &item.path, item.is_dir, icon, ppp, view.theme.icon_tint) {
+                    ui.painter().image(tex, r, whole, egui::Color32::WHITE);
+                }
+                ui.add(egui::Label::new(&item.name).truncate());
+            });
+        }
+        let more = peek.folders + peek.files - peek.first.len();
+        if more > 0 {
+            ui.weak(format!("and {more} more"));
+        }
+    }
+}
+
 /// What a preview shows, for `draw_shown`: the file's own, or the one held before it.
 struct Drawn<'a> {
     shown: &'a crate::preview::Shown,
     texture_size: Option<(u32, u32)>,
     is_hdr: bool,
     primaries: vanta_hdr::Primaries,
+}
+
+thread_local! {
+    /// The file in the preview when it was found by searching its contents, and the line found:
+    /// the text preview shows that line marked, scrolled to once.
+    static PREVIEW_HIT: std::cell::RefCell<Option<(PathBuf, u32)>> = const { std::cell::RefCell::new(None) };
+    /// The hit last scrolled to, so the preview is scrolled to it once and then left to the user.
+    static HIT_SCROLLED: std::cell::RefCell<Option<(PathBuf, u32)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Draws a preview at `opacity` in `rect`. An image on the GPU is only framed here; where it
@@ -5036,16 +5905,19 @@ fn draw_shown(ui: &mut egui::Ui, view: &View, rect: egui::Rect, d: &Drawn, opaci
         Shown::Hdr => {
             if let Some((iw, ih)) = d.texture_size {
                 let fitted = crate::preview::fit(rect, iw, ih);
-                place = Some(HdrPlace { rect: fitted, opacity, primaries: d.primaries });
+                let as_sdr = view.preview.show_sdr.get();
+                place = Some(HdrPlace { rect: fitted, opacity, primaries: d.primaries, hdr: d.is_hdr, as_sdr });
                 frame(ui, fitted);
                 if d.is_hdr {
-                    ui.painter().text(
-                        egui::pos2(fitted.max.x - 4.0, fitted.min.y + 2.0),
-                        egui::Align2::RIGHT_TOP,
-                        "HDR",
-                        egui::FontId::proportional(10.0),
-                        view.theme.accent_text,
-                    );
+                    // What is on screen: the HDR picture, or the tone mapped one an SDR screen
+                    // gets, asked for with H or because this screen is SDR.
+                    let hdr_screen = ui.ctx().data(|m| m.get_temp::<bool>(egui::Id::new(HDR_SCREEN))).unwrap_or(false);
+                    let (mark, color) = if as_sdr || !hdr_screen {
+                        ("SDR (tone mapped)", view.theme.text.gamma_multiply(0.7))
+                    } else {
+                        ("HDR", view.theme.accent_text)
+                    };
+                    ui.painter().text(egui::pos2(fitted.max.x - 4.0, fitted.min.y + 2.0), egui::Align2::RIGHT_TOP, mark, egui::FontId::proportional(10.0), color);
                 }
             }
         }
@@ -5067,10 +5939,27 @@ fn draw_shown(ui: &mut egui::Ui, view: &View, rect: egui::Rect, d: &Drawn, opaci
                 if live {
                     take_preview_scroll(ui);
                 }
-                ui.horizontal_top(|ui| {
+                let text = ui.horizontal_top(|ui| {
                     line_numbers(ui, &job.text, view.theme);
-                    ui.label(egui::text::LayoutJob::clone(job));
+                    ui.label(egui::text::LayoutJob::clone(job))
                 });
+                // The line a content search found, marked across the preview and scrolled to.
+                let hit = PREVIEW_HIT.with(|h| h.borrow().clone()).filter(|(p, _)| live && matches!(&view.preview.state, crate::preview::PreviewState::Ready(shown, ..) if shown == p));
+                if let Some((path, line)) = hit {
+                    let lines = job.text.lines().count().max(1);
+                    if (line as usize) <= lines {
+                        let body = text.inner.rect;
+                        let h = body.height() / lines as f32;
+                        let y = body.min.y + h * (line - 1) as f32;
+                        let band = egui::Rect::from_min_max(egui::pos2(text.response.rect.min.x, y), egui::pos2(text.response.rect.max.x.max(ui.max_rect().max.x), y + h));
+                        ui.painter().rect_filled(band, 2.0, view.theme.accent.gamma_multiply(0.22));
+                        let first = HIT_SCROLLED.with(|s| s.borrow().as_ref() != Some(&(path.clone(), line)));
+                        if first {
+                            ui.scroll_to_rect(band, Some(egui::Align::Center));
+                            HIT_SCROLLED.with(|s| *s.borrow_mut() = Some((path, line)));
+                        }
+                    }
+                }
             });
         }
         Shown::Rich(rich) => {
@@ -5176,8 +6065,22 @@ fn image_area(ui: &mut egui::Ui, view: &View, path: &std::path::Path) {
                 if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                     ui.weak(ext.to_uppercase());
                 }
-                if let Some((w, h)) = view.preview.texture_size {
+                // The file's own size, from its header: the preview is decoded at most 2048 px
+                // on its long side, so the texture's size would make a 4K picture look small.
+                let stamp = crate::probe::stamp(std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                let real = match crate::probe::get(p, crate::probe::Kind::Media, stamp) {
+                    Some(crate::probe::Value::Media(Some(size), _)) => Some(size),
+                    _ => None,
+                };
+                if let Some((w, h)) = real.or(view.preview.texture_size) {
                     ui.weak(format!("• {}x{} px", w, h));
+                }
+                // The picture's or video's color, as the Color column says it.
+                if matches!(view.preview.shown, crate::preview::Shown::Hdr) {
+                    let stamp = crate::probe::stamp(std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                    if let Some(crate::probe::Value::Color(info)) = crate::probe::get(p, crate::probe::Kind::Color, stamp) {
+                        ui.weak(format!("• {}", crate::columns::color_text(&info)));
+                    }
                 }
                 let dark_theme = view.theme.is_dark();
                 let mode = view.settings.dark_pages;
@@ -5201,6 +6104,12 @@ fn image_area(ui: &mut egui::Ui, view: &View, path: &std::path::Path) {
                 crate::preview::Shown::Rich(r) if r.doc.sheets.is_some() => Some(r.clone()),
                 _ => None,
             };
+            // H switches an HDR picture or video between HDR and the SDR an SDR screen would
+            // show, to compare. Only in the preview: in the list, a letter filters.
+            if view.preview_focused && view.preview.is_hdr && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::H)) {
+                view.preview.show_sdr.set(!view.preview.show_sdr.get());
+                ui.ctx().request_repaint();
+            }
             if view.preview_focused {
                 // A PDF's pages are shown one at a time, so Page Up and Down turn them; a video's
                 // hundred "pages" are its seek steps, and stay with Ctrl.
@@ -5316,6 +6225,7 @@ mod tests {
             complete: true,
             columns: vec![Column::Size, Column::Modified, Column::Target],
             icon: 0,
+            tree: None,
             probes: 0,
             at: std::time::Instant::now(),
             name: 200.0,
@@ -5528,5 +6438,63 @@ mod submenu_key_tests {
         let l = super::alternating_row_fill(&light);
         assert!(d.a() > 0 && d.a() < hover_alpha);
         assert!(l.a() > 0 && l.a() < hover_alpha);
+    }
+
+    #[test]
+    fn patterns_match_names_as_a_shell_would_but_ignore_case() {
+        use super::glob_match;
+        assert!(glob_match("*.jpg", "Photo.JPG"));
+        assert!(!glob_match("*.jpg", "photo.jpeg"));
+        assert!(glob_match("IMG_2026*", "img_20260101.heic"));
+        assert!(!glob_match("IMG_2026*", "old IMG_2026.heic"));
+        assert!(glob_match("a?c", "abc") && !glob_match("a?c", "abbc"));
+        assert!(glob_match("*a*b*", "xxaYYbzz"));
+        // Without a wildcard, the names containing it.
+        assert!(glob_match("report", "Q3 Report.pdf"));
+        assert!(glob_match("*", ""));
+    }
+
+    #[test]
+    fn marking_by_pattern_type_and_inverting() {
+        let mut tab = crate::panes::Tab::new(std::path::PathBuf::from("/tmp"));
+        let entry = |name: &str, is_dir: bool| crate::model::Entry {
+            name: name.into(),
+            path: std::path::PathBuf::from("/tmp").join(name),
+            is_dir,
+            is_symlink: false,
+            hidden: false,
+            size: 0,
+            modified: None,
+            meta: Default::default(),
+        };
+        tab.listing.entries = vec![entry("Pics", true), entry("Docs", true), entry("a.jpg", false), entry("b.JPG", false), entry("c.png", false), entry("notes", false)];
+        // The filter hides "c.png", so nothing below may mark it.
+        let visible = vec![0, 1, 2, 3, 5];
+        let sorted = |tab: &crate::panes::Tab| {
+            let mut v: Vec<String> = tab.selection.iter().cloned().collect();
+            v.sort();
+            v
+        };
+
+        assert_eq!(super::select_where(&mut tab, &visible, |e| super::glob_match("*.jpg", &e.name)), 2);
+        assert_eq!(sorted(&tab), ["a.jpg", "b.JPG"]);
+        assert_eq!(tab.select_anchor.as_deref(), Some("a.jpg"));
+
+        assert_eq!(super::invert_selection(&mut tab, &visible), 3);
+        assert_eq!(sorted(&tab), ["Docs", "Pics", "notes"]);
+
+        // The same type as the one at the cursor: a folder means the folders.
+        tab.focus_cursor = Some("Pics".into());
+        assert_eq!(super::select_same_type(&mut tab, &visible), 2);
+        assert_eq!(sorted(&tab), ["Docs", "Pics"]);
+        // An extension, whatever its case.
+        tab.selection = ["b.JPG".to_string()].into();
+        tab.select_anchor = Some("b.JPG".into());
+        assert_eq!(super::select_same_type(&mut tab, &visible), 2);
+        assert_eq!(sorted(&tab), ["a.jpg", "b.JPG"]);
+        // Nothing at the cursor: nothing to go by.
+        tab.selection.clear();
+        tab.select_anchor = None;
+        assert_eq!(super::select_same_type(&mut tab, &visible), 0);
     }
 }

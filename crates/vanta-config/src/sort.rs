@@ -2,7 +2,7 @@
 //!
 //! Case-insensitive, with digit runs compared as numbers. Files named for where they should land in
 //! that listing (numbered wallpapers, say) would be reordered by a plain byte sort, which puts
-//! every capitalised name before every lowercase one, and the wallpaper daemon and the selector would disagree about which
+//! every capitalized name before every lowercase one, and the wallpaper daemon and the selector would disagree about which
 //! one comes first.
 
 use std::cmp::Ordering;

@@ -3,6 +3,7 @@
 //! A folder that changes afterwards is read again on its own (`Scan::refresh`), and a folder
 //! walked before is taken over rather than walked again (`Scan::start`'s `known`).
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,12 +64,67 @@ pub struct Tree {
     /// The filesystem it is on: folders on another (a drive mounted inside, the cloud) are left
     /// out.
     pub(crate) dev: u64,
+    /// Every file with more than one name that has been counted, and where: the folder it was
+    /// counted in, under which name and for how many bytes. Kept with the tree rather than with
+    /// one walk, so a walk taken over from another, or a folder read again, still counts each
+    /// such file once.
+    pub(crate) links: HashMap<Inode, (u32, Box<OsStr>, u64)>,
 }
+
+/// A file as the filesystem knows it: device and inode.
+pub(crate) type Inode = (u64, u64);
+
+/// A file read from a folder: its name, the bytes it takes, and its inode when it has more than
+/// one name.
+type File = (OsString, u64, Option<Inode>);
 
 impl Tree {
     fn new(root: PathBuf) -> Self {
         let name = root.file_name().unwrap_or(root.as_os_str()).into();
-        Self { root, dirs: vec![Dir::new(name, None, 0)], done: false, dev: 0 }
+        Self { root, dirs: vec![Dir::new(name, None, 0)], done: false, dev: 0, links: HashMap::new() }
+    }
+
+    /// Of the files just read in folder `d`, the ones to count there: a file with several names
+    /// counts in the first folder it is found in and nowhere else.
+    fn claim(&mut self, d: u32, files: Vec<File>) -> Vec<(OsString, u64)> {
+        let mut out = Vec::with_capacity(files.len());
+        for (name, bytes, inode) in files {
+            if let Some(key) = inode {
+                if self.links.contains_key(&key) {
+                    continue;
+                }
+                self.links.insert(key, (d, name.clone().into_boxed_os_str(), bytes));
+            }
+            out.push((name, bytes));
+        }
+        out
+    }
+
+    /// Takes one of folder `d`'s own files out of the count, by name and size.
+    fn drop_file(&mut self, d: u32, name: &OsStr, bytes: u64) {
+        let dir = &mut self.dirs[d as usize];
+        if let Some(i) = dir.big.iter().position(|b| &*b.0 == name) {
+            dir.big.remove(i);
+        } else if dir.rest_files > 0 {
+            dir.rest = dir.rest.saturating_sub(bytes);
+            dir.rest_files -= 1;
+        } else {
+            return;
+        }
+        self.shrink(d, bytes, 1);
+    }
+
+    /// Whether folder `d` is `top` or under it.
+    fn under(&self, mut d: u32, top: u32) -> bool {
+        loop {
+            if d == top {
+                return true;
+            }
+            match self.dirs[d as usize].parent {
+                Some(p) => d = p,
+                None => return false,
+            }
+        }
     }
 
     /// The folder at `path`, when it is in the tree (found so far, and not taken out).
@@ -126,6 +182,10 @@ impl Tree {
 
     /// Takes subfolder `c` out from under `d`, and its bytes off every folder above it.
     fn cut(&mut self, d: u32, c: u32) {
+        let under: Vec<Inode> = self.links.iter().filter(|(_, v)| self.under(v.0, c)).map(|(k, _)| *k).collect();
+        for k in under {
+            self.links.remove(&k);
+        }
         let (size, files) = (self.dirs[c as usize].size, self.dirs[c as usize].files);
         self.dirs[c as usize].gone = true;
         self.dirs[d as usize].dirs.retain(|&x| x != c);
@@ -133,8 +193,17 @@ impl Tree {
     }
 
     /// Puts `sub`, a walk of one of `d`'s subfolders, under `d`.
-    fn graft(&mut self, d: u32, sub: Tree) {
+    fn graft(&mut self, d: u32, mut sub: Tree) {
+        // A file the tree has counted already is taken out of the walk being put in, where it
+        // was counted a second time; the others are the tree's to remember from now on.
+        let twice: Vec<(u32, Box<OsStr>, u64)> = sub.links.iter().filter(|(k, _)| self.links.contains_key(k)).map(|(_, v)| v.clone()).collect();
+        for (at, name, bytes) in twice {
+            sub.drop_file(at, &name, bytes);
+        }
         let offset = self.dirs.len() as u32;
+        for (k, (at, name, bytes)) in std::mem::take(&mut sub.links) {
+            self.links.entry(k).or_insert((at + offset, name, bytes));
+        }
         let (size, files) = (sub.dirs[0].size, sub.dirs[0].files);
         for (i, mut dir) in sub.dirs.into_iter().enumerate() {
             dir.parent = if i == 0 { Some(d) } else { dir.parent.map(|p| p + offset) };
@@ -154,7 +223,8 @@ impl Tree {
         let Some(d) = self.find(&level.path) else { return };
         let (bytes, count) = self.dirs[d as usize].own_files();
         self.shrink(d, bytes, count);
-        let files = level.files;
+        self.links.retain(|_, v| v.0 != d);
+        let files = self.claim(d, level.files);
         let (bytes, count) = (files.iter().map(|f| f.1).sum(), files.len() as u64);
         self.dirs[d as usize].set_files(files);
         self.grow(d, bytes, count);
@@ -174,7 +244,7 @@ impl Tree {
 /// not in the tree walked.
 struct Level {
     path: PathBuf,
-    files: Vec<(OsString, u64)>,
+    files: Vec<File>,
     dirs: Vec<(OsString, Option<Tree>)>,
 }
 
@@ -220,7 +290,7 @@ impl Scan {
                 let Some(d) = t.find(&folder) else { return };
                 (t.dev, t.dirs[d as usize].dirs.iter().map(|&c| t.dirs[c as usize].name.to_os_string()).collect::<Vec<_>>())
             };
-            let Some((dirs, files)) = read_level(&folder, dev, &mut Default::default()) else { return };
+            let Some((dirs, files)) = read_level(&folder, dev) else { return };
             let dirs = dirs
                 .into_iter()
                 .map(|(name, _)| {
@@ -247,9 +317,9 @@ impl Drop for Scan {
 
 /// Folder `path`'s subfolders on filesystem `dev` and its files, biggest first, each with the
 /// bytes it takes on the disk. Links are counted as themselves and never followed; a file with
-/// several hard links counts once, `linked` remembering the ones seen.
+/// several hard links comes with its inode, so the tree can count it once (`Tree::claim`).
 #[allow(clippy::type_complexity)]
-fn read_level(path: &Path, dev: u64, linked: &mut std::collections::HashSet<(u64, u64)>) -> Option<(Vec<(OsString, u64)>, Vec<(OsString, u64)>)> {
+fn read_level(path: &Path, dev: u64) -> Option<(Vec<(OsString, u64)>, Vec<File>)> {
     use std::os::unix::fs::MetadataExt;
     let rd = std::fs::read_dir(path).ok()?;
     let mut subdirs = Vec::new();
@@ -263,10 +333,8 @@ fn read_level(path: &Path, dev: u64, linked: &mut std::collections::HashSet<(u64
                 subdirs.push((entry.file_name(), m.blocks() * 512));
             }
         } else {
-            if m.nlink() > 1 && !linked.insert((m.dev(), m.ino())) {
-                continue;
-            }
-            files.push((entry.file_name(), m.blocks() * 512));
+            let inode = (m.nlink() > 1).then(|| (m.dev(), m.ino()));
+            files.push((entry.file_name(), m.blocks() * 512, inode));
         }
     }
     files.sort_unstable_by_key(|f| std::cmp::Reverse(f.1));
@@ -287,13 +355,12 @@ fn walk(root: PathBuf, tree: &Mutex<Tree>, cancel: &AtomicBool, known: &[Arc<Mut
         t.dev = dev;
         t.grow(0, meta.blocks() * 512, 0);
     }
-    let mut linked = std::collections::HashSet::new();
     let mut stack = vec![(0u32, root)];
     while let Some((d, path)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let Some((subdirs, files)) = read_level(&path, dev, &mut linked) else { continue };
+        let Some((subdirs, files)) = read_level(&path, dev) else { continue };
         // Subfolders walked before, finished, and on this filesystem: taken over as they are.
         let copies: Vec<Option<Tree>> = subdirs
             .iter()
@@ -305,9 +372,10 @@ fn walk(root: PathBuf, tree: &Mutex<Tree>, cancel: &AtomicBool, known: &[Arc<Mut
                 })
             })
             .collect();
+        let mut t = lock(tree);
+        let files = t.claim(d, files);
         let bytes: u64 = files.iter().map(|f| f.1).sum::<u64>();
         let count = files.len() as u64;
-        let mut t = lock(tree);
         t.dirs[d as usize].set_files(files);
         for ((name, own), copy) in subdirs.into_iter().zip(copies) {
             match copy {
@@ -416,7 +484,6 @@ mod tests {
         }
         let t = lock(&scan.tree);
         // Walked from above with "new" walked before, it is taken over and adds up the same.
-        // (A file with a second name across that line would count twice: rare, and left be.)
         let again = scanned(&tmp, &[Arc::new(Mutex::new(scanned(&tmp.join("new"), &[])))]);
         assert_eq!(again.dirs[0].size, wanted.dirs[0].size);
         assert!(again.find(&tmp.join("new/deeper")).is_some());
@@ -424,6 +491,36 @@ mod tests {
         assert!(t.find(&tmp.join("new/deeper")).is_some());
         assert_eq!(t.dirs[0].size, wanted.dirs[0].size);
         assert_eq!(t.dirs[0].files, wanted.dirs[0].files);
+        drop(t);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_hard_link_across_a_walk_taken_over_counts_once() {
+        let tmp = fresh("links");
+        std::fs::create_dir_all(tmp.join("inner")).unwrap();
+        write(&tmp.join("inner/f"), 200_000);
+        std::fs::hard_link(tmp.join("inner/f"), tmp.join("outside")).unwrap();
+        let wanted = scanned(&tmp, &[]);
+        // "inner" walked before and taken over: its copy of the file must not count again.
+        let again = scanned(&tmp, &[Arc::new(Mutex::new(scanned(&tmp.join("inner"), &[])))]);
+        assert_eq!(again.dirs[0].size, wanted.dirs[0].size);
+        assert_eq!(again.dirs[0].files, wanted.dirs[0].files);
+        assert_eq!(again.dirs[0].files, 1);
+
+        // The folder read again keeps counting it once too.
+        let scan = Scan { root: tmp.clone(), tree: Arc::new(Mutex::new(again)), cancel: Arc::new(AtomicBool::new(false)) };
+        write(&tmp.join("new"), 4_000);
+        scan.refresh(tmp.clone());
+        for _ in 0..100 {
+            if lock(&scan.tree).dirs[0].files == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let t = lock(&scan.tree);
+        assert_eq!(t.dirs[0].files, 2);
+        assert_eq!(t.dirs[0].size, scanned(&tmp, &[]).dirs[0].size);
         drop(t);
         std::fs::remove_dir_all(&tmp).unwrap();
     }

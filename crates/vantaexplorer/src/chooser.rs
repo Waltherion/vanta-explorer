@@ -80,6 +80,8 @@ pub struct Prefs {
     pub preview_w: f32,
     pub sidebar_width: f32,
     pub zoom: f32,
+    /// The list was a tree (Ctrl+3).
+    pub tree: bool,
     pub show_hidden: bool,
     /// The folder each program last chose from.
     pub folders: HashMap<String, PathBuf>,
@@ -96,6 +98,7 @@ impl Default for Prefs {
             preview_w: crate::panes::DEFAULT_PREVIEW_W,
             sidebar_width: crate::panes::DEFAULT_SIDEBAR_W,
             zoom: crate::panes::DEFAULT_ZOOM,
+            tree: false,
             show_hidden: false,
             folders: HashMap::new(),
             last: None,

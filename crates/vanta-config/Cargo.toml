@@ -9,3 +9,4 @@ description = "JSONC config loading, theme colour files, XDG paths and hyprctl q
 anyhow = "1"
 json5 = "1"
 serde_json = "1"
+libc = "0.2"

@@ -1,11 +1,13 @@
-//! Config loading, theme colours, XDG paths and hyprctl queries shared by the vanta apps.
+//! Config loading, theme colors, XDG paths and hyprctl queries shared by the vanta apps.
 
 /// JSONC (`//` and `/* */` comments, trailing commas) parsed through json5, which accepts a
 /// superset of that. Returns a `serde_json::Value` so callers can pick fields with defaults.
 pub mod ctl;
 pub mod dispatch;
 pub mod layers;
+pub mod logfile;
 pub mod palette;
+pub mod edit;
 pub mod sort;
 pub mod theme;
 pub mod watch;
@@ -136,16 +138,177 @@ impl ValueExt for serde_json::Value {
         self.get(name).unwrap_or(&NULL)
     }
     fn f32_or(&self, key: &str, default: f32) -> f32 {
-        self.get(key).and_then(|v| v.as_f64()).map_or(default, |v| v as f32)
+        let got = self.get(key).and_then(|v| v.as_f64());
+        check::note(self, key, got.is_some(), "a number");
+        got.map_or(default, |v| v as f32)
     }
     fn i32_or(&self, key: &str, default: i32) -> i32 {
-        self.get(key).and_then(|v| v.as_i64()).map_or(default, |v| v as i32)
+        let got = self.get(key).and_then(|v| v.as_i64());
+        check::note(self, key, got.is_some(), "a whole number");
+        got.map_or(default, |v| v as i32)
     }
     fn bool_or(&self, key: &str, default: bool) -> bool {
-        self.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+        let got = self.get(key).and_then(|v| v.as_bool());
+        check::note(self, key, got.is_some(), "true or false");
+        got.unwrap_or(default)
     }
     fn str_or(&self, key: &str, default: &str) -> String {
-        self.get(key).and_then(|v| v.as_str()).unwrap_or(default).to_string()
+        let got = self.get(key).and_then(|v| v.as_str());
+        check::note(self, key, got.is_some(), "text in quotes");
+        got.unwrap_or(default).to_string()
+    }
+}
+
+/// Settings of the wrong type, written down while an app reads its config: `"hdr": "2"` is
+/// text where a number belongs, and reads as if it were not there, so the default is used
+/// without a word. An app that wants to say so reads its config inside [`check::record`]; every
+/// other read is untouched.
+pub mod check {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The config being read, and what was found wrong in it.
+        static RECORDING: RefCell<Option<(*const serde_json::Value, Vec<String>)>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `read` on `root` and returns what it gives, with a line for every setting in `root`
+    /// it found of the wrong type ("visualizer.hdr should be a number, not \"2\"").
+    pub fn record<R>(root: &serde_json::Value, read: impl FnOnce() -> R) -> (R, Vec<String>) {
+        let before = RECORDING.with(|r| r.borrow_mut().replace((root as *const _, Vec::new())));
+        let out = read();
+        let found = RECORDING.with(|r| std::mem::replace(&mut *r.borrow_mut(), before)).map(|(_, f)| f).unwrap_or_default();
+        (out, found)
+    }
+
+    /// A read of `key` in `object`: when it is there, not null, and was not what was wanted.
+    pub(crate) fn note(object: &serde_json::Value, key: &str, fitted: bool, want: &str) {
+        if fitted {
+            return;
+        }
+        let Some(found) = object.get(key).filter(|v| !v.is_null()) else { return };
+        RECORDING.with(|r| {
+            let mut r = r.borrow_mut();
+            let Some((root, lines)) = r.as_mut() else { return };
+            // SAFETY: `root` is the value `record` was handed, borrowed for the whole of its call,
+            // and this is only reached from inside that call, on the same thread.
+            let root = unsafe { &**root };
+            let Some(mut path) = path_to(root, object) else { return };
+            path.push(key.to_string());
+            let line = format!("{} should be {want}, not {}", path.join("."), shown(found));
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        });
+    }
+
+    /// A setting that is one of a few words: when `key` in `object` is text and none of
+    /// `allowed` (any case), it is written down with the words it may be.
+    pub fn choice(object: &serde_json::Value, key: &str, allowed: &[&str]) {
+        let Some(text) = object.get(key).and_then(|v| v.as_str()) else { return };
+        if allowed.iter().any(|a| a.eq_ignore_ascii_case(text.trim())) {
+            return;
+        }
+        let words: Vec<String> = allowed.iter().map(|a| format!("\"{a}\"")).collect();
+        let want = match words.as_slice() {
+            [] => return,
+            [one] => one.clone(),
+            [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+        };
+        note(object, key, false, &want);
+    }
+
+    /// A setting that is there but not `want`, written down as such, for a check of its own.
+    pub fn wrong(object: &serde_json::Value, key: &str, want: &str) {
+        note(object, key, false, want);
+    }
+
+    /// A line for a setting found where none is read, written down while recording. `path` is
+    /// where it is, `nearest` a known name it may have been meant as.
+    pub fn unknown(path: &str, nearest: Option<&str>) {
+        RECORDING.with(|r| {
+            if let Some((_, lines)) = r.borrow_mut().as_mut() {
+                let line = match nearest {
+                    Some(n) => format!("{path} is not a setting (did you mean \"{n}\"?)"),
+                    None => format!("{path} is not a setting"),
+                };
+                if !lines.contains(&line) {
+                    lines.push(line);
+                }
+            }
+        });
+    }
+
+    /// The keys that lead from `root` to `target`, found by where it lies in memory: every
+    /// value read is borrowed from `root`.
+    fn path_to(root: &serde_json::Value, target: &serde_json::Value) -> Option<Vec<String>> {
+        if std::ptr::eq(root, target) {
+            return Some(Vec::new());
+        }
+        match root {
+            serde_json::Value::Object(map) => map.iter().find_map(|(k, v)| {
+                let mut p = path_to(v, target)?;
+                p.insert(0, k.clone());
+                Some(p)
+            }),
+            serde_json::Value::Array(items) => items.iter().enumerate().find_map(|(i, v)| {
+                let mut p = path_to(v, target)?;
+                p.insert(0, i.to_string());
+                Some(p)
+            }),
+            _ => None,
+        }
+    }
+
+    fn shown(v: &serde_json::Value) -> String {
+        let s = v.to_string();
+        if s.chars().count() > 40 { format!("{}...", s.chars().take(40).collect::<String>()) } else { s }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use crate::ValueExt;
+
+        #[test]
+        fn a_setting_of_the_wrong_type_is_written_down_with_its_path() {
+            let v = serde_json::json!({ "visualizer": { "hdr": "2", "fill": 0.5, "on": null }, "animation": "false", "list": [{ "size": true }] });
+            let ((), found) = super::record(&v, || {
+                let viz = v.section("visualizer");
+                assert_eq!(viz.f32_or("hdr", 1.0), 1.0, "the default, as before");
+                assert_eq!(viz.f32_or("fill", 0.0), 0.5);
+                assert!(viz.bool_or("on", true), "null is as good as not there");
+                assert!(viz.bool_or("missing", true));
+                assert!(v.bool_or("animation", true));
+                v["list"][0].f32_or("size", 1.0);
+                v.section("visualizer").f32_or("hdr", 1.0);
+            });
+            assert_eq!(
+                found,
+                [
+                    "visualizer.hdr should be a number, not \"2\"",
+                    "animation should be true or false, not \"false\"",
+                    "list.0.size should be a number, not true",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_word_that_is_not_one_of_the_choices_is_written_down() {
+            let v = serde_json::json!({ "bloom": { "mode": "blurr", "target": "ALL" } });
+            let ((), found) = super::record(&v, || {
+                super::choice(v.section("bloom"), "mode", &["glow", "blur"]);
+                super::choice(v.section("bloom"), "target", &["visualizer", "all"]);
+                super::choice(v.section("bloom"), "missing", &["a"]);
+            });
+            assert_eq!(found, ["bloom.mode should be \"glow\" or \"blur\", not \"blurr\""]);
+        }
+
+        #[test]
+        fn nothing_is_written_down_outside_a_recording() {
+            let v = serde_json::json!({ "hdr": "2" });
+            assert_eq!(v.f32_or("hdr", 1.0), 1.0);
+            let ((), found) = super::record(&serde_json::json!({}), || ());
+            assert!(found.is_empty());
+        }
     }
 }
 
@@ -171,6 +334,14 @@ pub mod paths {
         std::env::var("XDG_STATE_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| home().join(".local/state"))
+    }
+    /// `$XDG_CACHE_HOME`, or `~/.cache`: what can be made again, such as thumbnails.
+    pub fn cache_home() -> PathBuf {
+        std::env::var("XDG_CACHE_HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".cache"))
     }
     pub fn runtime_dir() -> PathBuf {
         std::env::var("XDG_RUNTIME_DIR")
@@ -215,16 +386,21 @@ pub mod paths {
         out
     }
     /// Where the wallpapers are when neither a setting nor a theme says: the ones a user put in
-    /// their own data folder, else the ones the package installs, else the usual place for
-    /// pictures. The first of these that exists wins.
+    /// their own data folder, else Vanta's own theme's as installed (or the folder older packages
+    /// put them in), else the usual place for pictures. The first of these that exists wins.
     pub fn default_wallpapers() -> String {
-        let candidates = [data_home().join("vanta/wallpapers"), PathBuf::from("/usr/share/vanta/wallpapers"), home().join("Pictures/wallpapers")];
-        let pick = candidates.iter().find(|p| p.is_dir()).unwrap_or(&candidates[2]);
+        let candidates = [
+            data_home().join("vanta/wallpapers"),
+            PathBuf::from("/usr/share/vanta/themes/vanta/wallpapers"),
+            PathBuf::from("/usr/share/vanta/wallpapers"),
+            home().join("Pictures/wallpapers"),
+        ];
+        let pick = candidates.iter().find(|p| p.is_dir()).unwrap_or(&candidates[3]);
         pick.display().to_string()
     }
 }
 
-/// 8-bit RGBA colour as written in the config/theme files.
+/// 8-bit RGBA color as written in the config/theme files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Color {
     pub r: u8,
@@ -294,18 +470,30 @@ pub mod hypr {
     /// compositor must not stall a lock screen); failure means "everything SDR, scale 1", always
     /// safe.
     pub fn monitors() -> HashMap<String, Monitor> {
+        if !present() {
+            return HashMap::new();
+        }
+        request("j/monitors", Duration::from_secs(2))
+            .or_else(|| run_bounded(&["monitors", "-j"], Duration::from_secs(2)))
+            .map(|stdout| parse_monitors(&stdout))
+            .unwrap_or_default()
+    }
+
+    /// `hyprctl monitors -j`'s answer, read. Sizes come out in logical pixels, already divided by
+    /// the scale: whoever uses them must not divide again.
+    fn parse_monitors(stdout: &[u8]) -> HashMap<String, Monitor> {
         let mut map = HashMap::new();
-        let Some(stdout) = request("j/monitors", Duration::from_secs(2)).or_else(|| run_bounded(&["monitors", "-j"], Duration::from_secs(2))) else {
-            return map;
-        };
-        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&stdout) else { return map };
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(stdout) else { return map };
         for m in json.as_array().into_iter().flatten() {
             let name = m.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
             let hdr = m.get("colorManagementPreset").and_then(|v| v.as_str()).is_some_and(|p| p.starts_with("hdr"));
             let scale = m.get("scale").and_then(|v| v.as_f64()).filter(|s| *s > 0.0).unwrap_or(1.0);
             let num = |k: &str| m.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            // Hyprland reports position in logical pixels but size in physical ones.
+            // Hyprland reports position in logical pixels but size in physical ones, and the size
+            // as the panel is built: a screen turned on its side (transform 1, 3, 5 or 7) is as
+            // wide as the panel is tall.
             let (w, h) = (num("width") / scale, num("height") / scale);
+            let (w, h) = if num("transform") as i64 % 2 == 1 { (h, w) } else { (w, h) };
             let or = |k: &str, d: f64| m.get(k).and_then(|v| v.as_f64()).filter(|v| *v > 0.0).unwrap_or(d);
             map.insert(
                 name,
@@ -372,6 +560,27 @@ pub mod hypr {
         use super::*;
 
         #[test]
+        fn a_monitor_s_size_comes_out_in_logical_pixels() {
+            let json = br#"[{"name": "DP-1", "width": 2240, "height": 1400, "scale": 1.4583, "x": 0, "y": 0},
+                             {"name": "DP-2", "width": 1920, "height": 1080, "x": 1536, "y": 0}]"#;
+            let mons = parse_monitors(json);
+            let m = mons["DP-1"];
+            assert!((m.w - 2240.0 / 1.4583).abs() < 1e-6 && (m.h - 1400.0 / 1.4583).abs() < 1e-6, "{m:?}");
+            assert_eq!(m.scale, 1.4583);
+            let m = mons["DP-2"];
+            assert_eq!((m.w, m.h, m.scale), (1920.0, 1080.0, 1.0), "no scale is scale 1");
+        }
+
+        #[test]
+        fn a_screen_on_its_side_is_as_wide_as_its_panel_is_tall() {
+            let json = br#"[{"name": "DP-1", "width": 2560, "height": 1440, "transform": 1},
+                             {"name": "DP-2", "width": 2560, "height": 1440, "transform": 2}]"#;
+            let mons = parse_monitors(json);
+            assert_eq!((mons["DP-1"].w, mons["DP-1"].h), (1440.0, 2560.0), "turned a quarter");
+            assert_eq!((mons["DP-2"].w, mons["DP-2"].h), (2560.0, 1440.0), "upside down is as wide as before");
+        }
+
+        #[test]
         fn sdr_white_follows_the_desktop_unless_told_a_level() {
             let m = Monitor { hdr: true, sdr_brightness: 5.0, sdr_saturation: 1.35, sdr_max_luminance: 80.0, scale: 1.25, x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
             assert_eq!(SdrWhite::Desktop.levels(Some(&m)), (5.0, 1.35), "400 nits, as Hyprland puts SDR");
@@ -380,6 +589,12 @@ pub mod hypr {
             assert_eq!(SdrWhite::parse(Some(&serde_json::json!("desktop"))), SdrWhite::Desktop);
             assert_eq!(SdrWhite::parse(None), SdrWhite::Desktop);
         }
+    }
+
+    /// Whether this runs under Hyprland at all. Without it there is no one to ask, and asking
+    /// again every second or two would only cost a process each time.
+    pub fn present() -> bool {
+        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty())
     }
 
     /// Hyprland's command socket, where `hyprctl` itself sends its requests.
@@ -508,6 +723,28 @@ pub mod icon_theme {
     /// Common themes, tried in order when nothing names one.
     const COMMON: &[&str] = &["breeze-dark", "breeze", "Papirus-Dark", "Papirus", "Adwaita"];
 
+    /// The desktop's icon theme in the variant that shows on `light` or dark ground: a program
+    /// whose own colors are light while the desktop is dark (or the other way round) would
+    /// otherwise draw white symbols on white. `breeze-dark` becomes `breeze` on light ground and
+    /// `Papirus` becomes `Papirus-Dark` on dark, when that variant is installed; otherwise the
+    /// desktop's own stays.
+    pub fn for_background(light: bool) -> String {
+        variant(&desktop(), light, installed)
+    }
+
+    fn variant(name: &str, light: bool, installed: impl Fn(&str) -> bool) -> String {
+        let lower = name.to_ascii_lowercase();
+        let other = if light {
+            lower.strip_suffix("-dark").map(|_| name[..name.len() - 5].to_string())
+        } else if lower.ends_with("-light") {
+            let base = &name[..name.len() - 6];
+            [format!("{base}-dark"), format!("{base}-Dark"), base.to_string()].into_iter().find(|n| installed(n))
+        } else {
+            [format!("{name}-dark"), format!("{name}-Dark")].into_iter().find(|n| installed(n))
+        };
+        other.filter(|n| installed(n)).unwrap_or_else(|| name.to_string())
+    }
+
     /// GTK 3's setting, GTK 4's, KDE's, then GNOME's through gsettings; else the first common
     /// theme installed; else `hicolor`, which every system has.
     pub fn desktop() -> String {
@@ -554,6 +791,20 @@ pub mod icon_theme {
         roots.extend(dirs.split(':').map(|d| std::path::Path::new(d).join("icons")));
         roots.push("/usr/share/pixmaps".into());
         roots.iter().any(|r| r.join(name).join("index.theme").exists())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_variant_follows_the_ground_when_it_is_there() {
+            let have = |n: &str| ["breeze", "breeze-dark", "Papirus", "Papirus-Dark", "Adwaita"].contains(&n);
+            assert_eq!(super::variant("breeze-dark", true, have), "breeze");
+            assert_eq!(super::variant("breeze", false, have), "breeze-dark");
+            assert_eq!(super::variant("Papirus", false, have), "Papirus-Dark");
+            assert_eq!(super::variant("Papirus-Dark", true, have), "Papirus");
+            assert_eq!(super::variant("breeze", true, have), "breeze", "already right");
+            assert_eq!(super::variant("Adwaita", false, have), "Adwaita", "no dark variant to go to");
+        }
     }
 
     fn data_home() -> std::path::PathBuf {

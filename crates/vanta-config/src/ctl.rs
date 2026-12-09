@@ -110,3 +110,43 @@ pub fn send(name: &str, command: &str) -> Result<String> {
     BufReader::new(stream).read_line(&mut reply)?;
     Ok(reply.trim_end().to_string())
 }
+
+/// `send`, and when nothing answers, starts the daemon first and waits for it: a key bound to
+/// `<app> ctl open` then works after a crash, or when nothing started the daemon at login,
+/// instead of doing nothing at all. The daemon is started in a session of its own, so it is
+/// nobody's child here and outlives this client, with its output in its own log.
+pub fn send_or_start(name: &str, command: &str) -> Result<String> {
+    if let Ok(reply) = send(name, command) {
+        return Ok(reply);
+    }
+    let exe = std::env::current_exe().context("where this program is")?;
+    {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().with_context(|| format!("start {}", exe.display()))?;
+        // Collected on a thread so a daemon that dies at once is not left a zombie meanwhile.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    // A daemon sets up its socket within a few hundred milliseconds; give it up to five seconds
+    // on a slow start (a cold GPU driver) before saying it did not come.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        match send(name, command) {
+            Ok(reply) => return Ok(reply),
+            Err(e) if std::time::Instant::now() >= until => {
+                return Err(e.context(format!("{name} was started but did not answer; its log is {}", crate::logfile::path(name).display())));
+            }
+            Err(_) => {}
+        }
+    }
+}

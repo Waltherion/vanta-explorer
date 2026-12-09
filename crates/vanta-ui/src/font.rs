@@ -97,6 +97,17 @@ pub fn context_with_fonts(family: &str, weight: i32, extras: &[(String, i32)]) -
     (ctx, found)
 }
 
+/// Reads the fonts `context_with_fonts` would want for `extras` into the shared cache, so a
+/// context made with them afterwards finds them read. For a thread of its own: asking fontconfig
+/// and reading the files is what takes the time.
+pub fn warm(extras: &[(String, i32)]) {
+    for (family, weight) in extras {
+        if !family.is_empty() {
+            font(&format!("{family}:weight={}", fc_weight(*weight)), true);
+        }
+    }
+}
+
 /// A font found through fontconfig, read once per process and shared by every context after
 /// that: an app that builds a context per menu or per open would otherwise ask fontconfig and
 /// read the files again each time (six lookups, some 230 ms and 8 MB, per context). `unhinted`

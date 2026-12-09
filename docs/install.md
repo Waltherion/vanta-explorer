@@ -1,24 +1,17 @@
 # Setting the apps up
 
 What to put in a Hyprland config so each app starts, gets its keys and draws where it should.
-Both config languages are shown: `hyprland.conf` first, then the `hyprland.lua` form for anyone
-on the Lua fork. Pick the apps you installed; nothing here depends on the rest of the stack.
+Hyprland reads only `hyprland.lua` since 0.57, so everything here is Lua. Pick the apps you
+installed; nothing here depends on the rest of the stack.
 
-Every app writes its own settings file with a comment on each key the first time it starts, so
-there is nothing to copy before the first run. The files land in `~/.config/vanta/`, and
-[config.md](config.md) is the reference for what is in them.
+Programs that should start once with the session go in the `hyprland.start` handler, not at the
+top of the file: the top runs again on every reload, and a second bar or wallpaper daemon is not
+what anyone wants. The examples use `mainMod`, which most configs set near the top:
 
 ## Vanta Explorer
 
 A normal window. It is meant to float, and it asks for a hair of transparency so Hyprland blurs
 what is behind it:
-
-    windowrule = float, class:(vantaexplorer)
-    windowrule = size 1840 1040, class:(vantaexplorer)
-    windowrule = center, class:(vantaexplorer)
-    windowrule = opacity 0.999, class:(vantaexplorer)
-
-    bind = $mainMod, E, exec, vantaexplorer
 
 ```lua
 hl.window_rule({
@@ -30,9 +23,32 @@ hl.window_rule({
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd("vantaexplorer"))
 ```
 
+`--here` opens the folder the terminal in front is in: Explorer asks Hyprland for the active
+window and takes the folder of the shell running in it (the deepest one, the newest of several, as
+in a terminal with tabs). In front of anything that is not a terminal it opens the home folder.
+A second key for it, beside the one above:
+
+```lua
+hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("vantaexplorer --here"))
+```
+
+A shell inside tmux, or on another machine over ssh, is not under the terminal's own process, so
+there it finds the folder of the shell that tmux or ssh was started from.
+
 The package makes it a handler for folders. To make it the one that opens them:
 
     xdg-mime default vantaexplorer.desktop inode/directory
+
+### Acting as administrator
+
+Open as Administrator needs polkit and a polkit agent running to ask for the password (on
+Hyprland, `hyprpolkitagent` or `polkit-gnome`, started at login). The package installs
+`org.vanta.explorer.policy`, which names Vanta Explorer in the dialog. Built from source and
+installed somewhere other than `/usr/bin`, it still works, with pkexec's own wording; to have the
+name there too, install the policy with your path in it:
+
+    sed "s|/usr/bin/vantaexplorer|$HOME/.local/bin/vantaexplorer|" packaging/org.vanta.explorer.policy \
+      | sudo tee /usr/share/polkit-1/actions/org.vanta.explorer.policy >/dev/null
 
 ### "Show in folder" from other programs
 
@@ -62,10 +78,6 @@ is left is to choose it, in `~/.config/xdg-desktop-portal/portals.conf`:
 and then `systemctl --user restart xdg-desktop-portal`. `gtk` after `vanta` is the fallback, so
 nothing is lost if Vanta Explorer is removed. The chooser is its own kind of window, which a
 rule can float:
-
-    windowrule = float, class:(vantaexplorer-chooser)
-    windowrule = center, class:(vantaexplorer-chooser)
-    windowrule = opacity 0.999, class:(vantaexplorer-chooser)
 
 ```lua
 hl.window_rule({

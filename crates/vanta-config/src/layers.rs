@@ -7,9 +7,9 @@
 //! 2. the active theme's palette and its file for the app (see `crate::theme`), when a theme is
 //!    in use: the theme is where everything starts from, and anything of the user's own wins;
 //! 3. `colors.jsonc`, the palette every app shares: only its shared sections (`color`, `font`,
-//!    `rainbow`, `shape`) are taken, so colours are written once and not once per app (the same
+//!    `rainbow`, `shape`) are taken, so colors are written once and not once per app (the same
 //!    goes for a theme's palette);
-//! 4. `<app>.jsonc`, the app's own look and behaviour;
+//! 4. `<app>.jsonc`, the app's own look and behavior;
 //! 5. `<app>.local.jsonc`, what belongs to the machine rather than the look: commands, screens,
 //!    folders.
 //!
@@ -23,7 +23,7 @@ use serde_json::Value;
 use crate::{paths, theme};
 
 /// The sections of `colors.jsonc` an app takes. Anything else in that file is ignored, so a
-/// palette cannot change an app's behaviour.
+/// palette cannot change an app's behavior.
 pub const SHARED: [&str; 4] = ["color", "font", "rainbow", "shape"];
 
 /// `~/.config/vanta`, or `$VANTA_CONFIG_DIR` (a build under test with a folder of its own).
@@ -157,7 +157,7 @@ pub fn load_files(f: &Files) -> Loaded {
 }
 
 /// Lays `over` onto `base`: objects are merged key by key, anything else is replaced whole (a
-/// list of colour stops is one setting, not a list to append to).
+/// list of color stops is one setting, not a list to append to).
 pub fn merge(base: &mut Value, over: Value) {
     match (base, over) {
         (Value::Object(b), Value::Object(o)) => {

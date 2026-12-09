@@ -2,7 +2,7 @@
 // Composites the egui UI layer onto whatever the HDR content pass already wrote.
 //
 // The UI layer arrives as LINEAR, premultiplied-alpha fp16: egui-ash-renderer is
-// initialised with srgb_framebuffer=true, so its own vertex shader has already done
+// initialized with srgb_framebuffer=true, so its own vertex shader has already done
 // sRGB->linear and its fragment shader passes linear through. That is why there is no
 // srgbToLinear here.
 //
@@ -39,7 +39,7 @@ vec3 applySaturation(vec3 c, float s) {
 void main() {
     vec4 ui = texture(uUi, vUV);
 
-    // Unpremultiply so saturation/encoding operate on the straight colour.
+    // Unpremultiply so saturation/encoding operate on the straight color.
     vec3 straight = ui.a > 0.001 ? ui.rgb / ui.a : vec3(0.0);
     straight = applySaturation(straight, p.uiSat) * p.uiScale;
 

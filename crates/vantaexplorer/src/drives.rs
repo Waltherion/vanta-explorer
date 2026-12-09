@@ -1,8 +1,10 @@
 //! Mounted filesystems: /proc/self/mountinfo + statvfs. Used by the status bar (used/total/%)
-//! and by the sidebar's Mounted disks section.
+//! and by the sidebar's Mounted disks section, which also lists the drives that are not mounted
+//! (from udisks, `mounting::udisks`) and runs the actions on them (`mounting::Jobs`).
 
+use crate::mounting::{self, udisks, Volume};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
 const REFRESH: Duration = Duration::from_secs(5);
@@ -52,10 +54,11 @@ pub struct Mount {
     pub used: u64,
     pub total: u64,
     pub kind: DriveKind,
-    /// Filesystem UUID, the stable key for the per-drive icon override. Mountpoints
-    /// and device names both move; UUIDs do not.
-    #[allow(dead_code)]
+    /// Filesystem UUID, the stable key for the per-drive icon override and for hiding it.
+    /// Mountpoints and device names both move; UUIDs do not.
     pub uuid: Option<String>,
+    /// The partition's UUID, which "Hide" uses for a filesystem without a UUID of its own.
+    pub partuuid: Option<String>,
     /// Safe to offer an eject button. Deliberately STRICTER than `DriveKind::Usb`: that one
     /// is an OR of "under a USB controller" and the sysfs removable flag, so an internal
     /// card reader could trip it. This requires all three of: the device sits under a USB
@@ -63,6 +66,12 @@ pub struct Mount {
     /// A drive somebody wrote into fstab is part of the machine, whatever bus it is on.
     /// A bootable USB stick left in a port is exactly that case, and must never get the button.
     pub ejectable: bool,
+    /// Offered "Unmount": not in /etc/fstab (a drive somebody wrote there is part of the
+    /// machine, mounted at boot, and stays as it is) and not a system path. Whether udisks can
+    /// actually unmount it is asked as the menu is drawn (`Drives::known`).
+    pub unmountable: bool,
+    /// The root filesystem, /home, /usr, /var and their kind: never unmounted, never hidden.
+    pub system: bool,
 }
 
 impl Mount {
@@ -75,6 +84,11 @@ impl Mount {
     }
 
     /// Display name, Dolphin-style: filesystem label when set, otherwise "X GiB Drive (dev)".
+    /// What "Hide" remembers it by: the filesystem's UUID, else the partition's.
+    pub fn keys(&self) -> Vec<String> {
+        self.uuid.iter().chain(self.partuuid.iter()).cloned().collect()
+    }
+
     pub fn display_name(&self) -> String {
         if let Some(l) = &self.label {
             l.clone()
@@ -86,35 +100,53 @@ impl Mount {
 }
 
 /// Refreshes mount info on a background thread: statvfs can block (network/spun-down disks)
-/// and must not sit in the input path.
+/// and must not sit in the input path. The drives that are not mounted come from udisks on
+/// threads of their own (`udisks::watch`), and mounting and unmounting run on another.
 pub struct Drives {
-    /// Result of an eject in flight; None when idle. Also the "one at a time" guard.
-    eject_rx: Option<Receiver<Result<String, String>>>,
     mounts: Vec<Mount>,
     rx: Receiver<Vec<Mount>>,
+    /// Asks the scan thread to look again now rather than at its next turn: after a mount or an
+    /// unmount, so the sidebar shows it at once.
+    rescan: Sender<()>,
+    /// What udisks said last.
+    udisks: udisks::Snapshot,
+    udisks_rx: Receiver<udisks::Snapshot>,
+    jobs: mounting::Jobs,
 }
 
 impl Drives {
     pub fn new() -> Self {
         let (tx, rx) = channel();
+        let (rescan, wake) = channel::<()>();
         std::thread::Builder::new()
             .name("vx-drives".into())
             .spawn(move || loop {
                 if tx.send(scan()).is_err() {
                     return;
                 }
-                std::thread::sleep(REFRESH);
+                match wake.recv_timeout(REFRESH) {
+                    // Several pokes in a row are one look.
+                    Ok(()) => while wake.try_recv().is_ok() {},
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
             })
             .expect("spawn drives thread");
+        let (utx, udisks_rx) = channel();
+        udisks::watch(utx);
         Self {
-            eject_rx: None,
             mounts: Vec::new(),
             rx,
+            rescan,
+            udisks: udisks::Snapshot::default(),
+            udisks_rx,
+            jobs: mounting::Jobs::default(),
         }
     }
 
     /// Non-blocking drain.
-    /// Returns true when the mount list changed, so the caller knows to redraw.
+    /// Returns true when the mount list or the unmounted drives changed, so the caller knows to
+    /// redraw.
     ///
     /// It used to return nothing, and the caller therefore never marked the frame dirty: a
     /// USB stick appearing or being unmounted did not show up until some unrelated input
@@ -123,29 +155,8 @@ impl Drives {
     ///
     /// Compares before storing rather than assuming a message means a change: the scan runs
     /// every couple of seconds and almost always reports exactly what is already on screen.
-    /// Treating each poll as a change would repaint the window twice a second forever.
-    /// Kick off an eject. Ignored while one is already running.
-    pub fn eject(&mut self, device: String) {
-        if self.eject_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = channel();
-        self.eject_rx = Some(rx);
-        std::thread::Builder::new()
-            .name("vx-eject".into())
-            .spawn(move || {
-                let _ = tx.send(run_eject(&device));
-            })
-            .expect("spawn eject thread");
-    }
-
-    /// The finished eject, if one just completed. Clears the in-flight guard.
-    pub fn take_eject_result(&mut self) -> Option<Result<String, String>> {
-        let done = self.eject_rx.as_ref()?.try_recv().ok()?;
-        self.eject_rx = None;
-        Some(done)
-    }
-
+    /// Treating each poll as a change would repaint the window twice a second forever. (The
+    /// udisks thread compares too, before it sends.)
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         while let Ok(v) = self.rx.try_recv() {
@@ -154,7 +165,47 @@ impl Drives {
                 changed = true;
             }
         }
+        while let Ok(u) = self.udisks_rx.try_recv() {
+            if u != self.udisks {
+                self.udisks = u;
+                changed = true;
+            }
+        }
         changed
+    }
+
+    /// Looks at the mounts again now.
+    pub fn rescan(&self) {
+        let _ = self.rescan.send(());
+    }
+
+    /// The drives that are not mounted, as udisks lists them, less any the mount scan already
+    /// shows (the two learn of a mount at different moments, and a drive is never listed twice).
+    pub fn volumes(&self) -> impl Iterator<Item = &Volume> {
+        self.udisks.volumes.iter().filter(|v| !self.mounts.iter().any(|m| v.devices.contains(&m.device)))
+    }
+
+    /// What udisks knows of a mounted device, to unmount or eject it; `None` when udisks does
+    /// not manage it.
+    pub fn known(&self, device: &str) -> Option<&udisks::Known> {
+        self.udisks.known.get(device)
+    }
+
+    /// Starts a mount, unlock or unmount, unless one is running. Returns whether it started.
+    pub fn start(&mut self, job: mounting::Job) -> bool {
+        self.jobs.start(job)
+    }
+
+    /// What the running action is on: a volume's udisks object, or a mounted device.
+    pub fn busy(&self) -> Option<&str> {
+        self.jobs.busy()
+    }
+
+    /// The action that just ended, if one did. A mount or an unmount is looked at again at once.
+    pub fn take_done(&mut self) -> Option<mounting::Done> {
+        let done = self.jobs.poll()?;
+        self.rescan();
+        Some(done)
     }
 
     /// The mount containing `path` (longest mountpoint prefix wins).
@@ -174,6 +225,7 @@ impl Drives {
 fn scan() -> Vec<Mount> {
     let labels = read_by_id("/dev/disk/by-label");
     let uuids = read_by_id("/dev/disk/by-uuid");
+    let partuuids = read_by_id("/dev/disk/by-partuuid");
     let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return Vec::new();
     };
@@ -218,9 +270,17 @@ fn scan() -> Vec<Mount> {
             .iter()
             .find(|(dev, _)| *dev == device)
             .map(|(_, u)| u.clone());
+        let partuuid = partuuids
+            .iter()
+            .find(|(dev, _)| *dev == device)
+            .map(|(_, u)| u.clone());
         let kind = drive_kind(&device);
-        let ejectable = is_ejectable(&device) && !fstab_mountpoints.contains(&mountpoint);
+        let in_fstab = fstab_mountpoints.contains(&mountpoint);
+        let ejectable = is_ejectable(&device) && !in_fstab;
+        let system = is_system_path(&mountpoint);
         mounts.push(Mount {
+            unmountable: !in_fstab && !system,
+            system,
             mountpoint,
             device,
             fstype,
@@ -229,11 +289,18 @@ fn scan() -> Vec<Mount> {
             total,
             kind,
             uuid,
+            partuuid,
             ejectable,
         });
     }
     mounts.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
     mounts
+}
+
+/// Where the system itself lives: never offered Unmount or Hide, whatever fstab says.
+fn is_system_path(mountpoint: &Path) -> bool {
+    const SYSTEM: &[&str] = &["/home", "/usr", "/var", "/boot", "/efi", "/opt", "/srv", "/nix", "/root", "/tmp", "/.snapshots", "/gnu"];
+    mountpoint == Path::new("/") || SYSTEM.iter().any(|s| mountpoint.starts_with(s))
 }
 
 /// Mountpoints declared in /etc/fstab. Matching on the mountpoint rather than parsing
@@ -275,27 +342,6 @@ fn is_ejectable(device: &str) -> bool {
         .and_then(|t| t.trim().parse::<u32>().ok())
         == Some(1);
     under_usb && hotplug
-}
-
-/// Unmount and power a removable device down, off the UI thread, udisks can take a few
-/// seconds flushing. The Ok payload is the device name, for the toast.
-fn run_eject(device: &str) -> Result<String, String> {
-    let run = |args: &[&str]| -> Result<(), String> {
-        let out = std::process::Command::new("udisksctl")
-            .args(args)
-            .output()
-            .map_err(|e| format!("udisksctl: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-        }
-    };
-    run(&["unmount", "-b", device])?;
-    // power-off wants the drive, not the partition, so it spins the whole stick down.
-    let disk = format!("/dev/{}", parent_disk(device));
-    run(&["power-off", "-b", &disk])?;
-    Ok(device.to_string())
 }
 
 fn statvfs(path: &Path) -> Option<(u64, u64)> {

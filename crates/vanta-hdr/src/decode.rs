@@ -7,6 +7,7 @@ use std::path::Path;
 
 #[cfg(feature = "avif")]
 mod avif;
+mod colorinfo;
 #[cfg(feature = "heif")]
 mod heif;
 #[cfg(feature = "jxl")]
@@ -17,6 +18,8 @@ mod plain;
 mod png_cicp;
 #[cfg(feature = "video")]
 mod video;
+
+pub use colorinfo::{color_info, ColorInfo};
 
 #[allow(dead_code)]
 fn not_compiled(what: &str) -> DecodeError {
@@ -98,8 +101,8 @@ impl std::error::Error for DecodeError {}
 
 /// Decode `path`, optionally downscaling so neither side exceeds `max_dim`.
 ///
-/// Downscaling happens BEFORE linearisation where the decoder supports it (vantaviewer does
-/// the same with avifImageScale): linearising a 60-megapixel image only to throw most of it
+/// Downscaling happens BEFORE linearization where the decoder supports it (vantaviewer does
+/// the same with avifImageScale): linearizing a 60-megapixel image only to throw most of it
 /// away is the single biggest waste in a thumbnailer.
 pub fn decode_image(path: &Path, max_dim: u32, page: u32) -> Result<HdrImage, DecodeError> {
     // Follow symlinks first: vantapaper's state links (`wallpapers/<output>`) carry no extension,
@@ -230,7 +233,7 @@ pub fn is_supported(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Shared helper: linearise interleaved encoded RGBA rows in parallel.
+/// Shared helper: linearize interleaved encoded RGBA rows in parallel.
 pub(crate) fn linearise_rgba(src: &[f32], tf: Tf, alpha_is_linear: bool) -> Vec<f32> {
     // Already linear, and not limited to 0..1: a float image's highlights sit above 1.0, and the
     // table below (made for encoded values) would clip them to reference white.
@@ -257,7 +260,7 @@ pub(crate) fn linearise_rgba(src: &[f32], tf: Tf, alpha_is_linear: bool) -> Vec<
 /// 16-bit encoded RGBA straight to the finished image, for a decoder that can hand over integer
 /// samples at full size: one table from code to linear half-float per transfer function (made
 /// once per process), and one pass over the pixels on every core. The long way round (to f32,
-/// a copy, linearised, then to f16) holds three full-size f32 copies of a 4K picture at once
+/// a copy, linearized, then to f16) holds three full-size f32 copies of a 4K picture at once
 /// and takes several times as long. Alpha is taken as linear.
 pub(crate) fn from_codes_u16(w: u32, h: u32, codes: &[u16], tf: Tf, primaries: Primaries) -> HdrImage {
     let table = code_table(tf);
@@ -317,7 +320,6 @@ pub(crate) fn decode_oriented_with_profile<R: std::io::BufRead + std::io::Seek>(
 /// Rotates or mirrors a finished image, for decoders whose library reports the orientation but
 /// leaves the pixels as stored (libavif). The half-floats travel as their raw 16 bits, so the
 /// `image` crate's tested transforms do the work and no value is converted on the way.
-#[cfg_attr(not(feature = "avif"), allow(dead_code))]
 pub(crate) fn orient(img: HdrImage, orientation: image::metadata::Orientation) -> HdrImage {
     use half::vec::{HalfBitsVecExt, HalfFloatVecExt};
     if orientation == image::metadata::Orientation::NoTransforms || !img.valid() {
@@ -336,6 +338,13 @@ pub(crate) fn orient(img: HdrImage, orientation: image::metadata::Orientation) -
     HdrImage { w, h, rgba16f: bits.reinterpret_into(), hdr, kind, primaries, pages }
 }
 
+/// Turns a finished image clockwise by `quarter_turns` quarter turns: for a video frame, whose
+/// stream says how it is to be turned to stand upright.
+pub fn turn_clockwise(img: HdrImage, quarter_turns: u32) -> HdrImage {
+    use image::metadata::Orientation::*;
+    orient(img, match quarter_turns % 4 { 1 => Rotate90, 2 => Rotate180, 3 => Rotate270, _ => NoTransforms })
+}
+
 /// The size a thumbnail of (w, h) is decoded at: neither side above `max_dim` (0: no limit).
 pub(crate) fn scaled_size(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     if max_dim == 0 || (w <= max_dim && h <= max_dim) {
@@ -346,7 +355,7 @@ pub(crate) fn scaled_size(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
 }
 
 /// Float RGBA at the scaled size, each pixel read from the decoder's own buffer by `at(x, y)`
-/// (nearest neighbour). A thumbnail of a large picture then never holds
+/// (nearest neighbor). A thumbnail of a large picture then never holds
 /// the whole picture as float, which is four times its 8-bit size and for a 50-megapixel
 /// photo close to a gigabyte, per decoding thread.
 pub(crate) fn sample_rgba(w: u32, h: u32, max_dim: u32, at: impl Fn(usize, usize) -> [f32; 4] + Sync) -> (Vec<f32>, u32, u32) {

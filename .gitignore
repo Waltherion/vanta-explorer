@@ -2,6 +2,16 @@
 /CLAUDE_SYNC.md
 __pycache__/
 
+# makepkg, run in packaging/ as the README has it
+/packaging/src/
+/packaging/pkg/
+/packaging/*.tar.gz
+/packaging/*.pkg.tar.*
+/packaging/vanta-git/src/
+/packaging/vanta-git/pkg/
+/packaging/vanta-git/vanta/
+/packaging/vanta-git/*.pkg.tar.*
+
 # makepkg, run in this folder
 /src/
 /pkg/

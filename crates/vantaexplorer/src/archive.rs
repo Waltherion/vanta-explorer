@@ -256,8 +256,19 @@ fn cache_dir(archive: &Path) -> Option<PathBuf> {
     archive.hash(&mut h);
     meta.len().hash(&mut h);
     meta.modified().ok().hash(&mut h);
+    Some(unpacked_root()?.join(format!("{:016x}", h.finish())))
+}
+
+/// The folder every archive's members are unpacked under.
+fn unpacked_root() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("vantaexplorer/from-archives").join(format!("{:016x}", h.finish())))
+    Some(base.join("vantaexplorer/from-archives"))
+}
+
+/// Whether `path` is in an archive (the archive file itself is not), or is a member unpacked
+/// from one for the clipboard: a link to either would point at nothing that lasts.
+pub fn inside(path: &Path) -> bool {
+    split(path).is_some_and(|(_, inner)| !inner.is_empty()) || unpacked_root().is_some_and(|r| path.starts_with(r))
 }
 
 /// `wanted` members of `archive` (files or folders, with all in them) unpacked into its cache

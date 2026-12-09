@@ -36,6 +36,11 @@ pub struct Meta {
     pub trashed: Option<(PathBuf, SystemTime)>,
     /// In Recent Files: when it was last opened, or came into Downloads.
     pub used: Option<SystemTime>,
+    /// A symbolic link whose target is not there, found as the folder is read.
+    pub broken_link: bool,
+    /// Found by searching the contents: the first line that holds what was looked for, with
+    /// its number.
+    pub hit: Option<(u32, String)>,
 }
 
 impl Meta {
@@ -53,6 +58,8 @@ impl Meta {
             target: if is_symlink { std::fs::read_link(path).ok() } else { None },
             trashed: if in_trash { crate::fileops::trash_origin(path) } else { None },
             used: None,
+            broken_link: is_symlink && std::fs::metadata(path).is_err(),
+            hit: None,
         }
     }
 }
@@ -114,6 +121,13 @@ pub struct Listing {
     #[allow(dead_code)] // bookkeeping; read via Tab::generation matching
     pub generation: u64,
     pub sort: SortSpec,
+    /// Sorting by a column read in the background (`columns::sort_as_read`): how many entries'
+    /// values were known at the last sort, and when that was.
+    pub probe_known: usize,
+    pub probe_sorted_at: Option<std::time::Instant>,
+    /// The probe revision last looked at, and whether every value was known then.
+    pub probe_rev: Option<u64>,
+    pub probe_done: bool,
 }
 
 impl Listing {
@@ -126,6 +140,10 @@ impl Listing {
             error: None,
             generation,
             sort: SortSpec::default(),
+            probe_known: 0,
+            probe_sorted_at: None,
+            probe_rev: None,
+            probe_done: false,
         }
     }
 
@@ -137,6 +155,31 @@ impl Listing {
         // A column sorted by its text (Type, Owner ...): each entry's text found once, not at
         // every comparison.
         if let SortKey::Extra(c) = spec.key {
+            // Read in the background: by what is known now, what is not (yet) after the rest
+            // whichever way it is sorted, by name.
+            if c.probed() {
+                let folder = self.path.clone();
+                let generation = self.generation;
+                let mut keyed: Vec<(Option<f64>, Entry)> = std::mem::take(&mut self.entries)
+                    .into_iter()
+                    .map(|e| (crate::columns::probe_order(c, &e, &folder, generation, false), e))
+                    .collect();
+                keyed.sort_by(|(ka, a), (kb, b)| {
+                    (if folders_first { b.is_dir.cmp(&a.is_dir) } else { std::cmp::Ordering::Equal })
+                        .then_with(|| match (ka, kb) {
+                            (Some(x), Some(y)) => {
+                                let ord = x.total_cmp(y);
+                                if spec.ascending { ord } else { ord.reverse() }
+                            }
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        })
+                        .then_with(|| natural_cmp(&a.name, &b.name))
+                });
+                self.entries = keyed.into_iter().map(|(_, e)| e).collect();
+                return;
+            }
             if c.sorts_by_text() {
                 let mut keyed: Vec<(String, Entry)> =
                     std::mem::take(&mut self.entries).into_iter().map(|e| (c.text(&e, "").unwrap_or_default(), e)).collect();
@@ -173,8 +216,13 @@ pub fn set_folders_first(on: bool) -> bool {
     FOLDERS_FIRST.swap(on, std::sync::atomic::Ordering::Relaxed) != on
 }
 
+/// Whether folders sort before files now, for a sort kept elsewhere to notice it changed.
+pub fn folders_first() -> bool {
+    FOLDERS_FIRST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Case-insensitive compare with numeric runs compared as numbers, so "file2" < "file10".
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let mut ai = a.chars().flat_map(|c| c.to_lowercase()).peekable();
     let mut bi = b.chars().flat_map(|c| c.to_lowercase()).peekable();
     loop {
@@ -222,7 +270,8 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 ///
 /// Symlinked directories are not descended into, a single loop would hang the walk.
 fn walk_search(root: &Path, needle: &str, generation: u64, tx: &Sender<LoadMsg>) {
-    let needle = needle.to_lowercase();
+    let query = crate::filter::Query::parse(needle);
+    let needle = query.text.clone();
     let mut batch = Vec::with_capacity(CHUNK);
     let mut stack = vec![root.to_path_buf()];
 
@@ -247,7 +296,7 @@ fn walk_search(root: &Path, needle: &str, generation: u64, tx: &Sender<LoadMsg>)
                 .unwrap_or(&entry_path)
                 .to_string_lossy()
                 .into_owned();
-            batch.push(Entry {
+            let entry = Entry {
                 meta: Meta::read(&entry_path, meta.as_ref(), is_symlink, false),
                 path: entry_path,
                 is_dir,
@@ -258,7 +307,11 @@ fn walk_search(root: &Path, needle: &str, generation: u64, tx: &Sender<LoadMsg>)
                 // just because its relative path has no leading dot.
                 hidden: file_name.starts_with('.'),
                 name: rel,
-            });
+            };
+            if !query.passes(&entry) {
+                continue;
+            }
+            batch.push(entry);
             if batch.len() >= CHUNK {
                 // A failed send means the tab moved on; stop walking rather than finish a
                 // search nobody is waiting for.
@@ -286,14 +339,43 @@ fn trash_drive(file: &Path) -> String {
     drive.and_then(Path::file_name).map_or_else(|| "/".into(), |n| n.to_string_lossy().into_owned())
 }
 
-pub fn spawn_listing(path: PathBuf, generation: u64, search: Option<String>) -> Receiver<LoadMsg> {
+pub fn spawn_listing(path: PathBuf, generation: u64, search: Option<String>, admin: bool) -> Receiver<LoadMsg> {
+    spawn_listing_in(path, generation, search, admin, false)
+}
+
+/// As `spawn_listing`; with `contents`, the search looks inside the files (`contents`).
+pub fn spawn_listing_in(path: PathBuf, generation: u64, search: Option<String>, admin: bool, contents: bool) -> Receiver<LoadMsg> {
     let (tx, rx): (Sender<LoadMsg>, Receiver<LoadMsg>) = channel();
     std::thread::Builder::new()
         .name("vx-list".into())
         .spawn(move || {
             let mut batch = Vec::with_capacity(CHUNK);
+            // An administrator tab reads through the helper, once the password is given; the
+            // tab is read again when it is (see `admin::take_ready`).
+            if admin && search.as_deref().is_none_or(str::is_empty) {
+                if crate::admin::starting() {
+                    let _ = tx.send(LoadMsg::Error(generation, "Waiting for the administrator password".into()));
+                    return;
+                }
+                match crate::admin::list(&path) {
+                    Ok(entries) => {
+                        for chunk in entries.chunks(CHUNK) {
+                            let _ = tx.send(LoadMsg::Chunk(generation, chunk.to_vec()));
+                        }
+                        let _ = tx.send(LoadMsg::Done(generation));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(LoadMsg::Error(generation, e));
+                    }
+                }
+                return;
+            }
             if let Some(needle) = search.filter(|n| !n.is_empty()) {
-                walk_search(&path, &needle, generation, &tx);
+                if contents {
+                    crate::contents::search(&path, &needle, generation, &tx);
+                } else {
+                    walk_search(&path, &needle, generation, &tx);
+                }
                 let _ = tx.send(LoadMsg::Done(generation));
                 return;
             }
@@ -543,6 +625,27 @@ mod selection_tests {
             hidden: false,
             meta: Default::default(),
         }
+    }
+
+    /// Sorting by a column read in the background: by the values known, what is not known
+    /// last in both directions, folders first.
+    #[test]
+    fn a_column_read_in_the_background_sorts_what_is_known() {
+        use crate::columns::Column;
+        use crate::probe::{insert_known, Kind, Value};
+        let dir = "/vx-sort-test";
+        let mut l = Listing::new(PathBuf::from(dir), 0);
+        let file = |n: &str| Entry { path: PathBuf::from(format!("{dir}/{n}")), ..entry(n, false, 1) };
+        l.entries = vec![file("a.png"), file("b.png"), file("c.png"), file("d.txt"), Entry { path: PathBuf::from(format!("{dir}/z")), ..entry("z", true, 1) }];
+        insert_known(Path::new(&format!("{dir}/a.png")), Kind::Media, 0, Value::Media(Some((1920, 1080)), None));
+        insert_known(Path::new(&format!("{dir}/b.png")), Kind::Media, 0, Value::Media(Some((3840, 2160)), None));
+        let names = |l: &Listing| l.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        l.sort = SortSpec { key: SortKey::Extra(Column::Dimensions), ascending: false };
+        l.apply_sort();
+        assert_eq!(names(&l), ["z", "b.png", "a.png", "c.png", "d.txt"]);
+        l.sort.ascending = true;
+        l.apply_sort();
+        assert_eq!(names(&l), ["z", "a.png", "b.png", "c.png", "d.txt"], "not known stays last");
     }
 
     /// The bug this guards: a directory's `size` is its inode, so summing it with file sizes

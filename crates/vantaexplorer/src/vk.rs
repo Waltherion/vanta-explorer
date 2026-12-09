@@ -42,6 +42,10 @@ pub struct HdrDraw {
     pub exposure: f32,
     /// How far it has faded in, 0 to 1: the preview fades a new file in.
     pub opacity: f32,
+    /// The content is HDR: tone mapped on an SDR screen, and when `as_sdr` asks for it.
+    pub hdr: bool,
+    /// Show HDR content as an SDR screen would, to compare (`H` in the preview).
+    pub as_sdr: bool,
 }
 
 /// Which of the two preview images.
@@ -56,7 +60,7 @@ enum Slot {
 struct HdrPush {
     rect: [f32; 4],
     params: [f32; 4],
-    /// x = opacity.
+    /// x = opacity, y = tone map to SDR, z and w = the UI's white scale and saturation.
     fade: [f32; 4],
 }
 
@@ -117,7 +121,7 @@ pub struct Renderer {
     pipelines_for: vk::RenderPass,
 }
 
-/// `VANTAEXPLORER_FORMAT=sdr|hdr` overrides the monitor probe (`VANTA_HDR=off` is honoured by
+/// `VANTAEXPLORER_FORMAT=sdr|hdr` overrides the monitor probe (`VANTA_HDR=off` is honored by
 /// vanta-gpu itself).
 fn want_hdr_override(want_hdr: bool) -> bool {
     match std::env::var("VANTAEXPLORER_FORMAT").as_deref() {
@@ -442,7 +446,7 @@ impl Renderer {
 
     /// Records and submits one frame. `draw_ui` records egui into the offscreen pass.
     ///
-    /// `bg` is the background colour in the swapchain's own encoding, already prepared by the
+    /// `bg` is the background color in the swapchain's own encoding, already prepared by the
     /// caller (linear*scale for scRGB, sRGB-encoded for SDR).
     ///
     /// Layer order inside the present pass: background clear, then any HDR content, then the
@@ -501,7 +505,12 @@ impl Renderer {
                 let to_ndc = |x: f32, y: f32| [x / fw * 2.0 - 1.0, y / fh * 2.0 - 1.0];
                 let [x0, y0] = to_ndc(d.x, d.y);
                 let [x1, y1] = to_ndc(d.x + d.w, d.y + d.h);
-                let push = HdrPush { rect: [x0, y0, x1, y1], params: [CONTENT_SCALE, sdr, d.primaries as f32, d.exposure], fade: [d.opacity, 0.0, 0.0, 0.0] };
+                let tone = d.hdr && (sdr > 0.5 || d.as_sdr);
+                let push = HdrPush {
+                    rect: [x0, y0, x1, y1],
+                    params: [CONTENT_SCALE, sdr, d.primaries as f32, d.exposure],
+                    fade: [d.opacity, if tone { 1.0 } else { 0.0 }, ui_scale, ui_sat],
+                };
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.hdr_pipeline);
                 dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.hdr_pipeline_layout, 0, &[set], &[]);
                 dev.cmd_push_constants(

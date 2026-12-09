@@ -26,6 +26,8 @@ pub enum Column {
     Items,
     Dimensions,
     Duration,
+    /// A picture's or video's transfer function, primaries and peak brightness.
+    Color,
     Pages,
     Git,
     Usage,
@@ -41,7 +43,7 @@ pub enum Column {
 
 impl Column {
     /// The ones that can be ticked, in the order the titles' menu lists them.
-    pub const OPTIONAL: [Column; 14] = [
+    pub const OPTIONAL: [Column; 15] = [
         Column::Type,
         Column::Extension,
         Column::Created,
@@ -53,6 +55,7 @@ impl Column {
         Column::Items,
         Column::Dimensions,
         Column::Duration,
+        Column::Color,
         Column::Pages,
         Column::Git,
         Column::Usage,
@@ -73,6 +76,7 @@ impl Column {
             "items" => Column::Items,
             "dimensions" => Column::Dimensions,
             "duration" => Column::Duration,
+            "color" => Column::Color,
             "pages" => Column::Pages,
             "git" => Column::Git,
             "usage" => Column::Usage,
@@ -96,6 +100,7 @@ impl Column {
             Column::Items => "items",
             Column::Dimensions => "dimensions",
             Column::Duration => "duration",
+            Column::Color => "color",
             Column::Pages => "pages",
             Column::Git => "git",
             Column::Usage => "usage",
@@ -134,6 +139,7 @@ impl Column {
             Column::Items => "Items",
             Column::Dimensions => "Dimensions",
             Column::Duration => "Duration",
+            Column::Color => "Color",
             Column::Pages => "Pages",
             Column::Git => "Git",
             Column::Usage => "Usage",
@@ -165,6 +171,7 @@ impl Column {
             Column::Items => "10000 items".into(),
             Column::Dimensions => "10000 × 10000".into(),
             Column::Duration => "10:00:00".into(),
+            Column::Color => "HLG · BT.2020 · 1000 nits".into(),
             Column::Pages => "10000".into(),
             Column::Git => "untracked".into(),
             Column::DeletedFrom | Column::Location => "~/Documents/Projects".into(),
@@ -180,9 +187,15 @@ impl Column {
         }
     }
 
-    /// Whether a click on its title sorts by it: the ones the listing has the values of.
+    /// Whether a click on its title sorts by it: all but Color. The ones read in the background
+    /// (`probed`) sort as their values come in.
     pub fn sortable(self) -> bool {
-        !matches!(self, Column::Items | Column::Dimensions | Column::Duration | Column::Pages | Column::Git)
+        self != Column::Color
+    }
+
+    /// Read in the background (`probe`), and sorted by what has been read (`probe_order`).
+    pub fn probed(self) -> bool {
+        matches!(self, Column::Items | Column::Dimensions | Column::Duration | Column::Pages | Column::Git)
     }
 
     /// Sorted by the text it shows, worked out once per entry (`Listing::apply_sort`).
@@ -208,7 +221,7 @@ impl Column {
             Column::DeletedOn => a.meta.trashed.as_ref().map(|t| t.1).cmp(&b.meta.trashed.as_ref().map(|t| t.1)),
             Column::Location => a.path.parent().cmp(&b.path.parent()),
             Column::Used => a.meta.used.cmp(&b.meta.used),
-            Column::Items | Column::Dimensions | Column::Duration | Column::Pages | Column::Git => Ordering::Equal,
+            Column::Items | Column::Dimensions | Column::Duration | Column::Color | Column::Pages | Column::Git => Ordering::Equal,
         }
     }
 
@@ -235,7 +248,7 @@ impl Column {
             Column::DeletedOn => e.meta.trashed.as_ref().map(|t| date(Some(t.1))).unwrap_or_default(),
             Column::Location => e.path.parent().map(home_short).unwrap_or_default(),
             Column::Used => date(e.meta.used),
-            Column::Items | Column::Dimensions | Column::Duration | Column::Pages | Column::Git | Column::Usage => return None,
+            Column::Items | Column::Dimensions | Column::Duration | Column::Color | Column::Pages | Column::Git | Column::Usage => return None,
         })
     }
 }
@@ -262,16 +275,193 @@ pub fn cell_text(c: Column, e: &Entry, date_format: &str, folder: &Path, git_sta
             Some(Value::Media(_, Some(secs))) if c == Column::Duration => duration(secs),
             _ => String::new(),
         },
+        Column::Color if may_be_hdr(e) => match get(&e.path, Kind::Color, st) {
+            Some(Value::Color(info)) => color_text(&info),
+            _ => String::new(),
+        },
         Column::Pages if !e.is_dir && extension(e) == "pdf" => match get(&e.path, Kind::Pages, st) {
             Some(Value::Pages(n)) => n.to_string(),
             _ => String::new(),
         },
         Column::Git => match get(folder, Kind::Git, git_stamp) {
-            Some(Value::Git(states)) => states.get(e.name.as_str()).map(|s| s.to_string()).unwrap_or_default(),
+            // By the entry's name in `folder`: a row in a folder open in the tree is named by its
+            // path from the tab's folder, and is looked up in its own folder by its own name.
+            Some(Value::Git(states)) => states
+                .get(e.name.as_str())
+                .or_else(|| e.path.file_name().and_then(|n| states.get(n.to_str()?)))
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             _ => String::new(),
         },
         _ => String::new(),
     }
+}
+
+/// What `e` sorts by in a column read in the background (`probed`): a folder's items, a
+/// picture's or video's pixels, a length, pages, or a git state (conflicts first, then
+/// changes, untracked last). None when there is nothing, or it has not been read yet; with
+/// `ask`, what has not been read is asked for. `git_stamp` is the listing's generation.
+pub fn probe_order(c: Column, e: &Entry, folder: &Path, git_stamp: u64, ask: bool) -> Option<f64> {
+    use crate::probe::{stamp, Kind, Value};
+    let get = |p: &Path, k: Kind, st: u64| if ask { crate::probe::get(p, k, st) } else { crate::probe::known(p, k, st) };
+    let st = stamp(e.modified);
+    match c {
+        Column::Items if e.is_dir => match get(&e.path, Kind::Items, st)? {
+            Value::Count(n) => Some(n as f64),
+            _ => None,
+        },
+        Column::Dimensions | Column::Duration if !e.is_dir && is_media(e) => match get(&e.path, Kind::Media, st)? {
+            Value::Media(Some((w, h)), _) if c == Column::Dimensions => Some(w as f64 * h as f64 + w as f64 / 1e6),
+            Value::Media(_, Some(secs)) if c == Column::Duration => Some(secs),
+            _ => None,
+        },
+        Column::Pages if !e.is_dir && extension(e) == "pdf" => match get(&e.path, Kind::Pages, st)? {
+            Value::Pages(n) => Some(n as f64),
+            _ => None,
+        },
+        Column::Git => match get(folder, Kind::Git, git_stamp)? {
+            Value::Git(states) => {
+                let state = states.get(e.name.as_str()).or_else(|| e.path.file_name().and_then(|n| states.get(n.to_str()?)))?;
+                let rank = ["conflict", "modified", "deleted", "staged", "added", "untracked"].iter().position(|s| s == state).unwrap_or(1);
+                Some(rank as f64)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `e` can have a value in `c` (a probed column): a file has no items, a folder no
+/// pages. What cannot is not waited for before the sort is final.
+fn may_have(c: Column, e: &Entry) -> bool {
+    match c {
+        Column::Items => e.is_dir,
+        Column::Dimensions | Column::Duration => !e.is_dir && is_media(e),
+        Column::Pages => !e.is_dir && extension(e) == "pdf",
+        _ => true,
+    }
+}
+
+/// A listing sorted by a column read in the background: every entry's value asked for, not
+/// only the rows in view, and the listing sorted again as they come in, at most a few times a
+/// second so the rows do not jump about under the pointer while many arrive. The folders open
+/// in the tree likewise.
+/// Returns whether a sort is held back for now, for a frame to be asked for when it is due.
+pub fn sort_as_read(tab: &mut crate::panes::Tab) -> bool {
+    let crate::model::SortKey::Extra(c) = tab.listing.sort.key else { return false };
+    if !c.probed() {
+        return false;
+    }
+    if resort_as_read(&mut tab.listing, c) {
+        tab.tree.touch();
+    }
+    let mut nested = false;
+    for listing in tab.tree.listings_mut() {
+        nested |= resort_as_read(listing, c);
+    }
+    if nested {
+        tab.tree.touch();
+    }
+    tab.listing.probe_rev.is_none() || tab.tree.listings_mut().any(|l| l.probe_rev.is_none())
+}
+
+/// `sort_as_read` for one listing. Returns whether it was sorted again.
+fn resort_as_read(listing: &mut crate::model::Listing, c: Column) -> bool {
+    let revision = crate::probe::revision();
+    if listing.probe_rev == Some(revision) && listing.probe_done {
+        return false;
+    }
+    let folder = listing.path.clone();
+    let mut known = 0;
+    let mut wanted = 0;
+    for e in listing.entries.iter().filter(|e| may_have(c, e)) {
+        wanted += 1;
+        // Git is one read for the folder: asking it for every entry would ask it once.
+        if probe_order(c, e, &folder, listing.generation, true).is_some() || probe_answered(c, e, &folder, listing.generation) {
+            known += 1;
+        }
+    }
+    let done = known == wanted;
+    let changed = known != listing.probe_known;
+    let due = listing.probe_sorted_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400));
+    listing.probe_rev = Some(revision);
+    listing.probe_done = done;
+    if changed && (due || done) {
+        listing.probe_known = known;
+        listing.probe_sorted_at = Some(std::time::Instant::now());
+        listing.apply_sort();
+        return true;
+    }
+    if changed {
+        // Not yet: looked at again next frame, when it may be due.
+        listing.probe_rev = None;
+    }
+    false
+}
+
+/// Whether the background has read `e` for `c` and found nothing to sort by (not a picture
+/// after all, a clean file in git): it is known, and goes last.
+fn probe_answered(c: Column, e: &Entry, folder: &Path, git_stamp: u64) -> bool {
+    use crate::probe::{known, stamp, Kind};
+    let st = stamp(e.modified);
+    match c {
+        Column::Items => known(&e.path, Kind::Items, st).is_some(),
+        Column::Dimensions | Column::Duration => known(&e.path, Kind::Media, st).is_some(),
+        Column::Pages => known(&e.path, Kind::Pages, st).is_some(),
+        Column::Git => known(folder, Kind::Git, git_stamp).is_some(),
+        _ => true,
+    }
+}
+
+/// A file whose header may say it is HDR, by its name: the pictures vanta-hdr reads a transfer
+/// function, a profile or a gain map from, and video. Only these are read for the Color column,
+/// the HDR mark and the HDR filter.
+pub fn may_be_hdr(e: &Entry) -> bool {
+    const EXTS: &[&str] = &["avif", "heic", "heif", "avci", "jxl", "png", "exr", "hdr", "jpg", "jpeg", "webp", "tif", "tiff"];
+    !e.is_dir && {
+        let ext = extension(e);
+        EXTS.contains(&ext.as_str()) || crate::filter::Kind::Videos.holds(e)
+    }
+}
+
+/// Whether `e` is HDR, once its header has been read (`probe`): `None` until then, and for a
+/// file that cannot be. With `ask`, one not read yet is asked for.
+pub fn hdr_state(e: &Entry, ask: bool) -> Option<bool> {
+    use crate::probe::{stamp, Kind, Value};
+    if !may_be_hdr(e) {
+        return Some(false);
+    }
+    let st = stamp(e.modified);
+    let v = if ask { crate::probe::get(&e.path, Kind::Color, st) } else { crate::probe::known(&e.path, Kind::Color, st) };
+    match v? {
+        Value::Color(info) => Some(info.is_hdr()),
+        _ => Some(false),
+    }
+}
+
+/// What the Color column shows: the transfer function ("Gain map" for an SDR picture that has
+/// one), the primaries when they are named, and the peak in nits when the file says it.
+pub fn color_text(c: &vanta_hdr::decode::ColorInfo) -> String {
+    use vanta_hdr::{Primaries, Tf};
+    let tf = match c.tf {
+        Tf::Pq => "PQ",
+        Tf::Hlg => "HLG",
+        Tf::Linear => "Linear",
+        Tf::Srgb if c.gain_map => "Gain map",
+        Tf::Srgb => "SDR",
+    };
+    let mut parts = vec![tf.to_string()];
+    if let Some(p) = c.primaries {
+        parts.push(match p {
+            Primaries::Bt709 => "BT.709",
+            Primaries::Bt2020 => "BT.2020",
+            Primaries::DisplayP3 => "P3",
+        }.into());
+    }
+    if let Some(n) = c.max_nits {
+        parts.push(format!("{n:.0} nits"));
+    }
+    parts.join(" · ")
 }
 
 /// A picture, video or sound, by its name.
@@ -322,13 +512,34 @@ pub fn fill_new_listing(tab: &mut crate::panes::Tab) {
     }
 }
 
-/// Folders' sizes added up (`probe`) into the listing, so the Size column, sorting by it and
-/// the Usage bars have them. With `ask`, the ones not known are asked for. Sorted again when
-/// it changed anything and the listing is sorted by size.
+/// Folders' sizes added up (`probe`) into the listing, and into the folders open in the tree,
+/// so the Size column, sorting by it and the Usage bars have them. With `ask`, the ones not
+/// known are asked for. Sorted again when it changed anything and the listing is sorted by size.
 pub fn fill_folder_sizes(tab: &mut crate::panes::Tab, ask: bool) {
+    let by_size = matches!(tab.listing.sort.key, crate::model::SortKey::Size | crate::model::SortKey::Extra(Column::Usage));
+    if fill_sizes_in(&mut tab.listing, ask) && by_size {
+        tab.listing.apply_sort();
+        tab.tree.touch();
+    }
+    let mut nested = false;
+    for listing in tab.tree.listings_mut() {
+        if fill_sizes_in(listing, ask) {
+            nested = true;
+            if by_size {
+                listing.apply_sort();
+            }
+        }
+    }
+    if nested {
+        tab.tree.touch();
+    }
+}
+
+/// `fill_folder_sizes` for one listing. Returns whether a size changed.
+fn fill_sizes_in(listing: &mut crate::model::Listing, ask: bool) -> bool {
     use crate::probe::{get, known, stamp, Kind, Value};
     let mut changed = false;
-    for e in tab.listing.entries.iter_mut().filter(|e| e.is_dir) {
+    for e in listing.entries.iter_mut().filter(|e| e.is_dir) {
         let st = stamp(e.modified);
         let v = if ask { get(&e.path, Kind::Tree, st) } else { known(&e.path, Kind::Tree, st) };
         if let Some(Value::Bytes(b)) = v {
@@ -338,10 +549,7 @@ pub fn fill_folder_sizes(tab: &mut crate::panes::Tab, ask: bool) {
             }
         }
     }
-    let by_size = matches!(tab.listing.sort.key, crate::model::SortKey::Size | crate::model::SortKey::Extra(Column::Usage));
-    if changed && by_size {
-        tab.listing.apply_sort();
-    }
+    changed
 }
 
 /// The columns after Name in a folder: Size and Modified, the trash's own in the trash (and
@@ -360,7 +568,7 @@ pub fn for_folder(set: &[Column], folder: &Path, arranged: &[Column]) -> Vec<Col
     arrange(&base, arranged)
 }
 
-/// `base` in the order `arranged` gives, the ones it leaves out placed after their neighbour in
+/// `base` in the order `arranged` gives, the ones it leaves out placed after their neighbor in
 /// `base` (or first, when that is the first).
 fn arrange(base: &[Column], arranged: &[Column]) -> Vec<Column> {
     let mut out: Vec<Column> = arranged.iter().copied().filter(|c| base.contains(c)).collect();
@@ -531,7 +739,7 @@ mod tests {
         let base = [Size, Modified, Type, Owner];
         assert_eq!(arrange(&base, &[]), base.to_vec());
         assert_eq!(arrange(&base, &[Owner, Size, Modified, Type]), vec![Owner, Size, Modified, Type]);
-        // Type was not there when they were dragged: it goes after Modified, its neighbour.
+        // Type was not there when they were dragged: it goes after Modified, its neighbor.
         assert_eq!(arrange(&base, &[Modified, Size, Owner]), vec![Modified, Type, Size, Owner]);
         // A column no longer set is left out.
         assert_eq!(arrange(&[Size, Modified], &[Git, Modified, Size]), vec![Modified, Size]);
@@ -539,10 +747,22 @@ mod tests {
 
     #[test]
     fn every_setting_name_is_a_column() {
-        for id in ["type", "extension", "created", "accessed", "permissions", "owner", "group", "target", "items", "dimensions", "duration", "pages", "git", "usage"] {
+        for id in ["type", "extension", "created", "accessed", "permissions", "owner", "group", "target", "items", "dimensions", "duration", "color", "pages", "git", "usage"] {
             assert!(Column::parse(id).is_some(), "{id}");
         }
         assert_eq!(Column::parse("Size"), None);
+    }
+
+    #[test]
+    fn the_color_column_names_transfer_primaries_and_peak() {
+        use vanta_hdr::decode::ColorInfo;
+        use vanta_hdr::{Primaries, Tf};
+        let pq = ColorInfo { tf: Tf::Pq, primaries: Some(Primaries::Bt2020), gain_map: false, max_nits: Some(1000.0) };
+        assert_eq!(color_text(&pq), "PQ · BT.2020 · 1000 nits");
+        let photo = ColorInfo { tf: Tf::Srgb, primaries: Some(Primaries::DisplayP3), gain_map: true, max_nits: None };
+        assert_eq!(color_text(&photo), "Gain map · P3");
+        let adobe = ColorInfo { tf: Tf::Srgb, primaries: None, gain_map: false, max_nits: None };
+        assert_eq!(color_text(&adobe), "SDR");
     }
 
     #[test]

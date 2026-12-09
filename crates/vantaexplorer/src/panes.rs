@@ -66,6 +66,9 @@ pub struct Tab {
     /// Search subfolders instead of filtering only this folder. Sticky per tab: once ticked
     /// it stays on for the next search, which is why it is a Tab field and not frame state.
     pub recursive: bool,
+    /// The search looks inside the files rather than at their names (`contents`). Sticky per
+    /// tab like `recursive`, and only meaning something with it.
+    pub contents: bool,
     /// Ctrl+F: the search bar shows, searching subfolders, before anything has been typed.
     pub search_open: bool,
     /// Only this kind of entry is listed (the filter bar's buttons, the palette's Filter by type).
@@ -95,6 +98,11 @@ pub struct Tab {
     pub change: Option<ListChange>,
     /// A reload of the same folder is under way (`reload`), as against a folder being opened.
     reloading: bool,
+    /// The tree view's state: which folders are open, and what they hold (`tree`).
+    pub tree: crate::tree::Tree,
+    /// Acting as administrator: everything in this tab is read and done as root (`admin`).
+    /// Never saved; a tab comes back from a session as an ordinary one.
+    pub admin: bool,
 }
 
 /// What a reload changed in a folder (`Tab::change`).
@@ -141,6 +149,7 @@ impl Tab {
             path_edit_focused: false,
             typeahead: String::new(),
             recursive: false,
+            contents: false,
             search_open: false,
             kind: None,
             renaming: None,
@@ -152,6 +161,8 @@ impl Tab {
             opened_at: None,
             change: None,
             reloading: false,
+            tree: Default::default(),
+            admin: false,
         };
         t.listing.sort = sort_for(&t.listing.path, t.listing.sort);
         t.reload();
@@ -176,10 +187,110 @@ impl Tab {
             .unwrap_or_else(|| self.listing.path.to_string_lossy().into_owned())
     }
 
+    /// The entry at `i` of the tab's index space: its own folder's entries from 0, the rows the
+    /// tree shows under them from `tree::ROW_BASE`. What the views' indices point into.
+    pub fn entry(&self, i: usize) -> Option<&crate::model::Entry> {
+        if i >= crate::tree::ROW_BASE {
+            self.tree.entry(i)
+        } else {
+            self.listing.entries.get(i)
+        }
+    }
+
+    /// Every entry the tab has: its folder's, then the tree's rows under them. Where what is
+    /// marked is looked up, so a mark in an open folder counts as one in the folder itself.
+    pub fn entries(&self) -> impl Iterator<Item = &crate::model::Entry> {
+        self.listing.entries.iter().chain(self.tree.rows().iter().map(|r| &r.entry))
+    }
+
+    /// The entry called `name` (`entries`).
+    pub fn find(&self, name: &str) -> Option<&crate::model::Entry> {
+        self.entries().find(|e| e.name == name)
+    }
+
+    /// How many entries `entries` holds.
+    pub fn entry_count(&self) -> usize {
+        self.listing.entries.len() + self.tree.rows().len()
+    }
+
+    /// Starts renaming the entry called `name`: the field holds the name's last part, which is
+    /// all of it except for a row in an open folder or a search's result.
+    pub fn start_rename(&mut self, name: &str) {
+        let own = name.rsplit('/').next().unwrap_or(name).to_string();
+        self.renaming = Some((name.to_string(), own));
+    }
+
+    /// Lays the tree's rows out again when something changed, and starts reading the open
+    /// folders not read yet (`tree::Tree::sync`).
+    pub fn tree_sync(&mut self) -> bool {
+        let sort = self.listing.sort;
+        let admin = self.admin;
+        self.tree.sync(&self.listing.entries, sort, &mut |p: &Path, g: u64| Some(spawn_listing(p.to_path_buf(), g, None, admin)))
+    }
+
+    /// Closes `folder` in the tree. What was marked inside it is let go, and the folder itself
+    /// marked instead when that was all that was marked, as in Finder.
+    pub fn tree_close(&mut self, folder: &Path) {
+        let name = self.entries().find(|e| e.path == folder).map(|e| e.name.clone());
+        if !self.tree.close(folder) {
+            return;
+        }
+        let Some(name) = name else { return };
+        let inside = format!("{name}/");
+        let had = self.selection.len();
+        self.selection.retain(|n| !n.starts_with(&inside));
+        let lost = self.selection.len() != had;
+        if lost && self.selection.is_empty() {
+            self.selection.insert(name.clone());
+        }
+        let moved = |n: &mut Option<String>| {
+            if n.as_ref().is_some_and(|n| n.starts_with(&inside)) {
+                *n = Some(name.clone());
+            }
+        };
+        moved(&mut self.select_anchor);
+        moved(&mut self.focus_cursor);
+        if self.select_cursor.as_ref().is_some_and(|(a, c)| a.starts_with(&inside) || c.starts_with(&inside)) {
+            self.select_cursor = None;
+        }
+    }
+
+    /// Reads the folder again and, in the tree, every folder open in it (F5).
+    pub fn reload_all(&mut self) {
+        self.reload();
+        let admin = self.admin;
+        self.tree.reload_all(&mut |p: &Path, g: u64| Some(spawn_listing(p.to_path_buf(), g, None, admin)));
+    }
+
+    /// Reads `dir` again when this tab shows it: its own folder, or one open in the tree.
+    /// Returns whether it did.
+    pub fn refresh(&mut self, dir: &Path) -> bool {
+        if dir == self.listing.path {
+            self.reload();
+            return true;
+        }
+        let admin = self.admin;
+        self.tree.reload(dir, &mut |p: &Path, g: u64| Some(spawn_listing(p.to_path_buf(), g, None, admin)))
+    }
+
+    /// Whether `dir`, shown here, is still being read: a reload now would only start it over.
+    pub fn busy(&self, dir: &Path) -> bool {
+        if dir == self.listing.path {
+            self.rx.is_some()
+        } else {
+            self.tree.busy(dir)
+        }
+    }
+
+    /// The folders this tab shows: its own and, in the tree, those open in it.
+    pub fn shown_folders(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.path()).chain(self.tree.watched())
+    }
+
     /// What a reload changed against `before`, the listing as it was, kept in `change` to show.
     fn note_change(&mut self, before: Vec<crate::model::Entry>) {
         let had: HashSet<&str> = before.iter().map(|e| e.name.as_str()).collect();
-        let has: HashSet<&str> = self.listing.entries.iter().map(|e| e.name.as_str()).collect();
+        let has: HashSet<&str> = self.entries().map(|e| e.name.as_str()).collect();
         let added: HashSet<String> = has.difference(&had).map(|n| n.to_string()).collect();
         let gone = had.difference(&has).count();
         if added.is_empty() && gone == 0 || added.len() + gone > MAX_SHOWN_CHANGES {
@@ -199,10 +310,12 @@ impl Tab {
         self.listing.entries = old;
         self.listing.stale = true;
         self.incoming.clear();
-        self.rx = Some(spawn_listing(
+        self.rx = Some(crate::model::spawn_listing_in(
             self.listing.path.clone(),
             self.generation,
             self.search_query(),
+            self.admin,
+            self.contents,
         ));
     }
 
@@ -235,14 +348,21 @@ impl Tab {
         self.typeahead.clear();
         self.kind = None;
         self.recursive = false;
+        self.contents = false;
         self.search_open = false;
         self.generation += 1;
         self.change = None;
         self.reloading = false;
+        // The tree's rows are named from this folder; which folders are open is kept.
+        self.tree.reset();
         let sort = sort_for(&path, self.listing.sort);
         self.listing = Listing::new(path.clone(), self.generation);
         self.listing.sort = sort;
-        self.rx = Some(spawn_listing(path, self.generation, self.search_query()));
+        // Going into one's own home ends acting as administrator (see `admin::in_home`).
+        if self.admin && crate::admin::in_home(&path) {
+            self.admin = false;
+        }
+        self.rx = Some(spawn_listing(path, self.generation, self.search_query(), self.admin));
     }
 
     pub fn can_back(&self) -> bool {
@@ -283,11 +403,11 @@ impl Tab {
 
     /// Drain pending chunks. Returns true when anything arrived (caller renders directly).
     pub fn poll(&mut self) -> bool {
-        let Some(rx) = &self.rx else { return false };
         let mut dirty = false;
         let mut done = false;
         let mut changed_from = None;
-        while let Ok(msg) = rx.try_recv() {
+        // The folder's own listing; the tree's folders are read on their own, below.
+        while let Some(Ok(msg)) = self.rx.as_ref().map(Receiver::try_recv) {
             match msg {
                 LoadMsg::Chunk(generation, mut chunk) => {
                     if generation == self.generation {
@@ -336,11 +456,21 @@ impl Tab {
         }
         if done {
             self.rx = None;
-        }
-        if done {
             crate::columns::fill_new_listing(self);
+            // The tree lays its rows out under the folder's entries as they now are.
+            self.tree.touch();
         }
-        if let Some(before) = changed_from {
+        // The folders open in the tree, read in the background as this one is.
+        let (arrived, read_again) = self.tree.poll();
+        dirty |= arrived;
+        if self.tree.is_on() && (changed_from.is_some() || read_again) {
+            // In the tree a change is measured over every row shown: what was laid out before
+            // (the rows are still as they were) against what is laid out now.
+            let before = self.tree.flat(changed_from.as_deref().unwrap_or(&self.listing.entries));
+            self.tree.touch();
+            self.tree_sync();
+            self.note_change(before);
+        } else if let Some(before) = changed_from {
             self.note_change(before);
         }
         dirty
@@ -368,13 +498,16 @@ pub struct Pane {
     pub closed_tabs: Vec<PathBuf>,
     /// The folder whose view was last applied, the zoom it was, and the views' generation then
     /// (see `views::Views::sync`). Not saved.
-    pub view_for: Option<(PathBuf, f32, u64)>,
+    pub view_for: Option<(PathBuf, crate::views::Look, u64)>,
     /// A tab just closed, shrinking out of the tab strip where it stood: its place, title,
     /// whether it was the open one, and since when. Not saved.
     pub closing_tab: Option<(usize, String, bool, std::time::Instant)>,
-    /// The disk map shown instead of the list or grid (Ctrl+3), with the walk it is drawn
-    /// from. Saved as whether it was showing.
+    /// The disk map shown instead of the list, tree or grid (Ctrl+4), with the walk it is
+    /// drawn from. Saved as whether it was showing.
     pub map: Option<crate::diskmap::Map>,
+    /// The list shows its folders' contents in place (the tree view, Ctrl+3). Only for the
+    /// list: a zoom into the grid shows the grid, and zooming back out the tree again.
+    pub tree: bool,
 }
 
 impl Pane {
@@ -392,6 +525,7 @@ impl Pane {
             view_for: None,
             closing_tab: None,
             map: None,
+            tree: false,
         }
     }
 
@@ -469,6 +603,21 @@ impl Pane {
 
     pub fn is_grid(&self) -> bool {
         self.zoom >= GRID_THRESHOLD
+    }
+
+    /// The list is shown as a tree.
+    pub fn is_tree(&self) -> bool {
+        self.tree && !self.is_grid()
+    }
+
+    /// How this pane shows its folder, as the folder views remember it.
+    pub fn look(&self) -> crate::views::Look {
+        crate::views::Look { zoom: self.zoom, tree: self.tree }
+    }
+
+    pub fn set_look(&mut self, look: crate::views::Look) {
+        self.zoom = look.zoom;
+        self.tree = look.tree;
     }
 }
 
@@ -682,6 +831,7 @@ impl Workspace {
         pane.tabs = vec![tab];
         if let Some(like) = self.panes.get(like) {
             pane.zoom = like.zoom;
+            pane.tree = like.tree;
             pane.show_hidden = like.show_hidden;
         }
         let new_idx = self.panes.len();
@@ -880,6 +1030,9 @@ struct SessionPane {
     /// The disk map was showing; it is read again on the next start.
     #[serde(default)]
     map: bool,
+    /// The list was a tree; which folders were open in it is not kept.
+    #[serde(default)]
+    tree: bool,
 }
 
 pub const DEFAULT_SIDEBAR_W: f32 = 220.0;
@@ -966,6 +1119,7 @@ pub fn save(ws: &Workspace, wait: bool) {
                 col_extra_w: p.col_extra_w.iter().map(|(c, w)| (c.id().to_string(), *w)).collect(),
                 zoom: p.zoom,
                 map: p.map.is_some(),
+                tree: p.tree,
             })
             .collect(),
         tree: clone_tree(&ws.tree),
@@ -1040,6 +1194,7 @@ pub fn single_like_session(path: PathBuf) -> Workspace {
     if let Some(from) = saved.panes.get(saved.active.min(saved.panes.len().saturating_sub(1))) {
         let pane = ws.active_pane();
         pane.zoom = from.zoom;
+        pane.tree = from.tree;
         pane.show_hidden = from.show_hidden;
         pane.col_name_w = from.col_name_w;
         pane.col_size_w = from.col_size_w;
@@ -1091,6 +1246,7 @@ pub fn load(fallback: PathBuf) -> Workspace {
                     view_for: None,
                     closing_tab: None,
                     map: sp.map.then(crate::diskmap::Map::new),
+                    tree: sp.tree,
                 }
             })
             .collect();
@@ -1508,6 +1664,50 @@ mod tests {
         assert!(tab.typeahead.is_empty());
         assert!(!tab.recursive);
         assert!(!tab.search_open);
+    }
+
+    /// Polls `tab` (and lays its tree out) until `done` says so, or two seconds have gone.
+    fn wait(tab: &mut Tab, done: impl Fn(&Tab) -> bool) -> bool {
+        for _ in 0..400 {
+            tab.poll();
+            tab.tree_sync();
+            if done(tab) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn the_folders_open_in_the_tree_survive_back_and_forward() {
+        let root = std::env::temp_dir().join(format!("vx-tree-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("A/Deep")).unwrap();
+        std::fs::create_dir_all(root.join("B")).unwrap();
+        std::fs::write(root.join("A/x.txt"), "x").unwrap();
+        let mut tab = Tab::new(root.clone());
+        tab.tree.set_on(true);
+        assert!(wait(&mut tab, |t| t.rx.is_none()));
+        tab.tree.open(&root.join("A"));
+        assert!(wait(&mut tab, |t| t.find("A/x.txt").is_some()), "an open folder's rows are named from the tab's folder");
+        assert!(tab.find("A/Deep").is_some_and(|e| e.is_dir));
+
+        tab.navigate(root.join("B"));
+        assert!(tab.find("A/x.txt").is_none(), "another folder shows none of them");
+        tab.back();
+        assert!(wait(&mut tab, |t| t.find("A/x.txt").is_some()), "back in the folder, A is open again");
+        tab.forward();
+        tab.back();
+        assert!(wait(&mut tab, |t| t.find("A/x.txt").is_some()), "and after Forward and Back again");
+
+        // Closing a folder lets go of what was marked inside it, and marks the folder instead.
+        tab.selection = ["A/x.txt".to_string()].into_iter().collect();
+        tab.select_anchor = Some("A/x.txt".into());
+        tab.tree_close(&root.join("A"));
+        assert_eq!(tab.selection.iter().collect::<Vec<_>>(), [&"A".to_string()]);
+        assert_eq!(tab.select_anchor.as_deref(), Some("A"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

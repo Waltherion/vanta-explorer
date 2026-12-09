@@ -96,6 +96,20 @@ impl DirSize {
             .expect("spawn dirsize thread");
     }
 
+    /// Stops a count going on under `mountpoint`, before the drive there is unmounted: the walk
+    /// holds the folders it is reading open.
+    pub fn stop_under(&mut self, mountpoint: &std::path::Path) {
+        if !self.roots.iter().any(|r| r.starts_with(mountpoint)) {
+            return;
+        }
+        if let Some(c) = self.cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.roots.clear();
+        self.rx = None;
+        self.done = true;
+    }
+
     pub fn poll(&mut self) -> bool {
         if self.done || self.rx.is_none() {
             return false;

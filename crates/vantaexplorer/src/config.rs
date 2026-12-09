@@ -1,6 +1,6 @@
 //! Explorer's settings: `~/.config/vanta/explorer.jsonc` over the shared palette in
 //! `colors.jsonc`, with `explorer.local.jsonc` over both (see `vanta_config::layers`). The
-//! appearance comes out as a `Config`, the behaviour (date format, terminal, icon themes) as
+//! appearance comes out as a `Config`, the behavior (date format, terminal, icon themes) as
 //! `settings::Settings`; both are read from the same layered files and reloaded together.
 //!
 //! Reloading polls the files rather than watching them, which is deliberate: theme switchers
@@ -20,8 +20,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub const DEFAULT_CONFIG: &str = r##"// Vanta Explorer (JSONC: comments and trailing commas are fine).
 //
-// Colours and font come from colors.jsonc, shared by every Vanta app. Written here, they apply
-// to Explorer alone. Behaviour (date format, terminal, icon themes) belongs to this machine and
+// Colors and font come from colors.jsonc, shared by every Vanta app. Written here, they apply
+// to Explorer alone. Behavior (date format, terminal, icon themes) belongs to this machine and
 // is in explorer.local.jsonc. Where the interface puts SDR white on an HDR screen is shared by
 // every Vanta app, in display.jsonc. Changes are picked up within a second, without a restart.
 //
@@ -96,8 +96,8 @@ pub const DEFAULT_LOCAL: &str = r##"// Vanta Explorer, this machine only: kept w
   // switches it off for a look at the real thing. A light theme always shows pages as they are.
   // "darkPages": "off",
 
-  // List or grid, and its size, remembered for each folder: Pictures can stay a grid while
-  // everything else is a list. Right-click a folder, Folder view, to use its view in its
+  // List, tree or grid, and its size, remembered for each folder: Pictures can stay a grid
+  // while everything else is a list. Right-click a folder, Folder view, to use its view in its
   // subfolders too or for every folder. "pane": each pane keeps one view, whatever it shows.
   // "viewPer": "folder",
 
@@ -108,17 +108,19 @@ pub const DEFAULT_LOCAL: &str = r##"// Vanta Explorer, this machine only: kept w
 
   // Motion that shows where you went: into a folder its list slides in from the right and
   // pushes the old one out to the left, out of it the other way; a jump somewhere else fades
-  // over. The marking moved by the keys glides to its new place, in the list, the sidebar,
-  // menus, the palette and dialogs. Quick, and never in the way: what you move to takes clicks
-  // and keys from the first frame. false: no motion.
+  // over. A folder opened in the tree unfolds, its rows fading in as the ones below glide down,
+  // and folds away again when closed. The marking moved by the keys glides to its new place, in
+  // the list, the sidebar, menus, the palette and dialogs. Quick, and never in the way: what you
+  // move to takes clicks and keys from the first frame. false: no motion.
   // "animations": true,
 
   // More columns in the list, after Name, Size and Modified. Free (read with the folder):
   // "type", "extension", "created", "accessed", "permissions", "owner", "group", "target"
   // (where a link points). Read from the files in the background as they come into view:
   // "items" (in a folder), "dimensions" (images and video), "duration" (video and audio),
-  // "pages" (PDF), "git" (the file's state in its repository). "usage": a bar for each entry's
-  // share of the folder, with folderSizes below. Right-click a title to tick columns on and
+  // "color" (images and video: PQ, HLG, Linear, SDR or Gain map, the primaries, and the peak in
+  // nits when the file says it; HDR in the accent), "pages" (PDF), "git" (the file's state in
+  // its repository). "usage": a bar for each entry's share of the folder, with folderSizes below. Right-click a title to tick columns on and
   // off, kept until this setting is changed. Drag a title to move its column; when the
   // columns are wider than the pane, the list scrolls sideways (Shift and the wheel). The trash
   // shows where each item came from and when it was trashed by itself. [] for Name, Size and
@@ -144,6 +146,23 @@ pub const DEFAULT_LOCAL: &str = r##"// Vanta Explorer, this machine only: kept w
   // Tint every second row in the list view so a wide row is easier to follow across columns.
   // false: plain background on every row.
   // "alternatingRows": true,
+
+  // Actions of your own in the right-click menu, under Actions. Each has a "name", a
+  // "command" and what it is "on". The command is the program and its arguments, in which
+  //   {file}  the item's path      {name}  its name     {stem}  its name without extension
+  //   {ext}   its extension        {dir}   the folder it is in
+  //   {files} every marked item: the command runs once with all of them (an argument that is
+  //           "{files}" alone becomes one argument each); without it, once for each item.
+  // Written as one string instead of a list, the command is run by sh -c, the paths quoted, so
+  // pipes and && work. "on": extensions ("jpg"), "file", "folder", or "here" for the menu of
+  // the folder itself (right-click its background, where {file} and {dir} are that folder).
+  // Left out: any marked files or folders. It runs in the background in the item's folder; a
+  // line says when it is done, or why it failed. For example:
+  //   { "name": "Shrink to 1920 px", "command": ["magick", "{file}", "-resize", "1920x1920>",
+  //     "{dir}/{stem}-1920.{ext}"], "on": ["jpg", "jpeg", "png", "webp"] },
+  //   { "name": "Compare", "command": ["meld", "{files}"] },
+  //   { "name": "Checksums", "command": "sha256sum -- {files} > SHA256SUMS", "on": ["file"] },
+  // "actions": [],
 }
 "##;
 
@@ -183,7 +202,7 @@ impl Default for Ui {
     }
 }
 
-/// The appearance, colours as `#aarrggbb`.
+/// The appearance, colors as `#aarrggbb`.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub background: String,
@@ -258,7 +277,7 @@ impl Config {
     }
 }
 
-/// Appearance and behaviour, from the files as they are now. Written with their commented
+/// Appearance and behavior, from the files as they are now. Written with their commented
 /// defaults on first run.
 pub fn load() -> (Config, Settings) {
     layers::seed_app("explorer", DEFAULT_CONFIG, DEFAULT_LOCAL);
@@ -282,7 +301,8 @@ impl Watcher {
     }
 
     pub fn poll(&mut self) -> Option<(Config, Settings)> {
-        if self.last_check.elapsed() < POLL_INTERVAL {
+        // The settings window just wrote: read at once, so the change shows behind it.
+        if self.last_check.elapsed() < POLL_INTERVAL && !crate::settings_file::take_written() {
             return None;
         }
         self.last_check = Instant::now();
@@ -369,7 +389,7 @@ mod tests {
         assert_eq!(Settings::from_value(&v).date_format, Settings::default().date_format);
     }
 
-    /// Colours are hand-edited, so a typo must degrade rather than crash.
+    /// Colors are hand-edited, so a typo must degrade rather than crash.
     #[test]
     fn bad_colour_falls_back() {
         let v = vanta_config::jsonc::parse(r#"{ "color": { "background": "not a colour" } }"#).unwrap();

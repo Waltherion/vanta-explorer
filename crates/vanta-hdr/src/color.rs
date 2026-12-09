@@ -27,7 +27,7 @@ pub enum Primaries {
     DisplayP3,
 }
 
-/// SMPTE ST 2084 EOTF. Returns a normalised 0..1 value where 1.0 = 10000 nits.
+/// SMPTE ST 2084 EOTF. Returns a normalized 0..1 value where 1.0 = 10000 nits.
 pub fn pq_eotf(c: f32) -> f32 {
     const M1: f32 = 2610.0 / 16384.0;
     const M2: f32 = 2523.0 / 4096.0 * 128.0;
@@ -46,7 +46,7 @@ pub fn pq_eotf(c: f32) -> f32 {
     (num / den).powf(1.0 / M1)
 }
 
-/// ARIB STD-B67 (HLG) inverse OETF -> scene linear, normalised so 1.0 = nominal peak.
+/// ARIB STD-B67 (HLG) inverse OETF -> scene linear, normalized so 1.0 = nominal peak.
 pub fn hlg_scene_linear(c: f32) -> f32 {
     const A: f32 = 0.17883277;
     const B: f32 = 0.28466892;
@@ -84,7 +84,7 @@ pub fn lin_chan(c: f32, tf: Tf) -> f32 {
         Tf::Pq => pq_eotf(c) * 10000.0 / REFERENCE_NITS,
         // HLG is relative: nominal peak 1000 nits, with the display's system gamma of 1.2 at
         // that peak (BT.2100), which puts 75% signal on reference white. Applied per channel,
-        // exact for greys.
+        // exact for grays.
         Tf::Hlg => hlg_scene_linear(c).powf(1.2) * 1000.0 / REFERENCE_NITS,
         // Already scene-linear (EXR, Radiance): 1.0 IS reference white.
         Tf::Linear => c,
@@ -164,7 +164,7 @@ pub fn to_bt709(rgb: [f32; 3], p: Primaries) -> [f32; 3] {
 /// Read transfer function and primaries out of an ICC profile description.
 ///
 /// THE critical heuristic: real HDR photos out of Lightroom set
-/// CICP = unspecified and describe the colour space ONLY in the ICC profile. Without this,
+/// CICP = unspecified and describe the color space ONLY in the ICC profile. Without this,
 /// such exports decode as plain sRGB and look wrong.
 #[cfg(feature = "icc")]
 pub fn tf_from_icc(icc: &[u8]) -> Option<(Tf, Option<Primaries>)> {
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn primaries_conversions_preserve_neutral() {
-        // A neutral grey must stay neutral through either matrix.
+        // A neutral gray must stay neutral through either matrix.
         for f in [bt2020_to_bt709, p3_to_bt709] {
             let out = f([0.5, 0.5, 0.5]);
             for c in out {
@@ -354,7 +354,7 @@ mod embedded_tests {
         let icc = adobe_rgb();
         assert_eq!(embedded(&icc), Embedded::Other);
         assert_eq!(embedded(&Profile::new_srgb().icc().unwrap()), Embedded::Srgb);
-        // White, mid grey and the profile's own green, with alpha that must stay put.
+        // White, mid gray and the profile's own green, with alpha that must stay put.
         let mut px = vec![1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.25, 0.0, 1.0, 0.0, 1.0];
         assert!(convert_to_linear_bt2020(&icc, &mut px));
         for c in &px[0..3] {

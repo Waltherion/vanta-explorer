@@ -1,7 +1,7 @@
 //! `probe <file>...` decodes and reports what was detected.
 //! `probe --encode <in> <out> [quality]` decodes, then writes it back out in the format the
 //! output extension names, so the encoders can be checked against other tools' readers.
-//! A binary so the colour pipeline can be checked against real files without a GPU.
+//! A binary so the color pipeline can be checked against real files without a GPU.
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -58,5 +58,8 @@ fn main() {
             }
             Err(e) => println!("{}\n  FAILED: {e}", path.display()),
         }
+        // What the header alone says, which is what a file manager's column goes by.
+        let t = std::time::Instant::now();
+        println!("  header: {:?}  {:?}", vanta_hdr::decode::color_info(path), t.elapsed());
     }
 }

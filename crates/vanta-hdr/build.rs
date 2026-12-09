@@ -1,4 +1,4 @@
-//! Bind against the system libavif and libraw.
+//! Bind against the system libavif and libraw, and link the system libwebp.
 //!
 //! The libavif-sys crate always builds libavif (and dav1d) from source via cmake/meson, which
 //! bloats the build graph. Every distribution ships libavif, so we generate bindings against
@@ -10,6 +10,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var_os("CARGO_FEATURE_RAW").is_some() {
         bind_libraw();
+    }
+    if std::env::var_os("CARGO_FEATURE_WEBP").is_some() {
+        link_libwebp();
     }
     // Only the `avif` feature needs libavif; without it the crate has no C dependency here.
     if std::env::var_os("CARGO_FEATURE_AVIF").is_none() {
@@ -46,6 +49,14 @@ fn main() {
     bindings
         .write_to_file(out.join("avif.rs"))
         .expect("write bindings");
+}
+
+/// libwebp's simple encoding calls are five functions that have kept their signatures since 0.1,
+/// so they are declared by hand (see `webp.rs`) and only the library is looked up here.
+fn link_libwebp() {
+    if let Err(e) = pkg_config::Config::new().probe("libwebp") {
+        panic!("system libwebp not found ({e}); install libwebp's development files (Arch: libwebp, Debian/Ubuntu: libwebp-dev, Fedora: libwebp-devel)");
+    }
 }
 
 /// libraw reads what a camera actually recorded. Its C API is small and stable, but the

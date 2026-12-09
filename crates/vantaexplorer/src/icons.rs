@@ -51,7 +51,7 @@ fn desktop_themes() -> Vec<String> {
 }
 
 /// How often the desktop's icon theme is asked for again, when the settings leave it to the
-/// desktop. A desktop may change it a moment after the colours (Omarchy does, once the new
+/// desktop. A desktop may change it a moment after the colors (Omarchy does, once the new
 /// theme is in place), so the config reload alone would catch the old one.
 const DESKTOP_THEME_CHECK: Duration = Duration::from_secs(2);
 
@@ -135,9 +135,9 @@ impl IconCache {
     /// Detect that the icon theme itself was repainted, and drop the cache when it was.
     ///
     /// This must NOT be driven off the config reload. A desktop that recolours its icons on a
-    /// theme switch does it in the background, after the colours themselves have changed.
+    /// theme switch does it in the background, after the colors themselves have changed.
     /// Invalidating on the config change re-reads the icons before they have been repainted and
-    /// caches the outgoing theme's colours, so folder colours end up permanently one theme
+    /// caches the outgoing theme's colors, so folder colors end up permanently one theme
     /// behind. Watching the icon files' mtimes removes the race, whenever the repaint finishes.
     ///
     /// Returns true when the cache was dropped, so the caller can force a redraw.
@@ -434,8 +434,8 @@ fn is_png(p: &Path) -> bool {
 }
 
 /// A theme drawn in PNG rather than SVG (Yaru, the one Omarchy uses): the pixels as they are,
-/// scaled to `px`. A bitmap cannot take the theme's text colour the way an SVG does; a theme
-/// like that comes in the colours it was made in, and a desktop that wants other colours picks
+/// scaled to `px`. A bitmap cannot take the theme's text color the way an SVG does; a theme
+/// like that comes in the colors it was made in, and a desktop that wants other colors picks
 /// another variant of it, which `poll_theme` notices.
 ///
 /// Such themes ship a few fixed sizes (Yaru: 16, 24, 32, 48 and 256), and the lookup may land
@@ -456,7 +456,7 @@ fn bitmap(themes: &[String], name: &str, path: &Path, px: u32) -> Option<egui::C
     Some(fit(img, px))
 }
 
-/// Scaled so the longer side is `px`, kept in proportion and centred on a square of `px`.
+/// Scaled so the longer side is `px`, kept in proportion and centered on a square of `px`.
 fn fit(img: image::RgbaImage, px: u32) -> egui::ColorImage {
     let (w, h) = img.dimensions();
     let s = px as f32 / w.max(h).max(1) as f32;

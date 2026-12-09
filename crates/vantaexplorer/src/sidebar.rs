@@ -2,11 +2,12 @@
 //! trash among them), and the user's own Places sections.
 //!
 //! Config lives in ~/.config/vanta/explorer-sidebar.jsonc, a real file that no theme links to.
-//! Section content is user data and must survive theme switches; only colours come from the
+//! Section content is user data and must survive theme switches; only colors come from the
 //! theme. Order, collapsed state and hidden built-ins are all persisted there too, because
 //! reordering is part of the feature rather than a preference hidden in a dialog.
 
 use crate::drives::Drives;
+use crate::mounting::{self, Volume};
 use crate::glyph::{self, Glyph};
 use crate::icons::IconCache;
 use crate::model::human_size;
@@ -138,13 +139,44 @@ struct Row {
     indent: f32,
     /// Block device to eject, when this row is a removable drive. None = no button.
     eject: Option<String>,
+    /// A drive's row in Mounted Disks, mounted or not: what its menu offers.
+    drive: Option<DriveRow>,
+}
+
+/// What a drive's row knows beyond the place it opens.
+#[derive(Clone)]
+struct DriveRow {
+    /// Not mounted: what a click mounts (or unlocks, when it is locked). Drawn dimmed.
+    volume: Option<Volume>,
+    /// Mounted: its device, mountpoint and name, for Unmount and Safely remove.
+    mounted: Option<(String, PathBuf, String)>,
+    /// Its menu offers Unmount: not in /etc/fstab, not a system path, and udisks manages it.
+    unmountable: bool,
+    /// What "Hide" remembers it by; empty: it cannot be hidden (a system mount, or no UUID).
+    keys: Vec<String>,
+    /// Hidden, and shown only because "Show hidden drives" is on. Drawn faded.
+    hidden: bool,
+    /// A mount, unlock or unmount of it is running: a spinner, and clicks wait.
+    busy: bool,
+}
+
+impl Row {
+    fn volume(&self) -> Option<&Volume> {
+        self.drive.as_ref()?.volume.as_ref()
+    }
 }
 
 pub struct Sidebar {
     pub config: SidebarConfig,
-    /// Set by an eject click during show(); main.rs takes it after, because show() only
-    /// has a shared borrow of Drives and the eject needs a mutable one.
-    pending_eject: Option<String>,
+    /// Set by a click on a drive (mount, unmount, safely remove) during show(); main.rs takes it
+    /// after, because show() only has a shared borrow of Drives and the action needs a mutable
+    /// one, and unmounting first moves the tabs that are on the drive.
+    pending_drive: Option<mounting::Request>,
+    /// Drives taken out of the list with "Hide" (`mounting::hidden`).
+    hidden_drives: mounting::hidden::Hidden,
+    /// "Show hidden drives" in the section's menu: the hidden ones are listed, faded, so one can
+    /// be brought back. Not kept: it is for the moment of bringing one back.
+    show_hidden_drives: bool,
     /// "Empty Trash" was chosen on the Trash entry this frame.
     pending_empty_trash: bool,
     /// A folder "Disk map" was chosen on this frame.
@@ -192,7 +224,9 @@ impl Sidebar {
 
     pub fn new() -> Self {
         Self {
-            pending_eject: None,
+            pending_drive: None,
+            hidden_drives: mounting::hidden::Hidden::load(),
+            show_hidden_drives: false,
             pending_empty_trash: false,
             pending_disk_map: None,
             config: SidebarConfig::load(),
@@ -208,8 +242,12 @@ impl Sidebar {
         }
     }
 
-    /// Picks up hand edits to explorer-sidebar.jsonc. Returns true when something changed.
+    /// Picks up hand edits to explorer-sidebar.jsonc, and drives hidden or shown again in
+    /// another window. Returns true when something changed.
     pub fn poll(&mut self) -> bool {
+        if self.hidden_drives.poll() {
+            return true;
+        }
         if self.last_check.elapsed() < Duration::from_millis(500) {
             return false;
         }
@@ -224,12 +262,15 @@ impl Sidebar {
         true
     }
 
-    /// Returns a path when the user clicked an entry.
-    /// `current_dir` is the active pane's folder, "Add current folder" uses it, which keeps
-    /// Places editable without needing a file dialog.
-    /// The device an eject button was clicked for this frame, if any.
-    pub fn take_eject_request(&mut self) -> Option<String> {
-        self.pending_eject.take()
+    /// Whether a drive known by these keys is hidden (the palette leaves those out too).
+    pub fn is_hidden(&self, keys: &[String]) -> bool {
+        self.hidden_drives.contains(keys)
+    }
+
+    /// What was asked of a drive this frame, if anything: mount one, unmount or safely remove
+    /// one.
+    pub fn take_drive_request(&mut self) -> Option<mounting::Request> {
+        self.pending_drive.take()
     }
 
     /// The folder "Disk map" was chosen on this frame, if any.
@@ -243,7 +284,7 @@ impl Sidebar {
     }
 
     /// The sections a folder can be added to from the file view's menu: Special Folders and the
-    /// user's own, with what each holds now so the menu can grey out where it already is.
+    /// user's own, with what each holds now so the menu can gray out where it already is.
     pub fn targets(&self) -> Vec<Target> {
         self.config
             .sections
@@ -286,6 +327,9 @@ impl Sidebar {
         }
     }
 
+    /// Returns a path when the user clicked an entry.
+    /// `current_dir` is the active pane's folder, "Add current folder" uses it, which keeps
+    /// Places editable without needing a file dialog.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -493,6 +537,20 @@ impl Sidebar {
                                         }
                                     });
                                 }
+                                // Hidden drives listed again, faded, so one can be shown again.
+                                if section.id.as_deref() == Some("mounted") {
+                                    ui.separator();
+                                    let any = !self.hidden_drives.is_empty() || self.show_hidden_drives;
+                                    let mut on = self.show_hidden_drives;
+                                    if ui
+                                        .add_enabled(any, egui::Checkbox::new(&mut on, "Show hidden drives"))
+                                        .on_disabled_hover_text("No drive is hidden; right-click one and choose Hide")
+                                        .changed()
+                                    {
+                                        self.show_hidden_drives = on;
+                                        ui.close();
+                                    }
+                                }
                                 if !section.is_builtin() {
                                     ui.separator();
                                     if ui.button("Rename").clicked() {
@@ -520,13 +578,23 @@ impl Sidebar {
                     let editable = custom || section.id.as_deref() == Some("special");
                     for (ri, row) in rows.iter().enumerate() {
                         let (action, resp) = draw_row(ui, row, icons, theme, ppp);
+                        let open = |clicked: &mut Option<PathBuf>, pending: &mut Option<mounting::Request>| match row.volume() {
+                            // A drive not mounted: mounted, then opened (main.rs), unless an action
+                            // on it is already running.
+                            Some(v) => {
+                                if !row.drive.as_ref().is_some_and(|d| d.busy) {
+                                    *pending = Some(mounting::Request::Mount(v.clone()));
+                                }
+                            }
+                            None => *clicked = Some(row.path.clone()),
+                        };
                         match action {
-                            RowAction::Open => clicked = Some(row.path.clone()),
-                            RowAction::Eject => self.pending_eject = row.eject.clone(),
+                            RowAction::Open => open(&mut clicked, &mut self.pending_drive),
+                            RowAction::Eject => self.pending_drive = unmount_request(row, true),
                             RowAction::None => {}
                         }
                         // Plain labels (Today, Yesterday) are not entries.
-                        let entry = !row.icons.is_empty() && !row.path.as_os_str().is_empty();
+                        let entry = !row.icons.is_empty() && (!row.path.as_os_str().is_empty() || row.volume().is_some());
                         let here = entry && {
                             if shown_here.is_none() && row.path == current_dir {
                                 shown_here = Some(seen);
@@ -535,30 +603,37 @@ impl Sidebar {
                         };
                         if here && k.enter {
                             // Opened, and back to the pane to look at it.
-                            clicked = Some(row.path.clone());
+                            open(&mut clicked, &mut self.pending_drive);
                             self.focused = false;
                         }
                         let key_at = (here && k.menu).then(|| resp.rect.left_bottom() + egui::vec2(24.0, 0.0));
                         if !editable {
-                            // A drive's menu: what takes its room, and a removable one's eject
-                            // button, for the keys.
-                            if entry && (self.persist || row.eject.is_some()) {
-                                let (mut eject, mut map) = (false, false);
-                                crate::browser::context_popup(&resp, crate::browser::right_click_opens(&resp), key_at, |ui| {
-                                    if self.persist && ui.button("Disk map").on_hover_text("What takes the room on it").clicked() {
-                                        map = true;
-                                        ui.close();
+                            // A drive's menu: mount it, what takes its room, unmount it, a
+                            // removable one's eject button for the keys, and hide it.
+                            if entry {
+                                let menu = drive_menu(row, self.persist);
+                                if menu.any() {
+                                    let mut picked = None;
+                                    crate::browser::context_popup(&resp, crate::browser::right_click_opens(&resp), key_at, |ui| {
+                                        picked = menu.show(ui);
+                                    });
+                                    match picked {
+                                        Some(DriveAction::Mount) => open(&mut clicked, &mut self.pending_drive),
+                                        Some(DriveAction::DiskMap) => self.pending_disk_map = Some(row.path.clone()),
+                                        Some(DriveAction::Unmount) => self.pending_drive = unmount_request(row, false),
+                                        Some(DriveAction::Eject) => self.pending_drive = unmount_request(row, true),
+                                        Some(DriveAction::Hide) => {
+                                            if let Some(d) = &row.drive {
+                                                self.hidden_drives.hide(&d.keys);
+                                            }
+                                        }
+                                        Some(DriveAction::Unhide) => {
+                                            if let Some(d) = &row.drive {
+                                                self.hidden_drives.unhide(&d.keys);
+                                            }
+                                        }
+                                        None => {}
                                     }
-                                    if row.eject.is_some() && ui.button("Safely remove").clicked() {
-                                        eject = true;
-                                        ui.close();
-                                    }
-                                });
-                                if eject {
-                                    self.pending_eject = row.eject.clone();
-                                }
-                                if map {
-                                    self.pending_disk_map = Some(row.path.clone());
                                 }
                             }
                             continue;
@@ -731,30 +806,73 @@ impl Sidebar {
 
     fn rows_for(&self, section: &Section, drives: &Drives) -> Vec<Row> {
         match section.id.as_deref() {
-            Some("mounted") => drives
-                .mounts()
-                .iter()
-                .map(|m| Row {
-                    label: m.display_name(),
-                    path: m.mountpoint.clone(),
-                    icons: m.kind.icon_names().iter().map(|s| (*s).to_string()).collect(),
-                    usage: Some((
-                        m.percent_used() / 100.0,
-                        format!(
-                            "{} / {}  ·  {:.0}%",
-                            human_size(m.used),
-                            human_size(m.total),
-                            m.percent_used()
-                        ),
-                    )),
-                    indent: INDENT,
-                    eject: m.ejectable.then(|| m.device.clone()),
-                })
-                .collect(),
+            Some("mounted") => self.drive_rows(drives),
             Some("remote") => self.rows_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default(),
             Some("special") => self.special_list(section),
             _ => section.paths.iter().map(|p| folder_row(expand(p), INDENT)).collect(),
         }
+    }
+
+    /// Mounted Disks: the mounted drives, then the ones that are not mounted, dimmed. Hidden
+    /// ones only while "Show hidden drives" is on.
+    fn drive_rows(&self, drives: &Drives) -> Vec<Row> {
+        let busy = drives.busy();
+        let mut rows = Vec::new();
+        for m in drives.mounts() {
+            let keys = if m.system { Vec::new() } else { m.keys() };
+            let hidden = !keys.is_empty() && self.hidden_drives.contains(&keys);
+            if hidden && !self.show_hidden_drives {
+                continue;
+            }
+            let name = m.display_name();
+            rows.push(Row {
+                label: name.clone(),
+                path: m.mountpoint.clone(),
+                icons: m.kind.icon_names().iter().map(|s| (*s).to_string()).collect(),
+                usage: Some((
+                    m.percent_used() / 100.0,
+                    format!(
+                        "{} / {}  ·  {:.0}%",
+                        human_size(m.used),
+                        human_size(m.total),
+                        m.percent_used()
+                    ),
+                )),
+                indent: INDENT,
+                eject: m.ejectable.then(|| m.device.clone()),
+                drive: Some(DriveRow {
+                    volume: None,
+                    mounted: Some((m.device.clone(), m.mountpoint.clone(), name)),
+                    unmountable: m.unmountable && drives.known(&m.device).is_some(),
+                    keys,
+                    hidden,
+                    busy: busy == Some(m.device.as_str()),
+                }),
+            });
+        }
+        for v in drives.volumes() {
+            let hidden = self.hidden_drives.contains(&v.keys);
+            if hidden && !self.show_hidden_drives {
+                continue;
+            }
+            rows.push(Row {
+                label: v.name.clone(),
+                path: PathBuf::new(),
+                icons: v.kind.icon_names().iter().map(|s| (*s).to_string()).collect(),
+                usage: None,
+                indent: INDENT,
+                eject: None,
+                drive: Some(DriveRow {
+                    volume: Some(v.clone()),
+                    mounted: None,
+                    unmountable: false,
+                    keys: v.keys.clone(),
+                    hidden,
+                    busy: busy == Some(v.object.as_str()),
+                }),
+            });
+        }
+        rows
     }
 
     /// Special Folders as shown: in the order the file keeps, the folders xdg-user-dirs names
@@ -788,7 +906,7 @@ impl Sidebar {
 pub struct Target {
     pub index: usize,
     pub title: String,
-    /// What the section shows now, to grey out the sections a folder is already in.
+    /// What the section shows now, to gray out the sections a folder is already in.
     pub paths: Vec<PathBuf>,
 }
 
@@ -804,6 +922,7 @@ fn folder_row(path: PathBuf, indent: f32) -> Row {
         usage: None,
         indent,
         eject: None,
+        drive: None,
     }
 }
 
@@ -839,6 +958,105 @@ fn remove_entry(sec: &mut Section, path: &Path, from_desktop: bool) -> bool {
     sec.paths.len() != before
 }
 
+/// What a drive's right-click menu can do.
+#[derive(Clone, Copy, PartialEq)]
+enum DriveAction {
+    Mount,
+    DiskMap,
+    Unmount,
+    Eject,
+    Hide,
+    Unhide,
+}
+
+/// The items a drive's menu has, worked out from its row before the menu is drawn.
+struct DriveMenu {
+    /// Not mounted: "Mount and open", or "Unlock..." for a locked one.
+    mount: Option<&'static str>,
+    disk_map: bool,
+    unmount: bool,
+    eject: bool,
+    hide: bool,
+    unhide: bool,
+    /// An action on it is running: the rest wait.
+    busy: bool,
+}
+
+/// What `row`'s menu offers. `persist`: this is the file manager, not the chooser, which shows
+/// the places but changes nothing about them.
+fn drive_menu(row: &Row, persist: bool) -> DriveMenu {
+    let d = row.drive.as_ref();
+    let volume = row.volume();
+    DriveMenu {
+        mount: volume.map(|v| if v.locked { "Unlock..." } else { "Mount and open" }),
+        disk_map: persist && volume.is_none(),
+        unmount: d.is_some_and(|d| d.unmountable),
+        eject: row.eject.is_some(),
+        hide: persist && d.is_some_and(|d| !d.keys.is_empty() && !d.hidden),
+        unhide: persist && d.is_some_and(|d| d.hidden),
+        busy: d.is_some_and(|d| d.busy),
+    }
+}
+
+impl DriveMenu {
+    fn any(&self) -> bool {
+        self.mount.is_some() || self.disk_map || self.unmount || self.eject || self.hide || self.unhide
+    }
+
+    /// Draws the items, in groups with a line between them. Returns the one picked.
+    fn show(&self, ui: &mut egui::Ui) -> Option<DriveAction> {
+        let mut picked = None;
+        let mut first = true;
+        let mut group = |ui: &mut egui::Ui, items: &[(bool, &str, &str, DriveAction)]| {
+            if !items.iter().any(|i| i.0) {
+                return;
+            }
+            if !first {
+                ui.separator();
+            }
+            first = false;
+            for &(shown, label, hover, action) in items {
+                if !shown {
+                    continue;
+                }
+                let waits = self.busy && action != DriveAction::DiskMap && action != DriveAction::Hide && action != DriveAction::Unhide;
+                let mut r = ui.add_enabled(!waits, egui::Button::new(label));
+                if !hover.is_empty() {
+                    r = r.on_hover_text(hover);
+                }
+                if r.clicked() {
+                    picked = Some(action);
+                    ui.close();
+                }
+            }
+        };
+        group(ui, &[(self.mount.is_some(), self.mount.unwrap_or(""), "", DriveAction::Mount)]);
+        group(ui, &[(self.disk_map, "Disk map", "What takes the room on it", DriveAction::DiskMap)]);
+        group(
+            ui,
+            &[
+                (self.unmount, "Unmount", "Tabs open on it go to the home folder first", DriveAction::Unmount),
+                (self.eject, "Safely remove", "Unmount it and power it off, so it can be pulled out", DriveAction::Eject),
+            ],
+        );
+        group(
+            ui,
+            &[
+                (self.hide, "Hide", "\"Show hidden drives\" in the section's menu brings it back", DriveAction::Hide),
+                (self.unhide, "Show again", "", DriveAction::Unhide),
+            ],
+        );
+        picked
+    }
+}
+
+/// Unmounting (`eject`: and powering off) the drive on `row`; nothing while an action on it runs.
+fn unmount_request(row: &Row, eject: bool) -> Option<mounting::Request> {
+    let d = row.drive.as_ref().filter(|d| !d.busy)?;
+    let (device, mountpoint, name) = d.mounted.clone()?;
+    Some(mounting::Request::Unmount { device, mountpoint, name, eject })
+}
+
 /// What the user did on an entry row with the left button; the right button's menu is the
 /// caller's, on the response this hands back.
 #[derive(PartialEq)]
@@ -868,8 +1086,27 @@ fn draw_row(
 
     let usage_h = if row.usage.is_some() { 16.0 } else { 0.0 };
     let height = ROW_H + usage_h;
-    let (rect, resp) =
+    let (rect, mut resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
+    // A drive not mounted is dimmed, and a hidden one shown for the moment fainter still.
+    let drive = row.drive.as_ref();
+    let busy = drive.is_some_and(|d| d.busy);
+    let hidden = drive.is_some_and(|d| d.hidden);
+    let volume = row.volume();
+    let fade = if hidden {
+        0.35
+    } else if volume.is_some() {
+        0.55
+    } else {
+        1.0
+    };
+    if let Some(v) = volume {
+        let what = if v.locked { "Encrypted: click to unlock and open it" } else { "Not mounted: click to mount and open it" };
+        resp = resp.on_hover_text(format!("{what}\n{}, {}", crate::mounting::volumes::size_text(v.size), v.fstype));
+    }
+    if hidden {
+        resp = resp.on_hover_text("Hidden: right-click it and choose Show again");
+    }
     if resp.hovered() {
         ui.painter().rect_filled(rect, 2.0, theme.accent.gamma_multiply(0.18));
     }
@@ -888,7 +1125,7 @@ fn draw_row(
             tex,
             icon_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
+            egui::Color32::WHITE.gamma_multiply(fade),
         );
     }
 
@@ -897,9 +1134,18 @@ fn draw_row(
     let mut action = RowAction::None;
     let mut text_right = rect.max.x - 16.0;
 
+    // An action running on the drive: a spinner where its button would be.
+    let slot = egui::Rect::from_min_size(egui::pos2(text_right - 16.0, rect.min.y + 3.0), egui::vec2(16.0, 16.0));
+    if busy {
+        egui::Spinner::new().size(12.0).color(theme.accent).paint_at(ui, slot.shrink(2.0));
+        text_right -= 18.0;
+    } else if volume.is_some_and(|v| v.locked) {
+        glyph::paint(ui.painter(), slot, Glyph::Lock, theme.text.gamma_multiply(0.6 * fade));
+        text_right -= 18.0;
+    }
     // Eject, for removable drives. Same right-aligned slot the reorder controls use, and it
     // shrinks text_right the same way, forgetting that is how the label paints over it.
-    if row.eject.is_some() {
+    if row.eject.is_some() && !busy {
         let btn = egui::Rect::from_min_size(
             egui::pos2(text_right - 16.0, rect.min.y + 3.0),
             egui::vec2(16.0, 16.0),
@@ -925,7 +1171,7 @@ fn draw_row(
         egui::Align2::LEFT_CENTER,
         label,
         egui::TextStyle::Body.resolve(ui.style()),
-        theme.text,
+        theme.text.gamma_multiply(fade),
     );
 
     // Capacity bar plus used/total/percent, as in the Dolphin reference.
@@ -961,7 +1207,7 @@ fn draw_row(
     if action != RowAction::None {
         return (action, resp);
     }
-    if resp.clicked() && !row.path.as_os_str().is_empty() {
+    if resp.clicked() && (!row.path.as_os_str().is_empty() || volume.is_some()) {
         (RowAction::Open, resp)
     } else {
         (RowAction::None, resp)
@@ -998,7 +1244,8 @@ fn remote_rows() -> Vec<Row> {
                 path,
                 usage: None,
                 indent: INDENT,
-                    eject: None,
+                eject: None,
+                drive: None,
             });
         }
     }
@@ -1015,7 +1262,8 @@ fn special_rows() -> Vec<Row> {
         icons: vec!["user-home".into()],
         usage: None,
         indent: INDENT,
-                    eject: None,
+        eject: None,
+        drive: None,
     }];
 
     let dirs = [
@@ -1045,7 +1293,8 @@ fn special_rows() -> Vec<Row> {
             icons: vec![icon.into(), "inode-directory".into()],
             usage: None,
             indent: INDENT * 2.0,
-                    eject: None,
+            eject: None,
+            drive: None,
         });
     }
 
@@ -1057,8 +1306,9 @@ fn special_rows() -> Vec<Row> {
         usage: None,
         indent: INDENT,
         eject: None,
+        drive: None,
     });
-    // The trash view is the home trash's files/ folder; browser.rs recognises it and swaps
+    // The trash view is the home trash's files/ folder; browser.rs recognizes it and swaps
     // in Restore / Empty Trash for the usual menu.
     let trash = crate::fileops::trash_files_dir();
     if trash.is_dir() {
@@ -1068,7 +1318,8 @@ fn special_rows() -> Vec<Row> {
             icons: vec!["user-trash".into()],
             usage: None,
             indent: INDENT,
-                    eject: None,
+            eject: None,
+            drive: None,
         });
     }
     out
@@ -1179,7 +1430,9 @@ mod tests {
     fn adding_a_removed_special_folder_back_puts_it_where_it_was() {
         let mut sb = Sidebar {
             config: SidebarConfig { sections: vec![special(&["/h", "/h/Music", "/h/Videos"])] },
-            pending_eject: None,
+            pending_drive: None,
+            hidden_drives: mounting::hidden::Hidden::at(None),
+            show_hidden_drives: false,
             pending_empty_trash: false,
             pending_disk_map: None,
             renaming: None,

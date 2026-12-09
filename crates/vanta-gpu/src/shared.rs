@@ -2,7 +2,7 @@
 //! format modifier, with its memory exported as a dmabuf.
 //!
 //! A screen capture through shared memory arrives flattened to SDR, because the compositor has to
-//! convert it for a buffer that carries no colour of its own. A dmabuf is the output's own kind of
+//! convert it for a buffer that carries no color of its own. A dmabuf is the output's own kind of
 //! buffer, so this is the route a capture has to take if the light in it is to survive. The image
 //! is tiled the way the graphics card wants (compositors generally offer no linear layout), so it is read back
 //! with an ordinary copy on the device rather than by mapping it.

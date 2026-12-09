@@ -1,6 +1,7 @@
 //! Background reading for the columns that open files or walk folders (`columns::Column`):
-//! how many items a folder holds, a picture's or video's size and length, a PDF's pages, the
-//! files' state in git, and with `folderSizes` everything inside a folder added up.
+//! how many items a folder holds, a picture's or video's size and length, its color (HDR or
+//! not), a PDF's pages, the files' state in git, and with `folderSizes` everything inside a
+//! folder added up.
 //!
 //! Asked for as rows are drawn, like the thumbnails: what is not known yet is queued, the rows
 //! show nothing there until it is, and what scrolled away before its turn is never read. Two
@@ -18,6 +19,8 @@ pub enum Kind {
     Items,
     /// A picture's, video's or sound's size and length.
     Media,
+    /// A picture's or video's transfer function, primaries and brightness, from its header.
+    Color,
     /// A PDF's pages.
     Pages,
     /// The state in git of everything in a folder.
@@ -30,6 +33,7 @@ pub enum Kind {
 pub enum Value {
     Count(u64),
     Media(Option<(u32, u32)>, Option<f64>),
+    Color(vanta_hdr::decode::ColorInfo),
     Pages(u32),
     /// Name in the folder, and its state ("modified", "untracked" ...). A folder holding
     /// changed files is "modified".
@@ -120,6 +124,7 @@ fn read(path: &Path, kind: Kind) -> Value {
                 None => Value::Nothing,
             }
         }
+        Kind::Color => vanta_hdr::decode::color_info(path).map_or(Value::Nothing, Value::Color),
         Kind::Pages => {
             let pages = glib::filename_to_uri(path, None)
                 .ok()
@@ -220,6 +225,14 @@ pub fn get(path: &Path, kind: Kind, stamp: u64) -> Option<Value> {
             p.wanted.push(key);
         }
         None
+    })
+}
+
+/// Puts a value in as if a worker had read it, for tests that need one known.
+#[cfg(test)]
+pub fn insert_known(path: &Path, kind: Kind, stamp: u64, value: Value) {
+    PROBES.with(|p| {
+        p.borrow_mut().get_or_insert_with(start).done.insert((path.to_path_buf(), kind, stamp), value);
     })
 }
 

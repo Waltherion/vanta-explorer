@@ -5,11 +5,14 @@
 //! colorspace (observed on NVIDIA), and manual wp-color-management tagging on top is a fatal
 //! protocol error; HDR<->SDR switching recreates the swapchain instead.
 
+mod actions;
+mod admin;
 mod apps;
 mod archive;
 mod batchrename;
 mod browser;
 mod colstate;
+mod contents;
 mod columns;
 mod probe;
 mod chooser;
@@ -17,6 +20,7 @@ mod config;
 mod dir_size;
 mod diskmap;
 mod help;
+mod here;
 mod palette;
 mod docs;
 mod drives;
@@ -27,15 +31,20 @@ mod glyph;
 mod hdrmon;
 mod icons;
 mod model;
+mod mounting;
 mod office;
 mod panes;
+mod peek;
 mod preview;
 mod props;
 mod recent;
 mod settings;
+mod settings_file;
+mod settings_ui;
 mod sidebar;
 mod text;
 mod thumbs;
+mod tree;
 mod views;
 mod windows;
 mod vk;
@@ -63,6 +72,10 @@ fn main() -> Result<()> {
     // glibc's default threshold those come from per-thread heaps that keep what is freed. Mapped
     // instead, they go back to the system when done.
     unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
+    // Started by polkit as root for an administrator tab: the helper, and nothing else.
+    if std::env::args().nth(1).as_deref() == Some(admin::HELPER_FLAG) {
+        admin::helper_main();
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // Crashes must never be silent: the app is usually launched from a keybind, so stderr
@@ -86,6 +99,11 @@ fn main() -> Result<()> {
             }
         }
     }));
+
+    if std::env::args().skip(1).any(|a| a == "-h" || a == "--help") {
+        println!("{}", usage());
+        return Ok(());
+    }
 
     let probe = std::env::args().any(|a| a == "--probe");
 
@@ -165,7 +183,13 @@ fn main() -> Result<()> {
 
     let (cfg, prefs) = config::load();
     // `vantaexplorer <path>`: the first argument that is not a flag (the probes have returned).
-    let start_folder = args.iter().skip(1).find(|a| !a.starts_with("--")).filter(|_| choosing.is_none()).cloned();
+    // `--here` asks Hyprland for the terminal in front and opens the folder its shell is in, or
+    // the home folder when there is none, as if that folder had been named.
+    let here = args.iter().any(|a| a == "--here").then(|| here::folder().unwrap_or_else(panes::home_dir));
+    let start_folder = here
+        .map(|d| d.to_string_lossy().into_owned())
+        .or_else(|| args.iter().skip(1).find(|a| !a.starts_with("--")).cloned())
+        .filter(|_| choosing.is_none());
     let session = if choosing.is_none() && start_folder.is_none() { panes::lock_session() } else { None };
     // The chooser is one pane on the folder it was asked for, with its own few preferences; it
     // neither reads nor writes the file manager's session.
@@ -177,6 +201,7 @@ fn main() -> Result<()> {
             ws.sidebar_width = remembered.sidebar_width;
             let pane = ws.active_pane();
             pane.zoom = remembered.zoom;
+            pane.tree = remembered.tree;
             pane.show_hidden = remembered.show_hidden;
             ws
         }
@@ -200,10 +225,10 @@ fn main() -> Result<()> {
     // The chooser reads the folders' views and never writes them; what it remembers itself is
     // its fallback. A first start seeds the views with what the panes show, so nothing changes.
     let views = match &chooser {
-        Some(_) => views::Views::load(false, chooser_prefs.zoom, &[]),
+        Some(_) => views::Views::load(false, views::Look { zoom: chooser_prefs.zoom, tree: chooser_prefs.tree }, &[]),
         None => {
-            let seed: Vec<_> = ws.panes.iter().map(|p| (p.tab_ref().path().to_path_buf(), p.zoom)).collect();
-            views::Views::load(true, panes::DEFAULT_ZOOM, &seed)
+            let seed: Vec<_> = ws.panes.iter().map(|p| (p.tab_ref().path().to_path_buf(), p.look())).collect();
+            views::Views::load(true, views::Look::list(panes::DEFAULT_ZOOM), &seed)
         }
     };
     let theme = browser::Theme::from_config(&cfg);
@@ -248,12 +273,15 @@ fn main() -> Result<()> {
             redo: Vec::new(),
             reversing: std::collections::HashMap::new(),
             toast: None,
+            admin_wanted: None,
             editor: None,
             editor_prompt: None,
             edit_next: false,
             close_now: false,
             refresh_preview: false,
             views,
+            mount_dialog: None,
+            unmount_next: None,
         },
         thumbs: std::cell::RefCell::new(thumbs::Thumbs::new()),
         dir_size: dir_size::DirSize::new(),
@@ -340,7 +368,7 @@ struct OpsState {
     /// Renaming several at once (F2 with more than one selected).
     batch_rename: Option<batchrename::State>,
     /// The names a batch rename gave, to select once the folder shows them.
-    renamed: Option<Vec<String>>,
+    renamed: Option<Vec<std::path::PathBuf>>,
     /// Ctrl+Shift+P, while it is open.
     palette: Option<palette::Palette>,
     /// A command chosen in the palette, pressed at the start of the next frame.
@@ -362,6 +390,8 @@ struct OpsState {
     reversing: std::collections::HashMap<u64, Reversal>,
     /// Short-lived status-bar message after an undo/redo.
     toast: Option<(String, std::time::Instant)>,
+    /// A folder to open in a new administrator tab, asked for this frame.
+    admin_wanted: Option<std::path::PathBuf>,
     /// A file open for editing in the preview pane.
     editor: Option<editor::Editor>,
     /// A question about the edits: unsaved when leaving, or changed on disk at save.
@@ -372,8 +402,13 @@ struct OpsState {
     close_now: bool,
     /// A file was saved or reloaded in the editor: the preview reads it again.
     refresh_preview: bool,
-    /// Each folder's view (list or grid, and its size).
+    /// Each folder's view (list, tree or grid, and its size).
     views: views::Views,
+    /// A drive's passphrase being asked for, or whether to mount it read-only.
+    mount_dialog: Option<mounting::dialog::Dialog>,
+    /// A drive to unmount once Explorer has let go of it: its tabs have been moved, and the
+    /// next turn of the loop drops the folder watches and the rest before the unmount starts.
+    unmount_next: Option<mounting::Request>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -432,6 +467,72 @@ struct OpUi {
     error: Option<String>,
     /// The operation went through, but `error` lists what it left out: shown until dismissed.
     finished: bool,
+    /// Waiting behind others on the same drive; not started yet.
+    queued: bool,
+    paused: bool,
+    /// Bytes a second, smoothed, and the last reading it was worked out from.
+    rate: f64,
+    last: Option<(std::time::Instant, u64)>,
+    /// The folder it failed in, for opening it as administrator when rights were missing.
+    folder: Option<std::path::PathBuf>,
+}
+
+impl OpUi {
+    fn new(id: u64, kind: fileops::OpKind, total_items: u64) -> Self {
+        Self { id, kind, total_bytes: 0, total_items, bytes_done: 0, items_done: 0, current: String::new(), error: None, finished: false, queued: true, paused: false, rate: 0.0, last: None, folder: None }
+    }
+
+    /// Takes in a new count of bytes done, and works out the speed from it: a reading at least
+    /// a quarter second after the last one, blended into what was known, so one slow file does
+    /// not make the estimate jump.
+    fn progress(&mut self, bytes: u64, now: std::time::Instant) {
+        self.bytes_done = bytes;
+        if self.paused {
+            self.last = Some((now, bytes));
+            return;
+        }
+        match self.last {
+            None => self.last = Some((now, bytes)),
+            Some((at, was)) => {
+                let dt = now.duration_since(at).as_secs_f64();
+                if dt >= 0.25 {
+                    let now_rate = bytes.saturating_sub(was) as f64 / dt;
+                    self.rate = if self.rate == 0.0 { now_rate } else { self.rate * 0.75 + now_rate * 0.25 };
+                    self.last = Some((now, bytes));
+                }
+            }
+        }
+    }
+
+    /// "1.2 GiB of 4.0 GiB · 118.4 MiB/s · 25 s left", as far as it is known.
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.total_bytes > 0 {
+            parts.push(format!("{} of {}", model::human_size(self.bytes_done), model::human_size(self.total_bytes)));
+        } else if self.total_items > 1 {
+            parts.push(format!("{} of {}", self.items_done, self.total_items));
+        }
+        if self.paused {
+            parts.push("paused".into());
+        } else if self.rate > 1.0 && self.total_bytes > 0 {
+            parts.push(format!("{}/s", model::human_size(self.rate as u64)));
+            let left = self.total_bytes.saturating_sub(self.bytes_done) as f64 / self.rate;
+            parts.push(time_left(left));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// "25 s left", "4 min left", "1 h 12 min left".
+fn time_left(secs: f64) -> String {
+    let s = secs.round() as u64;
+    if s < 60 {
+        format!("{} s left", s.max(1))
+    } else if s < 3600 {
+        format!("{} min left", s.div_ceil(60))
+    } else {
+        format!("{} h {} min left", s / 3600, (s % 3600) / 60)
+    }
 }
 
 struct Gfx {
@@ -604,7 +705,13 @@ impl ApplicationHandler for App {
                     winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyV)
                 );
                 if is_v {
-                    self.paste_key = true;
+                    // Ctrl+Shift+V pastes links instead, told apart here for the same reason as
+                    // Ctrl+Alt+C: egui-winit makes both keystrokes the same Paste event.
+                    if self.winit_mods.shift_key() {
+                        gfx.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new(browser::PASTE_LINK_KEY), true));
+                    } else {
+                        self.paste_key = true;
+                    }
                     self.needs_draw = true;
                     // Text for a text field. egui-winit's own clipboard is off (see vanta_wl::dnd), so
                     // the paste event is ours to make.
@@ -773,24 +880,24 @@ impl ApplicationHandler for App {
         let mut dirty =
             std::mem::take(&mut self.needs_draw) || (self.focused && now >= self.egui_repaint_at);
 
-        // Live refresh: watch the folder every visible pane shows, reload the ones that
-        // changed underneath us. A tab still streaming is left alone and retried later:
-        // reloading mid-stream would only restart the same scan.
+        // Live refresh: watch the folder every visible pane shows, and the folders open in it
+        // in the tree, and reload the ones that changed underneath us. A folder still streaming
+        // is left alone and retried later: reloading mid-stream would only restart the same scan.
         self.watch
-            .sync(self.ws.panes.iter().map(|p| p.tabs[p.active_tab].path()));
+            .sync(self.ws.panes.iter().flat_map(|p| p.tabs[p.active_tab].shown_folders()));
         for dir in self.watch.poll() {
             let mut deferred = false;
             for pane in &mut self.ws.panes {
                 let tab = &mut pane.tabs[pane.active_tab];
-                if tab.path() != dir {
+                if !tab.shown_folders().any(|f| f == dir) {
                     continue;
                 }
-                if tab.rx.is_some() {
+                if tab.busy(&dir) {
                     deferred = true;
                 } else {
                     log::debug!("live reload: {}", dir.display());
-                    tab.reload();
-                    if let Some(map) = &pane.map {
+                    tab.refresh(&dir);
+                    if let Some(map) = pane.map.as_ref().filter(|_| tab.path() == dir) {
                         map.refresh(&dir);
                     }
                     dirty = true;
@@ -815,12 +922,18 @@ impl ApplicationHandler for App {
                 None => req.reply("error: unknown request"),
             }
         }
-        if let Some(done) = self.drives.take_eject_result() {
-            let msg = match done {
-                Ok(dev) => format!("{dev} can be removed"),
-                Err(e) => format!("Eject failed: {e}"),
-            };
-            self.ops_state.toast = Some((msg, Instant::now()));
+        // A drive to unmount: its tabs were moved last frame, and the watch on them dropped
+        // just now (`watch.sync` above). Let go of the rest, then unmount.
+        if let Some(mounting::Request::Unmount { device, mountpoint, name, eject }) = self.ops_state.unmount_next.take() {
+            mounting::release(&mountpoint, &mut self.preview, &mut self.dir_size);
+            let known = self.drives.known(&device).cloned();
+            if !self.drives.start(mounting::Job::Unmount { device, mountpoint, name, eject, known }) {
+                self.ops_state.toast = Some(("Another drive is still being mounted or unmounted".into(), Instant::now()));
+            }
+            dirty = true;
+        }
+        if let Some(done) = self.drives.take_done() {
+            mount_done(done, &mut self.ws, &mut self.ops_state);
             dirty = true;
         }
         if self.dir_size.poll() {
@@ -875,23 +988,25 @@ impl ApplicationHandler for App {
         while let Ok(ev) = self.ops_state.ops.rx.try_recv() {
             dirty = true;
             match ev {
+                fileops::Event::Queued { id, kind, items } => {
+                    self.ops_state.active.push(OpUi::new(id, kind, items));
+                }
                 fileops::Event::Started {
                     id,
                     kind,
                     total_bytes,
                     total_items,
                 } => {
-                    self.ops_state.active.push(OpUi {
-                        id,
-                        kind,
-                        total_bytes,
-                        total_items,
-                        bytes_done: 0,
-                        items_done: 0,
-                        current: String::new(),
-                        error: None,
-                        finished: false,
-                    });
+                    if !self.ops_state.active.iter().any(|o| o.id == id) {
+                        self.ops_state.active.push(OpUi::new(id, kind, total_items));
+                    }
+                    if let Some(op) = self.ops_state.active.iter_mut().find(|o| o.id == id) {
+                        op.queued = false;
+                        op.kind = kind;
+                        op.total_bytes = total_bytes;
+                        op.total_items = total_items;
+                        op.last = Some((std::time::Instant::now(), 0));
+                    }
                 }
                 fileops::Event::Progress {
                     id,
@@ -900,7 +1015,7 @@ impl ApplicationHandler for App {
                     current,
                 } => {
                     if let Some(op) = self.ops_state.active.iter_mut().find(|o| o.id == id) {
-                        op.bytes_done = bytes_done;
+                        op.progress(bytes_done, std::time::Instant::now());
                         op.items_done = items_done;
                         op.current = current;
                     }
@@ -950,13 +1065,20 @@ impl ApplicationHandler for App {
                     affected,
                 } => {
                     self.ops_state.reversing.remove(&id);
+                    let folder = self.ops_state.ops.folder_of(id);
                     if let Some(op) = self.ops_state.active.iter_mut().find(|o| o.id == id) {
                         op.error = Some(error);
+                        op.folder = folder.or_else(|| affected.last().cloned());
                     }
                     self.ops_state.ops.forget(id);
                     reload_affected(&mut self.ws, &affected);
                 }
             }
+        }
+        dirty |= admin_tick(&mut self.ws, &mut self.ops_state, &gfx.egui_ctx);
+        if let Some(line) = actions::take_done().pop() {
+            self.ops_state.toast = Some((line, std::time::Instant::now()));
+            dirty = true;
         }
         let mut dnd_waiting = false;
         if let Some(d) = &mut gfx.dnd {
@@ -1117,7 +1239,7 @@ impl App {
         prefs.preview_w = self.ws.preview_w;
         prefs.sidebar_width = self.ws.sidebar_width;
         let pane = self.ws.active_pane();
-        (prefs.zoom, prefs.show_hidden) = (pane.zoom, pane.show_hidden);
+        (prefs.zoom, prefs.tree, prefs.show_hidden) = (pane.zoom, pane.tree, pane.show_hidden);
         match outcome {
             chooser::Outcome::Chosen(paths) => {
                 prefs.remember(&app, pane.tab_ref().path());
@@ -1372,6 +1494,7 @@ fn draw(
         || app_ops.pending_conflict.is_some()
         || app_ops.pending_error.is_some()
         || app_ops.editor_prompt.is_some()
+        || app_ops.mount_dialog.is_some()
         || chooser.as_ref().is_some_and(|c| c.replace.is_some());
     let mut dialog_tab = None;
     if asking {
@@ -1416,6 +1539,8 @@ fn draw(
     // The UI reports where the preview image goes and which file it wants; both are read
     // back after the pass so the HDR layer can draw underneath it next. File operations
     // likewise queue as actions and execute here, after all borrows are released.
+    // The preview's mark says "SDR (tone mapped)" for an HDR picture on an SDR screen.
+    gfx.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new(browser::HDR_SCREEN), hdr_out));
     let hdr_rect = std::cell::Cell::new(browser::HdrPlaces::default());
     let want_preview = std::cell::Cell::new(None);
     let actions = std::cell::RefCell::new(Vec::new());
@@ -1469,6 +1594,9 @@ fn draw(
             }
             browser::Action::Toast(msg) => {
                 app_ops.toast = Some((msg, std::time::Instant::now()));
+            }
+            browser::Action::OpenAdmin(folder) => {
+                app_ops.admin_wanted = Some(folder);
             }
             browser::Action::EmptyTrash => {
                 app_ops.pending_delete = Some((Confirm::EmptyTrash, false));
@@ -1535,6 +1663,21 @@ fn draw(
                     }
                 }
             }
+            browser::Action::PasteLink { dest } => {
+                let files = match gfx.dnd.as_mut() {
+                    Some(d) => d.clipboard_files(),
+                    None => app_ops.clipboard.clone(),
+                };
+                // A cut stays on the clipboard: a link takes nothing away from where it points.
+                if let Some((paths, _)) = files {
+                    match link_refusal(&paths, &dest) {
+                        Some(why) => app_ops.toast = Some((why.to_string(), std::time::Instant::now())),
+                        None => {
+                            app_ops.ops.submit(fileops::Request::new(fileops::OpKind::Link, paths, Some(dest)));
+                        }
+                    }
+                }
+            }
             browser::Action::OpenDropMenu { sources, dest } => {
                 if let Some(pos) = gfx.egui_ctx.pointer_interact_pos() {
                     app_ops.drop_menu = Some((sources, dest, pos));
@@ -1596,6 +1739,11 @@ fn draw(
                 app_ops.redo.clear();
             }
             browser::Action::AddToSidebar { index, path } => sidebar.add(index, &path),
+            browser::Action::Custom(name, commands) => {
+                let ctx = gfx.egui_ctx.clone();
+                app_ops.toast = Some((format!("{name}..."), std::time::Instant::now()));
+                actions::run(name, commands, move || ctx.request_repaint());
+            }
             browser::Action::OpenTerminal(dir) => {
                 let dir_s = dir.to_string_lossy().into_owned();
                 let Some((terminal, args)) = settings.terminal_command() else {
@@ -1669,6 +1817,8 @@ fn draw(
         primaries: preview::primaries_index(p.primaries),
         exposure: 1.0,
         opacity: p.opacity,
+        hdr: p.hdr,
+        as_sdr: p.as_sdr,
     };
     let places = hdr_rect.get();
     let hdr_draw = places.current.map(to_draw);
@@ -1779,7 +1929,11 @@ fn app_ui(
     // Any modal up? Computed before anything reads the keyboard, so dialogs and panes cannot
     // both act on the same keystroke.
     help::handle_key(root.ctx());
+    if chooser.is_none() {
+        settings_ui::handle_key(root.ctx());
+    }
     let dialog_open = help::is_open(root.ctx())
+        || settings_ui::is_open(root.ctx())
         || app_ops.pending_delete.is_some()
         || app_ops.pending_conflict.is_some()
         || app_ops.pending_error.is_some()
@@ -1787,6 +1941,7 @@ fn app_ui(
         || app_ops.properties.is_some()
         || app_ops.batch_rename.is_some()
         || app_ops.editor_prompt.is_some()
+        || app_ops.mount_dialog.is_some()
         || chooser.as_ref().is_some_and(|c| c.replace.is_some());
     // The command palette: not over another dialog, and not in the file chooser, which keeps
     // only some of the commands.
@@ -1978,8 +2133,7 @@ fn app_ui(
         );
         let mut bar_ui = root.new_child(egui::UiBuilder::new().max_rect(bar_rect).layout(egui::Layout::top_down(egui::Align::Min)));
         let tab = ws.active_pane().tab_ref();
-        let marked: Vec<(std::path::PathBuf, bool)> =
-            tab.listing.entries.iter().filter(|e| tab.selection.contains(&e.name)).map(|e| (e.path.clone(), e.is_dir)).collect();
+        let marked = browser::selected_entries(tab);
         let here = tab.path().to_path_buf();
         c.show_bar(&mut bar_ui, theme, &here, &marked, modal_open);
     }
@@ -2022,9 +2176,8 @@ fn app_ui(
         // The same question the trash view's own Empty Trash asks.
         app_ops.pending_delete = Some((Confirm::EmptyTrash, false));
     }
-    if let Some(device) = sidebar.take_eject_request() {
-        app_ops.toast = Some((format!("Ejecting {device}..."), std::time::Instant::now()));
-        drives.eject(device);
+    if let Some(req) = sidebar.take_drive_request() {
+        drive_request(req, ws, drives, app_ops);
     }
     if sidebar.focused && root.input(|i| i.pointer.any_pressed()) && root.ctx().pointer_interact_pos().is_some_and(|p| !side_rect.contains(p)) {
         sidebar.focus(false);
@@ -2165,7 +2318,7 @@ fn app_ui(
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         let active = &ws.panes[ws.active.min(ws.panes.len() - 1)];
-        browser::show_preview(&mut pui, active, &view);
+        browser::show_preview(&mut pui, active, &view, icons);
         if can_show {
             app_ops.preview_rect = Some(prect.with_max_x(body_right));
         } else {
@@ -2228,16 +2381,21 @@ fn app_ui(
     }
 
     ops_windows(root.ctx(), app_ops, theme);
-    // A batch just renamed: the folder read again, and the new names selected.
-    if let Some(names) = app_ops.renamed.take() {
+    mount_dialog(root.ctx(), app_ops, drives, theme);
+    // A batch just renamed: the folder read again, and the new names selected (by their path
+    // from the folder, for rows in a folder open in the tree).
+    if let Some(paths) = app_ops.renamed.take() {
         let tab = ws.active_pane().tab();
-        tab.reload();
-        tab.selection = names.into_iter().collect();
+        tab.reload_all();
+        let here = tab.path().to_path_buf();
+        tab.selection = paths.iter().filter_map(|p| p.strip_prefix(&here).ok()).map(|p| p.to_string_lossy().into_owned()).collect();
     }
     help::show(root.ctx(), theme, &settings.date_format);
+    settings_ui::show(root.ctx(), theme, settings);
     if let Some(p) = app_ops.palette.as_mut() {
         let (preview_open, sidebar_shown) = (ws.preview_open, !ws.sidebar_hidden);
         let grid = ws.active_pane().zoom >= panes::GRID_THRESHOLD;
+        let tree = ws.active_pane().is_tree();
         let map = ws.active_pane().map.is_some();
         let hidden = ws.active_pane().show_hidden;
         let closed: Vec<std::path::PathBuf> = ws.active_pane().closed_tabs.iter().rev().filter(|p| p.is_dir()).cloned().collect();
@@ -2297,6 +2455,7 @@ fn app_ui(
             preview: preview_open,
             sidebar: sidebar_shown,
             grid,
+            tree,
             map,
             sorts,
             sort: tab.listing.sort,
@@ -2313,6 +2472,9 @@ fn app_ui(
             per_folder_view,
             view_own: view_own.is_some(),
             view_subfolders: view_own.is_some_and(|v| v.subfolders),
+            hdr_preview: preview.is_hdr && matches!(preview.shown, preview::Shown::Hdr),
+            sdr_preview: preview.show_sdr.get(),
+            volumes: drives.volumes().filter(|v| !sidebar.is_hidden(&v.keys)).cloned().collect(),
             marked: ws.active_pane().tab_ref().selection.len(),
             clipboard: clipboard_filled_flag,
             panes: ws.panes.len(),
@@ -2365,11 +2527,39 @@ fn app_ui(
                 }
             }
             Some(palette::Pick::Fire(palette::Fire::Menu(m))) => palette_menu(m, ws, actions_out),
+            Some(palette::Pick::Fire(palette::Fire::PreviewSdr)) => preview.show_sdr.set(!preview.show_sdr.get()),
+            Some(palette::Pick::Fire(palette::Fire::Select(how))) => {
+                let pane = ws.active_pane();
+                let visible = browser::visible_indices(pane.tab_ref(), pane.show_hidden, chooser.as_ref());
+                let n = match how {
+                    palette::Select::SameType => browser::select_same_type(pane.tab(), &visible),
+                    palette::Select::Invert => browser::invert_selection(pane.tab(), &visible),
+                };
+                if n == 0 {
+                    actions_out.borrow_mut().push(browser::Action::Toast("Nothing marked".into()));
+                }
+            }
+            Some(palette::Pick::SelectMatching(pattern)) => {
+                let pane = ws.active_pane();
+                let visible = browser::visible_indices(pane.tab_ref(), pane.show_hidden, chooser.as_ref());
+                if browser::select_where(pane.tab(), &visible, |e| browser::glob_match(&pattern, &e.name)) == 0 {
+                    actions_out.borrow_mut().push(browser::Action::Toast(format!("Nothing matches {pattern}")));
+                }
+            }
+            Some(palette::Pick::NewFile(template)) => {
+                let tab = ws.active_pane().tab();
+                let action = match template {
+                    Some(t) => browser::create_from_template(tab, &t),
+                    None => browser::create_here(tab, false),
+                };
+                actions_out.borrow_mut().push(action);
+            }
             Some(palette::Pick::Fire(f)) => {
                 app_ops.palette_fire = Some(f);
                 root.ctx().request_repaint();
             }
             Some(palette::Pick::Go(path)) => ws.active_pane().tab().navigate(path),
+            Some(palette::Pick::Mount(volume)) => drive_request(mounting::Request::Mount(volume), ws, drives, app_ops),
             Some(palette::Pick::Sort(key, ascending)) => {
                 let tab = ws.active_pane().tab();
                 tab.listing.sort = model::SortSpec { key, ascending };
@@ -2459,8 +2649,8 @@ fn app_ui(
                         app_ops.views.set_subfolders(&here, on);
                     }
                     palette::FolderViewPick::Default => {
-                        let zoom = app_ops.views.effective(&here);
-                        app_ops.views.set_default(zoom);
+                        let look = app_ops.views.effective(&here);
+                        app_ops.views.set_default(look);
                     }
                     palette::FolderViewPick::Forget => {
                         app_ops.views.forget(&here);
@@ -2496,6 +2686,17 @@ fn palette_menu(m: palette::Menu, ws: &mut panes::Workspace, actions: &std::cell
         palette::Menu::NewFile => browser::create_here(tab, false),
         palette::Menu::Restore => browser::Action::Restore(paths),
         palette::Menu::EmptyTrash => browser::Action::EmptyTrash,
+        palette::Menu::SearchContents => {
+            tab.search_open = true;
+            tab.recursive = true;
+            tab.contents = true;
+            tab.reload();
+            return;
+        }
+        palette::Menu::OpenAdmin => {
+            let marked_folder = (paths.len() == 1 && paths[0].is_dir()).then(|| paths[0].clone());
+            browser::Action::OpenAdmin(marked_folder.unwrap_or_else(|| tab.path().to_path_buf()))
+        }
     };
     actions.borrow_mut().push(action);
 }
@@ -2525,12 +2726,7 @@ fn status_bar(
     let tab = pane.tab_ref();
     let count = tab.selection.len();
     if count > 0 {
-        let selected = || {
-            tab.listing
-                .entries
-                .iter()
-                .filter(|e| tab.selection.contains(&e.name))
-        };
+        let selected = || tab.entries().filter(|e| tab.selection.contains(&e.name));
         let (_, dirs, file_bytes) = model::selection_totals(selected());
         // The folder walk is driven by the preview panel; the status bar just reads whatever
         // result is on hand for this same selection, so the two agree and only one walk runs.
@@ -2559,20 +2755,28 @@ fn status_bar(
             if settled { "" } else { "..." }
         ));
     } else {
-        let visible = tab.listing.entries.iter().filter(|e| browser::entry_visible(e, pane.show_hidden, "", None, chooser)).count();
+        // In the tree, every row shown counts, those in open folders too.
+        let visible = browser::shown_count(tab, pane.show_hidden, chooser);
         ui.label(format!("{visible} items"));
     }
 
     // View mode + zoom for the active pane, so ctrl+scroll has visible feedback.
-    let (is_grid, zoom) = {
+    let (is_grid, is_tree, zoom) = {
         let p = ws.active_pane();
-        (p.is_grid(), p.zoom)
+        (p.is_grid(), p.is_tree(), p.zoom)
     };
     let preview_open = ws.preview_open;
     let mut toggled = false;
     let mut toggle_view = false;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.add_space(8.0);
+        // The settings, at the window's own corner: they are the whole window's, not a pane's.
+        if chooser.is_none() {
+            if glyph::button(ui, glyph::Glyph::Gear, true, "Settings (Ctrl+,)", theme.text.gamma_multiply(0.75), theme.accent_text) {
+                settings_ui::open(ui.ctx());
+            }
+            ui.add_space(2.0);
+        }
         if ui
             .selectable_label(preview_open, "Preview")
             .on_hover_text("Preview panel")
@@ -2587,11 +2791,11 @@ fn status_bar(
                 is_grid,
                 egui::RichText::new(format!(
                     "{}  {:.0}px",
-                    if is_grid { "Grid" } else { "List" },
+                    if is_grid { "Grid" } else if is_tree { "Tree" } else { "List" },
                     zoom
                 )),
             )
-            .on_hover_text("Click to switch list/grid. ctrl+scroll in a pane zooms.")
+            .on_hover_text("Click to switch between the list (or tree) and the grid. ctrl+scroll in a pane zooms.")
             .clicked()
         {
             toggle_view = true;
@@ -2661,7 +2865,27 @@ fn inverse_request(rec: &fileops::UndoRecord) -> Option<fileops::Request> {
             pairs: vec![(to.clone(), from.clone())],
             ..Default::default()
         }),
+        UndoAction::Mode(before) if !before.is_empty() => Some(Request {
+            kind: OpKind::SetMode,
+            modes: before.clone(),
+            ..Default::default()
+        }),
         _ => None,
+    }
+}
+
+/// Why links to `sources` cannot be made in `dest`, if they cannot: the trash holds only what
+/// was trashed, an archive is not changed from here, and a link to what is in an archive (or
+/// unpacked from one for the clipboard) would point at nothing that lasts.
+fn link_refusal(sources: &[std::path::PathBuf], dest: &std::path::Path) -> Option<&'static str> {
+    if fileops::in_trash(dest) {
+        Some("Links cannot be made in the trash")
+    } else if archive::split(dest).is_some() {
+        Some("Links cannot be made in an archive")
+    } else if sources.iter().any(|s| archive::inside(s) || fileops::is_trashed(s)) {
+        Some("Cannot link to what is in an archive or the trash")
+    } else {
+        None
     }
 }
 
@@ -2674,6 +2898,7 @@ fn describe(rec: &fileops::UndoRecord) -> String {
         UndoAction::Trashed(t) => format!("trashing of {} item(s)", t.len()),
         UndoAction::Restored(r) => format!("restore of {} item(s)", r.len()),
         UndoAction::Renamed { .. } => "rename".to_string(),
+        UndoAction::Mode(_) => "permission change".to_string(),
     }
 }
 
@@ -2701,6 +2926,50 @@ fn apply_reversal(app_ops: &mut OpsState, rec: fileops::UndoRecord, dir: Reversa
     app_ops.toast = Some((format!("{verb} {what}"), std::time::Instant::now()));
 }
 
+/// Keeps acting as administrator in step with the tabs: the tabs waiting for the password read
+/// their folders once it is given, go back to ordinary tabs when it is not, and the helper goes
+/// when no administrator tab is left. Also tells the file operations whether the tab acting is
+/// one. True when something changed on screen.
+fn admin_tick(ws: &mut panes::Workspace, ops: &mut OpsState, ctx: &egui::Context) -> bool {
+    admin::set_wake(ctx);
+    let mut changed = false;
+    if let Some(folder) = ops.admin_wanted.take() {
+        open_admin(ws, folder);
+        changed = true;
+    }
+    if admin::take_ready() {
+        for tab in ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).filter(|t| t.admin) {
+            tab.reload();
+        }
+        changed = true;
+    }
+    if let Some(why) = admin::take_failure() {
+        for tab in ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).filter(|t| t.admin) {
+            tab.admin = false;
+            tab.reload();
+        }
+        ops.toast = Some((why, std::time::Instant::now()));
+        changed = true;
+    }
+    let any = ws.panes.iter().flat_map(|p| p.tabs.iter()).any(|t| t.admin);
+    if !any && admin::ready() {
+        admin::stop();
+    }
+    ops.ops.admin = ws.active_pane().tab().admin;
+    changed
+}
+
+/// Opens `folder` in a new tab acting as administrator, after polkit has asked for the password.
+fn open_admin(ws: &mut panes::Workspace, folder: std::path::PathBuf) {
+    let folder = if admin::in_home(&folder) { std::path::PathBuf::from("/") } else { folder };
+    let pane = ws.active_pane();
+    pane.open_tab(folder);
+    let tab = pane.tab();
+    tab.admin = true;
+    admin::start();
+    tab.reload();
+}
+
 fn reload_affected(ws: &mut panes::Workspace, affected: &[std::path::PathBuf]) {
     for pane in &mut ws.panes {
         // A disk map reads the folders again that changed under it.
@@ -2709,9 +2978,11 @@ fn reload_affected(ws: &mut panes::Workspace, affected: &[std::path::PathBuf]) {
                 map.refresh(d);
             }
         }
+        // The tab's own folder, or a folder open in its tree, each read once.
         for tab in &mut pane.tabs {
-            if affected.iter().any(|d| d == tab.path()) {
-                tab.reload();
+            let mut seen = std::collections::HashSet::new();
+            for d in affected.iter().filter(|d| seen.insert(*d)) {
+                tab.refresh(d);
             }
         }
     }
@@ -2937,6 +3208,95 @@ fn choice_row(ui: &mut egui::Ui, theme: &browser::Theme, id: &str, buttons: &[Ch
     picked
 }
 
+/// What was asked of a drive in the sidebar or the palette. A locked one asks for its
+/// passphrase; an unmount moves the tabs on the drive home now and runs on the next turn of the
+/// loop (`unmount_next`), once the watches on those folders are gone.
+fn drive_request(req: mounting::Request, ws: &mut panes::Workspace, drives: &mut drives::Drives, app_ops: &mut OpsState) {
+    let now = std::time::Instant::now();
+    if drives.busy().is_some() || app_ops.unmount_next.is_some() {
+        app_ops.toast = Some(("Another drive is still being mounted or unmounted".into(), now));
+        return;
+    }
+    match req {
+        mounting::Request::Mount(volume) if volume.locked => app_ops.mount_dialog = Some(mounting::dialog::Dialog::unlock(volume)),
+        mounting::Request::Mount(volume) => {
+            drives.start(mounting::Job::Mount { volume, read_only: false });
+        }
+        mounting::Request::Unmount { ref mountpoint, ref name, eject, .. } => {
+            mounting::leave(ws, mountpoint);
+            let verb = if eject { "Ejecting" } else { "Unmounting" };
+            app_ops.toast = Some((format!("{verb} {name}..."), now));
+            app_ops.unmount_next = Some(req);
+        }
+    }
+}
+
+/// The passphrase or read-only question, when one is up, and what its answer starts.
+fn mount_dialog(ctx: &egui::Context, app_ops: &mut OpsState, drives: &mut drives::Drives, theme: &browser::Theme) {
+    let Some(d) = app_ops.mount_dialog.as_mut() else { return };
+    let working = drives.busy() == Some(d.object());
+    match d.show(ctx, theme, working) {
+        mounting::dialog::Answer::Waiting => {}
+        mounting::dialog::Answer::Cancel => app_ops.mount_dialog = None,
+        // The dialog stays up while it unlocks, and closes once the drive is open (`mount_done`).
+        mounting::dialog::Answer::Unlock(volume, passphrase) => {
+            if !drives.start(mounting::Job::Unlock { volume, passphrase }) {
+                d.failed("Another drive is still being mounted or unmounted".into());
+            }
+        }
+        mounting::dialog::Answer::MountReadOnly(volume) => {
+            app_ops.mount_dialog = None;
+            drives.start(mounting::Job::Mount { volume, read_only: true });
+        }
+    }
+}
+
+/// A mount, unlock or unmount has ended: open what was mounted in the active tab, keep the
+/// passphrase dialog up after a wrong passphrase, offer read-only for a drive Windows left in
+/// use, and say the rest in the status bar.
+fn mount_done(done: mounting::Done, ws: &mut panes::Workspace, app_ops: &mut OpsState) {
+    use mounting::Done;
+    let now = std::time::Instant::now();
+    let unlocking = matches!(app_ops.mount_dialog, Some(mounting::dialog::Dialog::Unlock { .. }));
+    match done {
+        Done::Mounted { name, at, read_only } => {
+            if unlocking {
+                app_ops.mount_dialog = None;
+            }
+            ws.active_pane().tab().navigate(at);
+            if read_only {
+                app_ops.toast = Some((format!("{name} is open read-only"), now));
+            }
+        }
+        Done::MountFailed { volume, failure, windows } => {
+            if unlocking {
+                app_ops.mount_dialog = None;
+            }
+            if windows {
+                app_ops.mount_dialog = Some(mounting::dialog::Dialog::read_only(volume));
+            } else if failure.kind != mounting::udisks::Kind::Dismissed {
+                app_ops.toast = Some((format!("Could not mount {}: {}", volume.name, failure.message), now));
+            }
+        }
+        Done::UnlockFailed { failure } => match app_ops.mount_dialog.as_mut() {
+            // Closing the password prompt polkit showed is only a step back to the dialog.
+            Some(d) if unlocking => d.failed(failure.message),
+            _ => app_ops.toast = Some((format!("Could not unlock: {}", failure.message), now)),
+        },
+        Done::Unmounted { name, ejected, note } => {
+            let msg = match (note, ejected) {
+                (Some(n), _) => format!("{name} is unmounted, but {n}"),
+                (None, true) => format!("{name} can be removed"),
+                (None, false) => format!("{name} is unmounted"),
+            };
+            app_ops.toast = Some((msg, now));
+        }
+        Done::UnmountFailed { name, message } => {
+            app_ops.toast = Some((format!("Could not unmount {name}: {message}"), now));
+        }
+    }
+}
+
 fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::Theme) {
     if let Some(mut b) = app_ops.batch_rename.take() {
         match b.show(ctx, theme.accent_text, theme.error) {
@@ -2948,7 +3308,7 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
                     app_ops.undo.push(fileops::UndoRecord { action: fileops::UndoAction::Moved(back), displaced: Vec::new(), emptied: Vec::new() });
                     app_ops.redo.clear();
                 }
-                app_ops.renamed = Some(names);
+                app_ops.renamed = Some(b.entries.iter().zip(&names).map(|((from, _), name)| from.with_file_name(name)).collect());
             }
         }
     }
@@ -2957,10 +3317,17 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
         if open {
             app_ops.properties = Some(p);
         }
-        if let props::Wants::OpenWith(path) = wants {
-            let mut ow = open_with_state(vec![path]);
-            ow.make_default = true;
-            app_ops.open_with = Some(ow);
+        match wants {
+            props::Wants::OpenWith(path) => {
+                let mut ow = open_with_state(vec![path]);
+                ow.make_default = true;
+                app_ops.open_with = Some(ow);
+            }
+            // Through the file operations, so it is undone like everything else.
+            props::Wants::SetMode(path, mode) => {
+                app_ops.ops.submit(fileops::Request { kind: fileops::OpKind::SetMode, modes: vec![(path, mode)], ..Default::default() });
+            }
+            props::Wants::Nothing => {}
         }
     }
     if let Some((sources, dest, pos)) = app_ops.drop_menu.clone() {
@@ -2976,6 +3343,10 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
                     }
                     if ui.button("Move here").clicked() {
                         app_ops.ops.submit(fileops::Request::new(fileops::OpKind::Move, sources.clone(), Some(dest.clone())));
+                        close = true;
+                    }
+                    if link_refusal(&sources, &dest).is_none() && ui.button("Link here").on_hover_text("A symbolic link to each").clicked() {
+                        app_ops.ops.submit(fileops::Request::new(fileops::OpKind::Link, sources.clone(), Some(dest.clone())));
                         close = true;
                     }
                     ui.separator();
@@ -2999,6 +3370,8 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
             .show(ctx, |ui| {
                 let mut cancel: Option<u64> = None;
                 let mut dismiss: Option<u64> = None;
+                let mut pause: Option<(u64, bool)> = None;
+                let mut as_admin: Option<(u64, std::path::PathBuf)> = None;
                 for op in &app_ops.active {
                     ui.horizontal(|ui| match &op.error {
                         Some(e) if op.finished => {
@@ -3015,8 +3388,20 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
                                 theme.error,
                                 format!("{} failed: {e}", op.kind.label()),
                             );
+                            if let Some(folder) = op.folder.as_ref().filter(|_| admin::denied(e) && !app_ops.ops.admin) {
+                                if ui.small_button("Open as administrator").on_hover_text("This folder in a new tab acting as root, to do it there").clicked() {
+                                    as_admin = Some((op.id, folder.clone()));
+                                }
+                            }
                             if ui.small_button("Dismiss").clicked() {
                                 dismiss = Some(op.id);
+                            }
+                        }
+                        None if op.queued => {
+                            let what = if op.total_items > 1 { format!("{}, {} items", op.kind.label(), op.total_items) } else { op.kind.label().to_string() };
+                            ui.label(egui::RichText::new(format!("{what}: waiting")).color(theme.text.gamma_multiply(0.6)));
+                            if ui.small_button("Cancel").clicked() {
+                                cancel = Some(op.id);
                             }
                         }
                         None => {
@@ -3034,11 +3419,18 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
                                     .fill(theme.accent)
                                     .show_percentage(),
                             );
+                            if matches!(op.kind, fileops::OpKind::Copy | fileops::OpKind::Move) && ui.small_button(if op.paused { "Resume" } else { "Pause" }).clicked() {
+                                pause = Some((op.id, !op.paused));
+                            }
                             if ui.small_button("Cancel").clicked() {
                                 cancel = Some(op.id);
                             }
                         }
                     });
+                    let summary = op.summary();
+                    if op.error.is_none() && !op.queued && !summary.is_empty() {
+                        ui.label(egui::RichText::new(summary).small().color(theme.text.gamma_multiply(0.75)));
+                    }
                     if !op.current.is_empty() && op.error.is_none() {
                         ui.label(
                             egui::RichText::new(&op.current)
@@ -3048,10 +3440,22 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
                     }
                 }
                 if let Some(id) = cancel {
+                    // A paused copy is let go first, so it can see the cancel and stop.
+                    app_ops.ops.pause(id, false);
                     app_ops.ops.cancel(id);
+                }
+                if let Some((id, on)) = pause {
+                    app_ops.ops.pause(id, on);
+                    if let Some(op) = app_ops.active.iter_mut().find(|o| o.id == id) {
+                        op.paused = on;
+                    }
                 }
                 if let Some(id) = dismiss {
                     app_ops.active.retain(|o| o.id != id);
+                }
+                if let Some((id, folder)) = as_admin {
+                    app_ops.active.retain(|o| o.id != id);
+                    app_ops.admin_wanted = Some(folder);
                 }
             });
     }
@@ -3198,6 +3602,7 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
 
     // One item of a copy or move failed; the rest wait for the answer.
     let mut answer: Option<fileops::ErrorAnswer> = None;
+    let mut admin_from_error: Option<std::path::PathBuf> = None;
     if let Some((id, name, error, _)) = &app_ops.pending_error {
         let moving = app_ops.active.iter().any(|o| o.id == *id && o.kind == fileops::OpKind::Move);
         egui::Window::new(if moving { "Could not move" } else { "Could not copy" })
@@ -3210,16 +3615,24 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
                 ui.add_space(8.0);
                 use fileops::ErrorAnswer as A;
                 let t = egui::RichText::new;
-                let row = [
+                let mut row = vec![
                     (Some((t("Try again"), "")), Some(A::Retry)),
                     (Some((t("Skip"), "")), Some(A::Skip)),
                     (Some((t("Skip all"), "Leave out every item that fails from here on")), Some(A::SkipAll)),
                     (None, None),
                     (Some((t("Stop").color(theme.error), "What is done so far stays, and undo can reverse it")), Some(A::Cancel)),
                 ];
+                // Missing rights: stop here and do it in a tab acting as administrator.
+                let folder = app_ops.ops.folder_of(*id).filter(|_| admin::denied(error) && !app_ops.ops.admin);
+                if folder.is_some() {
+                    row.insert(3, (Some((t("Open as administrator"), "Stop here and open the folder in a new tab acting as root")), Some(A::Cancel)));
+                }
                 let buttons: Vec<_> = row.iter().map(|r| r.0.clone()).collect();
                 if let Some(i) = choice_row(ui, theme, "op-error", &buttons, 0) {
                     answer = row[i].1;
+                    if folder.is_some() && i == 3 {
+                        admin_from_error = folder;
+                    }
                 }
             });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -3230,6 +3643,9 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
         if let Some((.., reply)) = app_ops.pending_error.take() {
             let _ = reply.send(a);
         }
+    }
+    if admin_from_error.is_some() {
+        app_ops.admin_wanted = admin_from_error;
     }
 
     if let Some(mut ow) = app_ops.open_with.take() {
@@ -3351,6 +3767,34 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
     }
 }
 
+/// What `--help` prints.
+fn usage() -> String {
+    format!(
+        "Vanta Explorer {}: a file manager for Hyprland with true HDR previews.
+
+usage: vantaexplorer                  open the last session's tabs
+       vantaexplorer <folder>         open a folder, in a window of its own
+       vantaexplorer <file>           open its folder with the file marked
+       vantaexplorer --here           open the folder the shell in the active terminal is in
+                                      (the home folder when the window in front is no terminal)
+       vantaexplorer --choose         be a file chooser: a request as JSON on standard input
+       vantaexplorer --help
+
+To open Explorer where your terminal is, bind --here to a key in hyprland.lua:
+
+  hl.bind(mainMod .. \" + SHIFT + E\", hl.dsp.exec_cmd(\"vantaexplorer --here\"))
+
+For diagnosis, without a window:
+  --probe              Vulkan surface formats and which one was chosen
+  --doc-probe <file>   how a document or SVG decodes, and how long it takes
+  --apps-probe <file>  which applications are offered for a file
+
+Settings are in ~/.config/vanta/explorer.jsonc and explorer.local.jsonc. F1 in the window
+lists the keys.",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn args_probe(args: &[String], flag: &str) -> Option<usize> {
     args.iter().position(|a| a == flag)
 }
@@ -3408,5 +3852,36 @@ mod choice_tests {
         assert_eq!(frame(tap(Tab, false)), None);
         assert_eq!(frame(tap(Tab, true)), None);
         assert_eq!(frame(tap(Space, false)), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod op_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn speed_and_time_left_come_from_the_progress() {
+        let mut op = OpUi::new(1, fileops::OpKind::Copy, 3);
+        op.queued = false;
+        op.total_bytes = 1000 << 20;
+        let t0 = Instant::now();
+        op.progress(0, t0);
+        op.progress(100 << 20, t0 + Duration::from_secs(1));
+        assert!((op.rate - (100 << 20) as f64).abs() < 1.0);
+        assert_eq!(op.summary(), "100.0 MiB of 1000.0 MiB · 100.0 MiB/s · 9 s left");
+        // A reading too soon after the last does not move the speed.
+        op.progress(110 << 20, t0 + Duration::from_millis(1100));
+        assert!((op.rate - (100 << 20) as f64).abs() < 1.0);
+        op.paused = true;
+        assert!(op.summary().ends_with("paused"));
+    }
+
+    #[test]
+    fn time_left_reads_naturally() {
+        assert_eq!(time_left(0.2), "1 s left");
+        assert_eq!(time_left(42.0), "42 s left");
+        assert_eq!(time_left(61.0), "2 min left");
+        assert_eq!(time_left(4320.0), "1 h 12 min left");
     }
 }

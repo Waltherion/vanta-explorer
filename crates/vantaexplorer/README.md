@@ -30,6 +30,12 @@ the desktop theme changes, without restarting and without losing your open tabs.
   and more. Transfer function and primaries come from the file, and from the ICC profile
   when the container says nothing, which is what Lightroom exports do. A PQ highlight stays
   a highlight.
+- **HDR you can see at a glance.** In the grid an HDR picture or video has a small "HDR" label
+  on its thumbnail; the Color column says PQ, HLG, Linear, SDR or Gain map, the primaries
+  (BT.709, P3, BT.2020) and the peak in nits when the file says it, read from the header
+  without decoding a pixel; and the filter's HDR button shows only HDR files, adding them as
+  their headers are read. In the preview, `H` (click the picture first) switches between HDR
+  and the tone mapped SDR an SDR screen would show, to compare; the corner says which.
 - **Video, with a seek slider.** Any container ffmpeg reads: mp4, mkv, webm, mov and the
   rest. Drag the slider under the preview to scrub through the file in 1% steps; each stop
   is decoded on demand, in the video's own color space.
@@ -51,6 +57,9 @@ the desktop theme changes, without restarting and without losing your open tabs.
   its extension claims.
 - **Folder sizes on demand**, and selection totals that include folder contents, computed
   in the background while the number you can see is marked as still counting.
+- **A folder's contents in the preview**: mark a folder and the preview says how many folders
+  and files it holds, shows its first nine pictures as a mosaic and lists its first names with
+  their icons, read in the background so a huge folder does not hold up the window.
 
 ### Rendering
 
@@ -65,7 +74,7 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
 
 - Grid view with **ctrl+scroll zoom**, real thumbnails for images, video first frames and
   documents, through a worker pool with a disk cache.
-- **A view per folder**: list or grid, and its size, is remembered for each folder, so
+- **A view per folder**: list, tree or grid, and its size, is remembered for each folder, so
   Pictures stays a grid while the rest are lists. A folder can lend its view to its
   subfolders or be the default for all (right-click, Folder view); `"viewPer": "pane"` keeps
   one view per pane instead.
@@ -94,6 +103,7 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   Ctrl+Page Up/Down turn the pages of a PDF and the sheets of a workbook.
 - A breadcrumb that **drops leading components** when the path is long, so the tail stays
   readable; click past it to edit the path as text (`~` and `$VAR` such as `$XDG_CONFIG_HOME` expand).
+  Each arrow between its parts lists the folders in the part before it, to go sideways in one click.
 - **The session** (panes, tabs, history) is kept by the first window started without a
   folder. A window opened on a folder, by Show in folder or another program, is one tab on that
   folder, and it and any second window save nothing, so they never overwrite your tabs.
@@ -101,21 +111,33 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   right after Name so a row is easy to follow (`nameFills` lets Name take the rest). Drag
   one to a width of its own for that folder, double-click its edge to make it automatic
   again, drag a title to move its column. Type is there by default; Created,
-  Accessed, Permissions, Owner, Group, Link target, Items, Dimensions, Duration, Pages, Git
-  state and a Usage bar can be added (`columns`), and with `folderSizes` the Size column adds
+  Accessed, Permissions, Owner, Group, Link target, Items, Dimensions, Duration, Color, Pages,
+  Git state and a Usage bar can be added (`columns`), and with `folderSizes` the Size column adds
   up what is in each folder. Right-click a title to tick columns on and off; every second row is
   lightly tinted (`alternatingRows: false` turns it off). Wider than the pane, the list scrolls sideways (Shift and the
   wheel). In the trash, where each item came from and when it was trashed. A click on a
-  title sorts by it, dates newest first and sizes biggest first; again, the other way.
-- **A disk map** (Ctrl+3) shows what takes the room: the folder as rings, each folder as wide
+  title sorts by it, dates newest first and sizes biggest first; again, the other way. Every
+  column sorts but Color. The ones read in the background (Items, Dimensions, Duration, Pages,
+  Git) sort as their values come in, what is not read yet or has none at the end. Git puts
+  conflicts first, then changes, untracked last.
+- **A tree** (Ctrl+3): the list with its folders opened in place, as in Finder's list view,
+  Dolphin's Details view and Windows Explorer. A click on the triangle before a folder's name
+  opens it and shows what it holds right under it, a step further in; Right and Left open and
+  close the marked folder and walk the levels, and Shift+click or `*` opens every level under a
+  folder (up to 200 folders and 5000 rows, so `/` stays usable). It is the list in every other
+  way: the same columns and sorting in each level, the filter finds what is deep inside open
+  folders and keeps the folders on the way to it, and what is marked can be anywhere, copied,
+  moved, renamed or trashed together. Open folders are read in the background and follow
+  changes on disk. Which ones are open is kept for the tab, so Back finds a folder as you left it.
+- **A disk map** (Ctrl+4) shows what takes the room: the folder as rings, each folder as wide
   as its share and its subfolders in the ring outside it. The idea comes from KDE's
   [Filelight](https://apps.kde.org/filelight/). Click a folder to go into it and the middle to
   go up. Right-click to open, trash or delete. It counts the space used on the folder's own
   drive, shows how much the trash holds with a button to empty it, and reads again what
   changes. It takes its colors from the theme's band (`rainbow.stops`), or every hue when
   there is none. "Disk map" in a folder's or a drive's menu opens it there.
-- **Motion that shows what happened**: folders slide in, the sidebar and the preview slide
-  out, panes grow from their divider, tabs and menus grow in, the preview fades from one file
+- **Motion that shows what happened**: folders slide in, a folder opened in the tree unfolds
+  as its triangle turns, the sidebar and the preview slide out, panes grow from their divider, tabs and menus grow in, the preview fades from one file
   to the next, thumbnails fade in over their icons, and a folder that changes lights up what
   came and lets what went fade. `animations: false` turns it all off.
 
@@ -125,29 +147,51 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   carry their path relative to the folder, so two files with the same name stay distinct.
   The filter also finds names by the letters their words begin with ("vet" finds "Vanta
   Explorer Test"), and its buttons narrow the list to folders, images, videos, audio,
-  documents, archives or code.
+  documents, archives, code or HDR.
+- **Contents** in the search bar (or Search in files in the palette) looks inside the files
+  instead: every text file under the folder that holds the words, each with the line they are on
+  after its name, and that line marked in the preview. No index; it reads as it goes, on several
+  threads, and leaves out other filesystems mounted inside, hidden folders, build output and
+  caches, and files that are binary or over 8 MB.
+- The filter and the search take conditions among the words: `ext:pdf` (or `ext:jpg,png`),
+  `size:>10m` and `mod:<7d` (changed in the last seven days; `>` for longer ago), with sizes in
+  b, k, m, g or t and ages in h, d, w, mo or y. `invoice ext:pdf mod:<30d` finds this month's
+  PDF invoices.
 - Rubber-band selection from empty space, `Ctrl+A` for everything visible, `Ctrl+arrows` (or
   `Ctrl+Home`/`Ctrl+End`), `Ctrl+Shift+arrows` and `Ctrl+Space` to pick non-contiguous items
   and ranges from the keyboard, and click-to-rename on an already selected name, held long
   enough that a double-click still opens the file.
+- In the palette, **Select matching** marks what is shown whose name fits a pattern (`*.jpg`,
+  `IMG_2026*`, upper and lower case alike; a pattern without `*` or `?` finds the names
+  containing it), **Select the same type** marks everything with the marked entry's extension
+  (or every folder), and **Invert selection** swaps marked and unmarked.
 
 ### Working with files
 
 - Copy, cut, paste, trash, rename and new folder, with progress, cancel and conflict prompts.
+  Copies and moves queue per drive they write to (another drive runs beside them, quick work
+  never waits), and show their speed and time left, with Pause and Resume.
   A folder that lands on one of the same name can be merged into it, and only what the
   merge added is undone. Copied and cut files go on the system clipboard the way Nautilus and Dolphin put them
   there, so they paste between Explorer windows and to and from those file managers. Cut
   files are drawn faded until they are pasted.
-- **Undo and redo**, `Ctrl+Z` / `Ctrl+Y`, for moves, copies, renames and trashing. Undo of a
+- **New file from a template**: with files in the Templates folder (`XDG_TEMPLATES_DIR`, else
+  `~/Templates`), New File in the folder's menu and the palette offers each of them besides an
+  empty file. The copy gets the template's name and permissions, and starts out being renamed.
+- **Links**: `Ctrl+Shift+V` (Paste as link) makes a symbolic link to each copied file in the
+  folder, and a right-button drag offers Link here. A name that is taken gets a number, as a
+  copy does, and undo takes the links away again.
+- **Undo and redo**, `Ctrl+Z` / `Ctrl+Y`, for moves, copies, links, renames, permission changes
+  and trashing. Undo of a
   copy trashes the copies rather than deleting them, and an overwrite trashes the displaced
   file first, so undo can put it back. Permanent deletion is the one thing undo cannot
   reverse, so it is the one thing that asks first.
 - **Drag and drop** between panes, between Explorer windows, and to and from other
   applications over `wl_data_device` (`text/uri-list` and plain text). A drag moves, Ctrl+drag
-  copies, and a right-button drag asks which, also from one window to another. In the list,
-  a drop on a folder's name goes into it and a drop in the Size or Modified column goes into
-  the folder shown (the pane is outlined to say so); every folder in the path bar takes drops
-  too. The note by the pointer names where the drop will land.
+  copies, and a right-button drag asks whether to copy, move or link, also from one window to
+  another. In the list, a drop on a folder's name goes into it and a drop in the Size or
+  Modified column goes into the folder shown (the pane is outlined to say so); every folder in
+  the path bar takes drops too. The note by the pointer names where the drop will land.
 - **Rename many at once** (`F2` with several selected): replace text in their names, give
   them one name with a running number, add text before or after, or change the case. Every
   new name is shown before anything changes, a name that would clash is marked and stops the
@@ -159,8 +203,17 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
 - **Copy path** as text (`Ctrl+Alt+C`), and **Open with**, including "always open with".
 - **Show in folder** from browsers and other programs opens Vanta Explorer at the file, once its
   D-Bus entry is copied into place (`docs/install.md`).
+- **Open where the terminal is**: `vantaexplorer --here` asks Hyprland for the window in front
+  and opens the folder the shell in it is in (the deepest shell under the terminal, the newest
+  of several), or the home folder when the window is no terminal. On a key in `hyprland.lua`:
+
+  ```lua
+  hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("vantaexplorer --here"))
+  ```
 - **Properties** (Alt+Enter): type, size (folders counted as you watch), owner, permissions
   and what you may do with it, dates, the drive it is on, and the application that opens it.
+  On something of your own, boxes for who may read, write and run it, and "Allow running as a
+  program" for a file; Ctrl+Z gives the old permissions back. A file's SHA-256, on request.
 - **Command palette** (`Ctrl+Shift+P`): every command by name, with its key beside it. A few
   letters find it ("spl" for the splits), and what cannot run right now is grayed out.
   Start with `/`, `~` or `$` to go to a folder instead: the one typed, its subfolders as you type
@@ -178,11 +231,75 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
 - **F1** lists every keyboard shortcut, and shows which commit this build is and when it was
   built.
 
+### Acting as administrator
+
+As in Dolphin, a tab can act as administrator: Ctrl+Alt+T, a right-click on the new-tab button,
+Open as Administrator in a folder's right-click menu or the palette, or the button that comes with a "Permission denied", when a folder cannot be
+read or a copy, move or deletion is refused. polkit asks for the password once, and from then on
+everything in that tab is done as root: reading folders, copying and moving in, deleting,
+renaming, new folders and files, permissions, and saving in the editor.
+
+- The tab says so in red: its name, a band with Leave, and a frame round the pane.
+- It ends when the tab is closed, on Leave, and on going into one's own home, where files made as
+  root would be root's.
+- Deleting is for good there, with no trash and no undo. Nothing is overwritten: a name that is
+  taken gets a number.
+- There are no other guards. Like a root shell, it can break the system.
+
+Explorer never runs as root itself. A small helper does, started by `pkexec` and fed by Explorer
+alone through a pipe, and it goes with the last administrator tab. The polkit file in
+`packaging/` names Vanta Explorer in the password dialog; without it pkexec asks in its own words.
+
+### Actions of your own
+
+As Dolphin's service menus and Thunar's custom actions: Actions in Settings, or `"actions"` in
+`explorer.local.jsonc`, puts commands of your own under Actions in the right-click menu. In
+Settings a command is one line, run by `sh -c`.
+
+```jsonc
+"actions": [
+  { "name": "Shrink to 1920 px", "command": ["magick", "{file}", "-resize", "1920x1920>", "{dir}/{stem}-1920.{ext}"], "on": ["jpg", "jpeg", "png", "webp"] },
+  { "name": "Compare in Meld", "command": ["meld", "{files}"] },
+  { "name": "Write checksums", "command": "sha256sum -- {files} > SHA256SUMS", "on": ["file"] },
+  { "name": "Open in Neovim", "command": ["kitty", "--directory", "{dir}", "nvim", "."], "on": ["here"] },
+]
+```
+
+- `{file}`, `{name}`, `{stem}`, `{ext}` and `{dir}` are the item, its name, its name without the
+  extension, the extension and the folder it is in. The command runs once for each marked item.
+- With `{files}` it runs once with all of them; an argument that is `{files}` alone becomes one
+  argument for each.
+- A command written as one string is run by `sh -c`, the paths quoted, so pipes and `&&` work.
+- `"on"` offers it only when every marked item is one of these: extensions, `"file"` or
+  `"folder"`. `"here"` puts it in the folder's own menu instead, the folder being `{file}` and
+  `{dir}`. Left out, it is offered on anything.
+- It runs in the background, in the item's folder, without a terminal. A line says when it is
+  done; when it fails, the line is the last thing it wrote on stderr.
+
 ### Sidebar
 
 - **Mounted disks** with capacity bars and drive-type icons, and an **eject button on
   removable USB media only**: it requires the device to sit under a USB controller, be
   hot-pluggable, and be absent from `/etc/fstab`, so an internal drive never gets one.
+- **Drives that are not mounted** are listed under them, dimmed, the moment they are there: a
+  USB stick shows up as it is plugged in and goes when it is pulled out. **One click mounts it and
+  opens it** in the tab you are in, through udisks2, which asks for the administrator's password
+  for an internal drive (through the desktop's polkit agent). Nothing is mounted on its own.
+  What the other file managers leave out is left out here too: EFI, BIOS boot, Microsoft reserved
+  and Windows recovery partitions, swap, loop and zram devices, what udisks is told to ignore, and
+  partitions under 1 GB on a drive built into the machine.
+- **Encrypted drives** (LUKS) show a padlock, and a click asks for the passphrase in a dialog of
+  its own; once unlocked, what it holds takes its place. A wrong passphrase leaves the dialog
+  open to try again. Nothing is remembered.
+- **An NTFS drive Windows left in use** (hibernated, or shut down with Fast Startup) is not
+  simply refused: a dialog says why and offers to mount it read-only.
+- **Right-click a drive** to unmount it (one you mounted, not one in `/etc/fstab` or the system's
+  own), safely remove a removable one, or hide it. Hidden drives are remembered by the
+  filesystem's UUID, and "Show hidden drives" in the section's menu lists them again so one can
+  be shown again. Before unmounting, Explorer moves its own tabs on the drive to the home folder
+  and lets go of what it was reading there; if something else still holds the drive, it says
+  what: "Held by fish (in /run/media/you/Stick/Photos), mpv". The palette's "Mount drive..."
+  lists the drives that are not mounted, too.
 - **Remote** for FUSE and cloud mounts, **Special Folders** from XDG with **Recent Files**
   and the **Trash** among them, and your own **Places** sections. Recent Files is what you
   opened, here and in other programs (`recently-used.xbel`, which Vanta Explorer also writes
@@ -233,7 +350,8 @@ libavif libjxl libheif lcms2 ffmpeg poppler-glib shared-mime-info vulkan-icd-loa
 At run time it calls a few programs, and each feature quietly goes missing without its one:
 `hyprctl` (HDR state and matching the desktop's SDR brightness), `fc-match` (fontconfig, the
 theme font), `file` (the line under the preview), `xdg-open` and `xdg-mime` (xdg-utils),
-`bsdtar` (archives; `libarchive-tools` on Debian and Ubuntu) and `udisksctl` (eject).
+`bsdtar` (archives; `libarchive-tools` on Debian and Ubuntu). Mounting, unmounting and ejecting
+drives go to udisks2 over D-Bus, with a polkit agent running to ask for passwords.
 
 ## Building
 
@@ -258,9 +376,18 @@ and prints the answer (exit 0 chosen, 1 cancelled).
 echo '{"mode":"save","title":"Save as","name":"notes.txt"}' | vantaexplorer --choose
 ```
 
-The modes are `open`, `open-many`, `folder`, `save` and `save-many`.
+The modes are `open`, `open-many`, `folder`, `save` and `save-many`. `vantaexplorer --help`
+lists every way to start it.
 
 ## Configuration
+
+**Settings** (the gear at the right end of the status bar, Ctrl+, or the palette) has everything in
+`explorer.local.jsonc`, the actions included, in a panel over the window. A change is saved at
+once and shows behind the panel as it is made; a setting not at its default has a button that
+puts it back. Only that setting's line in the file changes: it takes the `//` away and writes
+the value, or puts the `//` back for the default, so the rest of the file, comments included,
+stays as it was. The file as it was before the first change of a session is kept as
+`explorer.local.jsonc.bak`.
 
 Explorer reads the layered files every Vanta app shares (every key is in `docs/config.md`):
 

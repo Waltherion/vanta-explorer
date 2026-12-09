@@ -34,7 +34,7 @@ pub struct Seg {
     pub a1: f32,
     pub size: u64,
     pub files: u64,
-    /// Every other piece among its folder's, drawn a shade apart from its neighbours.
+    /// Every other piece among its folder's, drawn a shade apart from its neighbors.
     pub odd: bool,
 }
 
@@ -180,7 +180,7 @@ pub struct Paint {
     /// The band, each color made to stand out from the window. Empty: every hue.
     stops: Vec<egui::Color32>,
     /// How far every other piece is moved toward white (on a dark window) or black: more when
-    /// the band is one color or nearly, since then nothing else tells neighbours apart.
+    /// the band is one color or nearly, since then nothing else tells neighbors apart.
     alternate: f32,
 }
 
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn shares_and_hits() {
         // A root of 1000 bytes: a folder of 600 (with one of 300 in it), one of 399, one of 1.
-        let tree = Tree { root: "/r".into(), done: true, dev: 0, dirs: vec![
+        let tree = Tree { root: "/r".into(), done: true, dev: 0, links: Default::default(), dirs: vec![
             dir("root", None, 1000, vec![1, 2, 3]),
             dir("a", Some(0), 600, vec![4]),
             dir("b", Some(0), 399, vec![]),

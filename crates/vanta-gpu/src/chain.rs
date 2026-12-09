@@ -31,7 +31,7 @@ pub struct SurfaceChain {
     views: Vec<vk::ImageView>,
     pub framebuffers: Vec<vk::Framebuffer>,
     /// Per swapchain image: present's wait is not fence-covered, so a per-slot semaphore could
-    /// be re-signalled while an old present still owns it (validation VUID-00067).
+    /// be re-signaled while an old present still owns it (validation VUID-00067).
     render_finished: Vec<vk::Semaphore>,
     image_available: Vec<vk::Semaphore>,
     fences: Vec<vk::Fence>,
@@ -50,7 +50,7 @@ struct Retired {
     views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
     render_finished: Vec<vk::Semaphore>,
-    /// Set when the colour mode changed: the framebuffers above still reference it.
+    /// Set when the color mode changed: the framebuffers above still reference it.
     render_pass: Option<vk::RenderPass>,
     retired_at: u64,
 }
@@ -354,7 +354,7 @@ impl SurfaceChain {
         }
     }
 
-    /// Begins this chain's render pass on the frame's image with the given clear colour.
+    /// Begins this chain's render pass on the frame's image with the given clear color.
     ///
     /// # Safety
     /// Vulkan.

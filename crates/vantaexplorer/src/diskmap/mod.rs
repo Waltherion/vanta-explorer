@@ -1,4 +1,4 @@
-//! The disk map (Ctrl+3): a pane's folder drawn as rings of what takes its space, the folder in
+//! The disk map (Ctrl+4): a pane's folder drawn as rings of what takes its space, the folder in
 //! the middle and each ring outward a level deeper, every piece as wide as its share. The idea
 //! is Filelight's. It is another way of showing the pane's folder, so clicking a piece goes into
 //! it, and Back, Alt+Up and the path bar move the map the way they move the list.
@@ -51,6 +51,16 @@ impl Map {
         self.count_trash();
     }
 
+    /// Stops the walk of a folder on the drive at `mountpoint`, and the walks put away there,
+    /// before that drive is unmounted: a walk holds the folders it is reading open.
+    pub fn forget_under(&mut self, mountpoint: &Path) {
+        if self.scan.as_ref().is_some_and(|s| s.root.starts_with(mountpoint)) {
+            // Dropped rather than put away (`Drop for Map` keeps it): dropping it stops it.
+            self.scan = None;
+        }
+        forget_kept(mountpoint);
+    }
+
     fn count_trash(&self) {
         let trash = self.trash.clone();
         let _ = std::thread::Builder::new().name("vx-diskmap-trash".into()).spawn(move || {
@@ -87,6 +97,11 @@ fn keep(s: scan::Scan) {
             k.remove(0);
         }
     });
+}
+
+/// Stops and forgets the walks put away on the drive at `mountpoint`.
+pub fn forget_kept(mountpoint: &Path) {
+    KEPT.with_borrow_mut(|k| k.retain(|(s, _)| !s.root.starts_with(mountpoint)));
 }
 
 /// A walk for `path`: one kept that holds it, or a new one taking over the kept walks of

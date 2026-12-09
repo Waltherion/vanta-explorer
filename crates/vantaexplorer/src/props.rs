@@ -1,6 +1,7 @@
 //! Properties (Alt+Enter): what a file or folder is, how big, whose, who may do what with it,
-//! when it changed, and what opens it. Read-only; the folder sizes are counted in the
-//! background while the window is open.
+//! when it changed, and what opens it. The folder sizes are counted in the background while the
+//! window is open. Who may read, write and run one item can be changed there by its owner,
+//! through the file operations, so Ctrl+Z gives the old permissions back.
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,37 @@ pub struct Properties {
     has_folders: bool,
     /// For a single file: its type, for "Change..." (the Open with window, set as default).
     mime: Option<String>,
+    /// The one item whose permissions may be changed here (yours, and not a link), and
+    /// whether it is a folder.
+    editable: Option<(PathBuf, bool)>,
+    /// Its permission bits as last read from disk, read again every frame so an undo while the
+    /// window is open shows.
+    seen: u32,
+    /// As the boxes show them: a change made here is shown at once, before the file operation
+    /// has run.
+    shown: u32,
+    /// For a single regular file: its SHA-256, asked for with a button and worked out by
+    /// coreutils' `sha256sum` on a thread of its own, so a big file does not hold the window up.
+    checksum: Checksum,
+}
+
+/// The checksum line's state.
+enum Checksum {
+    /// Not a single regular file: no line.
+    None,
+    /// Not asked for yet.
+    Ready,
+    Working(std::sync::mpsc::Receiver<Result<String, String>>),
+    Done(Result<String, String>),
+}
+
+/// SHA-256 of `path` as `sha256sum` prints it, the hex digest alone.
+fn sha256(path: &Path) -> Result<String, String> {
+    let out = std::process::Command::new("sha256sum").arg("--").arg(path).output().map_err(|e| format!("sha256sum: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    String::from_utf8_lossy(&out.stdout).split_whitespace().next().filter(|h| h.len() == 64).map(str::to_string).ok_or_else(|| "sha256sum gave no digest".into())
 }
 
 /// What the window asks for when it closes or a button is pressed.
@@ -26,6 +58,8 @@ pub enum Wants {
     Nothing,
     /// "Change..." next to the application that opens it: the Open with window for the file.
     OpenWith(PathBuf),
+    /// A box was ticked: give the item these permission bits.
+    SetMode(PathBuf, u32),
 }
 
 impl Properties {
@@ -50,7 +84,33 @@ impl Properties {
         let single = paths.len() == 1;
         let mime = single.then(|| crate::apps::mime_for(&paths[0])).flatten().filter(|_| file_count == 1);
         let rows = if single { facts(&paths[0], date_format) } else { several(&paths) };
-        Self { paths, rows, folders: size, file_bytes, file_count, has_folders, mime }
+        let editable = single.then(|| std::fs::symlink_metadata(&paths[0]).ok()).flatten().filter(owned_and_not_a_link).map(|m| (paths[0].clone(), m.is_dir()));
+        let mode = editable.as_ref().and_then(|(p, _)| mode_of(p)).unwrap_or(0);
+        let checksum = if single && std::fs::metadata(&paths[0]).is_ok_and(|m| m.is_file()) { Checksum::Ready } else { Checksum::None };
+        Self { paths, rows, folders: size, file_bytes, file_count, has_folders, mime, editable, seen: mode, shown: mode, checksum }
+    }
+
+    /// Reads the permission bits again; when they changed on disk, the boxes and the lines
+    /// that describe them follow.
+    fn reread_mode(&mut self) {
+        let Some((path, _)) = &self.editable else { return };
+        let Some(now) = mode_of(path) else { return };
+        if now == self.seen {
+            return;
+        }
+        self.seen = now;
+        self.shown = now;
+        if let Ok(meta) = std::fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            let full = meta.permissions().mode();
+            for (k, v) in &mut self.rows {
+                match k.as_str() {
+                    "Permissions" => *v = format!("{} ({:o})", rwx(full), full & 0o7777),
+                    "Access" => *v = access(&meta),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Draws the window; false once it is closed.
@@ -63,6 +123,14 @@ impl Properties {
         }
         if self.has_folders && !self.folders.done {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        self.reread_mode();
+        if let Checksum::Working(rx) = &self.checksum {
+            match rx.try_recv() {
+                Ok(r) => self.checksum = Checksum::Done(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.checksum = Checksum::Done(Err("stopped".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+            }
         }
         let title = match self.paths.as_slice() {
             [one] => format!("{} properties", display_name(one)),
@@ -107,6 +175,41 @@ impl Properties {
                             }
                         });
                         ui.end_row();
+                    }
+                    if !matches!(self.checksum, Checksum::None) {
+                        ui.label(egui::RichText::new("SHA-256").color(label));
+                        ui.horizontal(|ui| match &self.checksum {
+                            Checksum::Ready => {
+                                if ui.small_button("Calculate").on_hover_text("Work out the file's SHA-256 checksum").clicked() {
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    let path = self.paths[0].clone();
+                                    std::thread::spawn(move || {
+                                        let _ = tx.send(sha256(&path));
+                                    });
+                                    self.checksum = Checksum::Working(rx);
+                                }
+                            }
+                            Checksum::Working(_) => {
+                                ui.label(egui::RichText::new("calculating...").color(label));
+                            }
+                            Checksum::Done(Ok(hex)) => {
+                                ui.add(egui::Label::new(egui::RichText::new(hex).color(text).monospace().small()).selectable(true));
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(hex.clone());
+                                }
+                            }
+                            Checksum::Done(Err(e)) => {
+                                ui.label(egui::RichText::new(e).color(label));
+                            }
+                            Checksum::None => {}
+                        });
+                        ui.end_row();
+                    }
+                    if let Some((path, is_dir)) = self.editable.clone() {
+                        if let Some(mode) = permission_boxes(ui, label, self.shown, is_dir) {
+                            self.shown = mode;
+                            wants = Wants::SetMode(path, mode);
+                        }
                     }
                 });
                 ui.add_space(6.0);
@@ -198,6 +301,83 @@ fn facts(path: &Path, date_format: &str) -> Vec<(String, String)> {
         put("On", format!("{mount} ({fs})"));
     }
     rows
+}
+
+/// Whether this user may change the permissions shown: the owner may, and a link has none of
+/// its own to change.
+fn owned_and_not_a_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    !meta.file_type().is_symlink() && meta.uid() == unsafe { libc::getuid() }
+}
+
+/// The permission bits of `path` (with setuid, setgid and sticky), not following a link.
+fn mode_of(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path).ok().map(|m| m.permissions().mode() & 0o7777)
+}
+
+/// Who is which three bits: the owner the highest, the others the lowest.
+const WHO: [(&str, u32); 3] = [("Owner", 6), ("Group", 3), ("Others", 0)];
+
+/// `mode` with one permission bit set or cleared: `what` is 4 to read, 2 to write and 1 to
+/// run, for `who` as in `WHO`.
+fn with_bit(mode: u32, shift: u32, what: u32, on: bool) -> u32 {
+    let bit = what << shift;
+    if on {
+        mode | bit
+    } else {
+        mode & !bit
+    }
+}
+
+/// "Allow running as a program": on, the owner may run it, and so may the group and the others
+/// where they may read it; off, nobody may.
+fn runnable(mode: u32, on: bool) -> u32 {
+    if !on {
+        return mode & !0o111;
+    }
+    let mut m = mode | 0o100;
+    if mode & 0o040 != 0 {
+        m |= 0o010;
+    }
+    if mode & 0o004 != 0 {
+        m |= 0o001;
+    }
+    m
+}
+
+/// The boxes for who may read, write and run (for a folder: open) it, and for a file the one
+/// that makes it a program, as rows of the properties grid. Returns the bits a box changed.
+fn permission_boxes(ui: &mut egui::Ui, label: egui::Color32, mode: u32, is_dir: bool) -> Option<u32> {
+    let mut changed = None;
+    ui.label(egui::RichText::new("Who may").color(label));
+    egui::Grid::new("permission-boxes").num_columns(4).spacing([12.0, 2.0]).show(ui, |ui| {
+        ui.label("");
+        for what in ["Read", "Write", if is_dir { "Open" } else { "Run" }] {
+            ui.label(egui::RichText::new(what).color(label));
+        }
+        ui.end_row();
+        for (who, shift) in WHO {
+            ui.label(egui::RichText::new(who).color(label));
+            for what in [4, 2, 1] {
+                let mut on = mode & (what << shift) != 0;
+                if ui.checkbox(&mut on, "").changed() {
+                    changed = Some(with_bit(mode, shift, what, on));
+                }
+            }
+            ui.end_row();
+        }
+    });
+    ui.end_row();
+    if !is_dir {
+        ui.label("");
+        let mut on = mode & 0o100 != 0;
+        if ui.checkbox(&mut on, "Allow running as a program").on_hover_text("Lets it be started like an application").changed() {
+            changed = Some(runnable(mode, on));
+        }
+        ui.end_row();
+    }
+    changed
 }
 
 /// A selection of several: how many of what, and where when they share a folder.
@@ -318,6 +498,28 @@ mod tests {
         assert_eq!(rwx(0o040755), "drwxr-xr-x");
         assert_eq!(group(1234567), "1 234 567");
         assert_eq!(group(12), "12");
+    }
+
+    #[test]
+    fn permission_bits_are_ticked_one_at_a_time() {
+        // Group may write; others may no longer read.
+        assert_eq!(with_bit(0o644, 3, 2, true), 0o664);
+        assert_eq!(with_bit(0o644, 0, 4, false), 0o640);
+        // The owner's run bit, kept apart from the rest and from setuid.
+        assert_eq!(with_bit(0o4644, 6, 1, true), 0o4744);
+        // Allowed to run: whoever may read may run; taken away: nobody may.
+        assert_eq!(runnable(0o644, true), 0o755);
+        assert_eq!(runnable(0o600, true), 0o700);
+        assert_eq!(runnable(0o640, true), 0o750);
+        assert_eq!(runnable(0o755, false), 0o644);
+    }
+
+    #[test]
+    fn a_checksum_is_the_digest_alone() {
+        let path = std::env::temp_dir().join(format!("vx-sha-{}", std::process::id()));
+        std::fs::write(&path, "abc").unwrap();
+        assert_eq!(super::sha256(&path).as_deref(), Ok("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

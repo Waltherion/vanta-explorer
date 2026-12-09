@@ -24,10 +24,13 @@ pub struct Editor {
     crlf: bool,
     /// Give the text the keyboard on the next frame.
     pub focus: bool,
+    /// Opened in an administrator tab: read and saved as root (`admin`).
+    admin: bool,
 }
 
-/// Why a file cannot be edited here, or nothing when it can. Cheap: no reading.
-pub fn refusal(path: &Path) -> Option<&'static str> {
+/// Why a file cannot be edited here, or nothing when it can. Cheap: no reading. As
+/// administrator anything text that is not too big can be.
+pub fn refusal(path: &Path, admin: bool) -> Option<&'static str> {
     if !crate::docs::is_text(path) || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
         return Some("Not a text file");
     }
@@ -35,7 +38,7 @@ pub fn refusal(path: &Path) -> Option<&'static str> {
     if meta.len() as usize > crate::docs::TEXT_LIMIT_BYTES {
         return Some("Too large to edit here (over 256 KB)");
     }
-    if !writable(path) {
+    if !admin && !writable(path) {
         return Some("You may not change this file");
     }
     None
@@ -49,18 +52,18 @@ fn writable(path: &Path) -> bool {
 }
 
 impl Editor {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(why) = refusal(path) {
+    pub fn open(path: &Path, admin: bool) -> Result<Self, String> {
+        if let Some(why) = refusal(path, admin) {
             return Err(why.into());
         }
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let bytes = if admin { crate::admin::read(path)? } else { std::fs::read(path).map_err(|e| e.to_string())? };
         if bytes.contains(&0) {
             return Err("Not a text file".into());
         }
         let raw = String::from_utf8(bytes).map_err(|_| "Not UTF-8 text, so it would not come back the same".to_string())?;
         let crlf = raw.contains("\r\n");
         let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
-        Ok(Self { path: path.to_path_buf(), original: text.clone(), text, mtime: mtime(path), crlf, focus: true })
+        Ok(Self { path: path.to_path_buf(), original: text.clone(), text, mtime: mtime(path), crlf, focus: true, admin })
     }
 
     pub fn dirty(&self) -> bool {
@@ -78,9 +81,13 @@ impl Editor {
 
     /// Writes the text to the file (the one a symlink points at).
     pub fn save(&mut self) -> Result<(), String> {
-        let target = std::fs::canonicalize(&self.path).map_err(|e| e.to_string())?;
         let content = if self.crlf { self.text.replace('\n', "\r\n") } else { self.text.clone() };
-        write_replacing(&target, content.as_bytes())?;
+        if self.admin {
+            crate::admin::write(&self.path, content.as_bytes())?;
+        } else {
+            let target = std::fs::canonicalize(&self.path).map_err(|e| e.to_string())?;
+            write_replacing(&target, content.as_bytes())?;
+        }
         self.original = self.text.clone();
         self.mtime = mtime(&self.path);
         Ok(())
@@ -88,7 +95,7 @@ impl Editor {
 
     /// Takes the file as it is on disk now, dropping the edits.
     pub fn reload(&mut self) -> Result<(), String> {
-        let fresh = Editor::open(&self.path)?;
+        let fresh = Editor::open(&self.path, self.admin)?;
         *self = Self { focus: true, ..fresh };
         Ok(())
     }
@@ -250,7 +257,7 @@ mod tests {
         let link = d.join("link.conf");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        let mut ed = Editor::open(&link).unwrap();
+        let mut ed = Editor::open(&link, false).unwrap();
         assert!(!ed.dirty());
         ed.text.push_str("b = 2\n");
         assert!(ed.dirty());
@@ -267,7 +274,7 @@ mod tests {
         let d = dir("crlf");
         let f = d.join("w.txt");
         std::fs::write(&f, "one\r\ntwo\r\n").unwrap();
-        let mut ed = Editor::open(&f).unwrap();
+        let mut ed = Editor::open(&f, false).unwrap();
         assert_eq!(ed.text, "one\ntwo\n");
         ed.text = "one\ntwo\nthree".into();
         ed.save().unwrap();
@@ -279,14 +286,14 @@ mod tests {
         let d = dir("refuse");
         let big = d.join("big.txt");
         std::fs::write(&big, vec![b'x'; 300 * 1024]).unwrap();
-        assert!(refusal(&big).is_some_and(|w| w.contains("Too large")));
+        assert!(refusal(&big, false).is_some_and(|w| w.contains("Too large")));
         let latin1 = d.join("old.txt");
         std::fs::write(&latin1, b"caf\xe9\n").unwrap();
-        assert!(Editor::open(&latin1).err().unwrap().contains("UTF-8"));
-        assert_eq!(refusal(&d.join("photo.png")), Some("Not a text file"));
+        assert!(Editor::open(&latin1, false).err().unwrap().contains("UTF-8"));
+        assert_eq!(refusal(&d.join("photo.png"), false), Some("Not a text file"));
         let ok = d.join("fine.jsonc");
         std::fs::write(&ok, "{}\n").unwrap();
-        assert_eq!(refusal(&ok), None);
+        assert_eq!(refusal(&ok, false), None);
     }
 
     #[test]
@@ -294,7 +301,7 @@ mod tests {
         let d = dir("disk");
         let f = d.join("n.txt");
         std::fs::write(&f, "x\n").unwrap();
-        let ed = Editor::open(&f).unwrap();
+        let ed = Editor::open(&f, false).unwrap();
         assert!(!ed.changed_on_disk());
         let later = std::fs::File::options().write(true).open(&f).unwrap();
         later.set_modified(SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();

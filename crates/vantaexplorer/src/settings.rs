@@ -1,4 +1,4 @@
-//! Behaviour preferences: date format, terminal, icon themes. They belong to the machine, so
+//! Behavior preferences: date format, terminal, icon themes. They belong to the machine, so
 //! they are written in `explorer.local.jsonc`, which a theme switch never touches (the defaults
 //! with their comments are in `config::DEFAULT_LOCAL`), and read from the same layered files as
 //! the appearance.
@@ -26,7 +26,7 @@ pub struct Settings {
     /// Document pages shown dark on a dark theme.
     #[serde(deserialize_with = "dark_pages")]
     pub dark_pages: DarkPages,
-    /// Whether list or grid and its size belong to the folder or to the pane.
+    /// Whether list, tree or grid and its size belong to the folder or to the pane.
     #[serde(deserialize_with = "view_per")]
     pub view_per: ViewPer,
     /// The locale numbers in sheets are written for (`da_DK`); empty: the system's.
@@ -47,6 +47,34 @@ pub struct Settings {
     pub name_fills: bool,
     /// Tint every second row in the list view so a wide row is easier to follow across columns.
     pub alternating_rows: bool,
+    /// Actions of one's own in the right-click menu (`actions`).
+    #[serde(deserialize_with = "custom_actions")]
+    pub actions: Vec<crate::actions::CustomAction>,
+}
+
+/// One action written wrong is left out with a warning, not every setting with it.
+fn custom_actions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::actions::CustomAction>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let Some(list) = v.as_array() else {
+        if !v.is_null() {
+            log::warn!("settings: actions is not a list; none");
+        }
+        return Ok(Vec::new());
+    };
+    Ok(list
+        .iter()
+        .filter_map(|a| match serde_json::from_value::<crate::actions::CustomAction>(a.clone()) {
+            Ok(a) if !a.name.trim().is_empty() => Some(a),
+            Ok(_) => {
+                log::warn!("settings: an action has no name; left out");
+                None
+            }
+            Err(e) => {
+                log::warn!("settings: action {a}: {e}; left out");
+                None
+            }
+        })
+        .collect())
 }
 
 /// How wide the list's columns are (`columnWidths`).
@@ -86,7 +114,7 @@ fn columns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::columns:
     Ok(out)
 }
 
-/// What the view (list or grid, and how large) is remembered for.
+/// What the view (list, tree or grid, and how large) is remembered for.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum ViewPer {
     /// Each folder keeps its own; see `views`.
@@ -161,6 +189,7 @@ impl Default for Settings {
             column_widths: ColumnWidths::Auto,
             name_fills: false,
             alternating_rows: true,
+            actions: Vec::new(),
         }
     }
 }

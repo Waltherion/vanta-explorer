@@ -1,6 +1,6 @@
-//! The rolling colour band.
+//! The rolling color band.
 //!
-//! Every accent surface is a window into ONE band: a colour is sampled at the element's own
+//! Every accent surface is a window into ONE band: a color is sampled at the element's own
 //! position, so a whole interface shows different hues at once and the band rolls across it as
 //! `phase` advances.
 //!
@@ -41,7 +41,7 @@ impl Band {
         self.phase
     }
 
-    /// Colour of the band at board-local position `px` (use `x + y` for the 45 degree axis).
+    /// Color of the band at board-local position `px` (use `x + y` for the 45 degree axis).
     /// Returns the solid accent when the rainbow is off.
     pub fn at(&self, px: f32) -> egui::Color32 {
         if !self.on {
@@ -73,7 +73,7 @@ impl Band {
 
 /// Which way the band runs.
 ///
-/// A surface that owns a rectangle of screen reads it diagonally, so the colour travels corner to
+/// A surface that owns a rectangle of screen reads it diagonally, so the color travels corner to
 /// corner. A bar reads it on x alone: it is one strip spanning several monitors, and a diagonal
 /// axis would shift two screens against each other by however far apart they sit vertically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,9 +121,9 @@ fn rounded_outline(rect: egui::Rect, radius: f32, step: f32) -> Vec<egui::Pos2> 
 
 /// Strokes a rounded rectangle with the band.
 ///
-/// The outline is one triangle strip whose vertices each carry their own colour, so the hardware
+/// The outline is one triangle strip whose vertices each carry their own color, so the hardware
 /// blends between them and the gradient is continuous. Drawing it as short segments of a single
-/// colour each, which is the obvious way, gives a visibly stepped band and leaves a seam at every
+/// color each, which is the obvious way, gives a visibly stepped band and leaves a seam at every
 /// joint: the eye picks both up immediately on a slow roll.
 pub fn stroke_rect(p: &egui::Painter, rect: egui::Rect, radius: f32, width: f32, band: &Band, origin: egui::Pos2, axis: Axis, alpha: u8) {
     if width <= 0.0 {
@@ -148,7 +148,7 @@ pub fn stroke_rect(p: &egui::Painter, rect: egui::Rect, radius: f32, width: f32,
             let i = k % n;
             let prev = pts[(i + n - 1) % n];
             let next = pts[(i + 1) % n];
-            // The normal comes from the neighbours rather than from the centre, which is what
+            // The normal comes from the neighbors rather than from the center, which is what
             // keeps the band an even width along a long edge as well as around a corner.
             let t = (next - prev).normalized();
             let c = band.at_axis(pts[i], origin, axis);
@@ -164,11 +164,11 @@ pub fn stroke_rect(p: &egui::Painter, rect: egui::Rect, radius: f32, width: f32,
 
 /// Draws a laid-out line of text with the band running through it.
 ///
-/// The glyphs are re-emitted as one mesh with a colour per vertex, so the band crosses a letter
-/// the same way it crosses the space beside it. Giving each glyph one flat colour, which is the
+/// The glyphs are re-emitted as one mesh with a color per vertex, so the band crosses a letter
+/// the same way it crosses the space beside it. Giving each glyph one flat color, which is the
 /// cheap way, turns a gradient into a row of blocks.
 pub fn text(p: &egui::Painter, galley: &egui::Galley, pos: egui::Pos2, band: &Band, origin: egui::Pos2, axis: Axis, alpha: f32) {
-    // On a whole physical pixel, as egui's own text is. The glyphs were rasterised with their
+    // On a whole physical pixel, as egui's own text is. The glyphs were rasterized with their
     // tops snapped to the pixel grid; placed between two pixels, each one is smeared over an extra
     // row, and a round digit then reads taller than a flat one beside it.
     let ppp = p.ctx().pixels_per_point().max(0.1);
@@ -183,7 +183,7 @@ pub fn text(p: &egui::Painter, galley: &egui::Galley, pos: egui::Pos2, band: &Ba
         for v in &src.vertices {
             let at = v.pos + offset;
             let c = band.at_axis(at, origin, axis).gamma_multiply(alpha);
-            // Row meshes carry texel coordinates, not normalised ones.
+            // Row meshes carry texel coordinates, not normalized ones.
             mesh.vertices.push(egui::epaint::Vertex { pos: at, uv: egui::pos2(v.uv.x / tw, v.uv.y / th), color: c });
         }
         mesh.indices.extend(src.indices.iter().map(|i| i + base));
@@ -207,7 +207,7 @@ fn feather(p: &egui::Painter) -> f32 {
     1.0 / p.ctx().pixels_per_point().max(0.1)
 }
 
-/// A point on a ribbon: where it is, which way is across it, and what colour it is there.
+/// A point on a ribbon: where it is, which way is across it, and what color it is there.
 #[derive(Clone, Copy)]
 pub struct Rib {
     pub at: egui::Pos2,
@@ -231,7 +231,7 @@ pub fn ribbon(p: &egui::Painter, ribs: &[Rib], half: f32) {
     let feather = feather(p);
     // The soft rim sits ASTRIDE the edge, not outside it. Laid outside, a line covers its own
     // width at full strength and then fades on top of that, so it puts down half again as much
-    // colour as it should and leaves a row of fully saturated pixels down the middle. A rasteriser
+    // color as it should and leaves a row of fully saturated pixels down the middle. A rasterizer
     // never does that: a line a pixel and a quarter wide can cover at most a pixel and a quarter,
     // so the ink is spread and almost nothing comes out solid.
     //
@@ -263,7 +263,7 @@ pub fn ribbon(p: &egui::Painter, ribs: &[Rib], half: f32) {
 
 /// Fills a rounded rectangle with the band, as one piece.
 ///
-/// The same idea as `stroke_rect`: a colour per vertex, so the hardware blends from one to the
+/// The same idea as `stroke_rect`: a color per vertex, so the hardware blends from one to the
 /// next and the gradient is continuous. Filling it as a row of narrow flat rectangles, which is the
 /// obvious way, reads as blocks: each rectangle gets its own soft edge, and the edges between them
 /// show as a seam every few pixels.

@@ -25,6 +25,21 @@ pub enum Fire {
     ResetColumnWidths,
     /// One of the right-click menu's actions, done by main.rs as it is picked.
     Menu(Menu),
+    /// Changes what is marked, done by main.rs as it is picked.
+    Select(Select),
+    /// Switches the HDR preview between HDR and SDR (tone mapped), done by main.rs as it is
+    /// picked: its key, H, works only with the keys in the preview.
+    PreviewSdr,
+}
+
+/// Ways to mark entries in one go, besides Select all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Select {
+    /// Everything shown of the same type as the entry at the cursor: folders for a folder,
+    /// otherwise the same extension.
+    SameType,
+    /// Everything shown that is not marked, and nothing that is.
+    Invert,
 }
 
 /// A second list, for commands that need one more choice.
@@ -42,6 +57,12 @@ pub enum Step {
     CopyToPane,
     MoveToPane,
     FolderView,
+    /// "New file": an empty one, or a copy of a template.
+    NewFile,
+    /// The query is a pattern, and the one row marks what matches it.
+    SelectMatching,
+    /// The drives that are not mounted: the one picked is mounted (or unlocked) and opened.
+    MountDrive,
 }
 
 impl Step {
@@ -59,6 +80,9 @@ impl Step {
             Step::CopyToPane => "Copy to pane",
             Step::MoveToPane => "Move to pane",
             Step::FolderView => "Folder view",
+            Step::NewFile => "New file",
+            Step::SelectMatching => "Select matching",
+            Step::MountDrive => "Mount drive",
         }
     }
 }
@@ -79,6 +103,10 @@ pub enum Menu {
     NewFile,
     Restore,
     EmptyTrash,
+    /// This folder, or the one marked, in a new tab acting as administrator.
+    OpenAdmin,
+    /// The search bar, searching inside the files of this folder and its subfolders.
+    SearchContents,
 }
 
 /// A setting a command turns on and off, shown with a check mark when it is on.
@@ -90,7 +118,10 @@ pub enum Check {
     Sidebar,
     List,
     Grid,
+    Tree,
     Map,
+    /// The HDR preview shown as SDR.
+    Sdr,
 }
 
 /// The formats "Compress to" offers, as the menu does.
@@ -132,6 +163,10 @@ pub enum When {
     CustomWidths,
     /// Per-folder views are enabled and this folder is not the trash.
     FolderView,
+    /// The preview shows an HDR picture or video.
+    HdrPreview,
+    /// There is a drive that is not mounted.
+    Unmounted,
 }
 
 pub struct Command {
@@ -181,10 +216,14 @@ pub const COMMANDS: &[Command] = &[
     cmd("Copy", "Ctrl+C", Fire::Copy, When::Marked),
     cmd("Cut", "Ctrl+X", Fire::Cut, When::Marked),
     cmd("Paste", "Ctrl+V", Fire::Paste, When::Clipboard),
+    cmd("Paste as link", "Ctrl+Shift+V", key(Key::V, CTRL_SHIFT), When::Clipboard),
     cmd("Copy to...", "", Fire::Transfer { copy: true }, When::CopyToPane),
     cmd("Move to...", "", Fire::Transfer { copy: false }, When::MoveToPane),
     cmd("Copy the path as text", "Ctrl+Alt+C", Fire::CopyPath, When::Marked),
     cmd("Select all", "Ctrl+A", key(Key::A, CTRL), When::Always),
+    cmd("Select matching...", "", Fire::Step(Step::SelectMatching), When::Always),
+    cmd("Select the same type", "", Fire::Select(Select::SameType), When::Marked),
+    cmd("Invert selection", "", Fire::Select(Select::Invert), When::Always),
     cmd("Mark or unmark", "Ctrl+Space", key(Key::Space, CTRL), When::Always),
     cmd("Rename", "F2", key(Key::F2, NONE), When::Marked),
     cmd("New folder", "Ctrl+Shift+N", key(Key::N, CTRL_SHIFT), When::Always),
@@ -195,9 +234,12 @@ pub const COMMANDS: &[Command] = &[
     cmd("Extract here", "", Fire::Menu(Menu::ExtractHere), When::Archive),
     cmd("Extract to a new folder", "", Fire::Menu(Menu::ExtractToFolder), When::Archive),
     cmd("New file", "", Fire::Menu(Menu::NewFile), When::Always),
+    cmd("Open as administrator", "Ctrl+Alt+T", Fire::Menu(Menu::OpenAdmin), When::Always),
+    cmd("Search in files...", "", Fire::Menu(Menu::SearchContents), When::Always),
     cmd("Restore from the trash", "", Fire::Menu(Menu::Restore), When::Trashed),
     cmd("Empty the trash", "", Fire::Menu(Menu::EmptyTrash), When::Always),
     cmd("Add to the sidebar...", "", Fire::Step(Step::AddToSidebar), When::Always),
+    cmd("Mount drive...", "", Fire::Step(Step::MountDrive), When::Unmounted),
     cmd("Undo", "Ctrl+Z", key(Key::Z, CTRL), When::Undo),
     cmd("Redo", "Ctrl+Y", key(Key::Y, CTRL), When::Redo),
     cmd("Properties", "Alt+Enter", key(Key::Enter, ALT), When::Always),
@@ -205,9 +247,11 @@ pub const COMMANDS: &[Command] = &[
     cmd("Edit the text file in the preview", "Ctrl+E", key(Key::E, CTRL), When::One),
     toggle("Show or hide the preview", "Space", key(Key::Space, NONE), Check::Preview),
     toggle("Show hidden files", "Ctrl+H", key(Key::H, CTRL), Check::Hidden),
+    Command { label: "Show the HDR preview as SDR (tone mapped)", keys: "H", fire: Fire::PreviewSdr, when: When::HdrPreview, check: Check::Sdr },
     toggle("List view", "Ctrl+1", key(Key::Num1, CTRL), Check::List),
     toggle("Grid view", "Ctrl+2", key(Key::Num2, CTRL), Check::Grid),
-    toggle("Disk map", "Ctrl+3", key(Key::Num3, CTRL), Check::Map),
+    toggle("Tree view", "Ctrl+3", key(Key::Num3, CTRL), Check::Tree),
+    toggle("Disk map", "Ctrl+4", key(Key::Num4, CTRL), Check::Map),
     cmd("Bigger", "Ctrl+Plus", key(Key::Plus, CTRL), When::Always),
     cmd("Smaller", "Ctrl+Minus", key(Key::Minus, CTRL), When::Always),
     cmd("Default size", "Ctrl+0", key(Key::Num0, CTRL), When::Always),
@@ -228,6 +272,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("Split one above the other", "Shift+F3", Fire::Split(crate::panes::SplitDir::Vertical), When::Always),
     cmd("Close this pane", "Ctrl+Shift+W", key(Key::W, CTRL_SHIFT), When::Panes),
     cmd("Terminal in this folder", "F4", key(Key::F4, NONE), When::Always),
+    cmd("Settings", "Ctrl+,", key(Key::Comma, CTRL), When::Always),
     cmd("Keyboard shortcuts", "F1", key(Key::F1, NONE), When::Always),
 ];
 
@@ -253,7 +298,9 @@ pub struct State {
     pub preview: bool,
     pub sidebar: bool,
     pub grid: bool,
-    /// The disk map is showing instead of the list or grid.
+    /// The list is a tree (and not the grid).
+    pub tree: bool,
+    /// The disk map is showing instead of the list, tree or grid.
     pub map: bool,
     /// What the list can be sorted by, with each one's title, and how it is sorted now.
     pub sorts: Vec<(&'static str, crate::model::SortKey)>,
@@ -276,6 +323,11 @@ pub struct State {
     pub per_folder_view: bool,
     pub view_own: bool,
     pub view_subfolders: bool,
+    /// The preview shows an HDR picture or video, and whether it shows it as SDR.
+    pub hdr_preview: bool,
+    pub sdr_preview: bool,
+    /// The drives that are not mounted, as the sidebar lists them (hidden ones left out).
+    pub volumes: Vec<crate::mounting::Volume>,
 }
 
 /// What a row of the palette does when it is picked.
@@ -310,6 +362,12 @@ pub enum Pick {
     Transfer { pane: usize, copy: bool },
     /// Change this folder's saved view setting.
     FolderView(FolderViewPick),
+    /// A new file in this folder: empty (`None`), or a copy of this template.
+    NewFile(Option<std::path::PathBuf>),
+    /// Mark what is shown whose name matches this pattern.
+    SelectMatching(String),
+    /// Mount this drive (unlock it first, when it is locked) and open it.
+    Mount(crate::mounting::Volume),
 }
 
 /// A row of the palette.
@@ -358,6 +416,8 @@ impl State {
                 }
             }
             When::CustomWidths => "already automatic",
+            When::HdrPreview => "preview an HDR picture or video first",
+            When::Unmounted => "every drive is mounted",
             When::FolderView => {
                 if self.in_trash {
                     "not in the trash"
@@ -388,6 +448,8 @@ impl State {
             When::MoveToPane => self.marked > 0 && !self.other_panes.is_empty() && !self.in_trash,
             When::CustomWidths => self.custom_widths,
             When::FolderView => self.per_folder_view && !self.in_trash,
+            When::HdrPreview => self.hdr_preview,
+            When::Unmounted => !self.volumes.is_empty(),
         }
     }
 
@@ -397,9 +459,11 @@ impl State {
             Check::Hidden => Some(self.hidden),
             Check::Preview => Some(self.preview),
             Check::Sidebar => Some(self.sidebar),
-            Check::List => Some(!self.grid && !self.map),
+            Check::List => Some(!self.grid && !self.tree && !self.map),
             Check::Grid => Some(self.grid && !self.map),
+            Check::Tree => Some(self.tree && !self.map),
             Check::Map => Some(self.map),
+            Check::Sdr => Some(self.sdr_preview),
         }
     }
 }
@@ -415,6 +479,8 @@ pub struct Palette {
     step: Option<Step>,
     /// The applications for the marked files, looked up once "Open with" is opened.
     apps: Option<Vec<crate::apps::AppEntry>>,
+    /// The templates "New file" offers, read as it opens its second list.
+    templates: Vec<std::path::PathBuf>,
 }
 
 impl Palette {
@@ -626,7 +692,7 @@ fn matches(query: &str, state: &State, uses: &std::collections::HashMap<String, 
 }
 
 /// The rows of a second list, those matching `query` (all, with nothing typed) in its order.
-fn step_rows(step: Step, query: &str, state: &State, apps: Option<&[crate::apps::AppEntry]>) -> Vec<Row> {
+fn step_rows(step: Step, query: &str, state: &State, apps: Option<&[crate::apps::AppEntry]>, templates: &[std::path::PathBuf]) -> Vec<Row> {
     let row = |label: String, right: &str, ok: bool, pick: Pick, check: Option<bool>| Row { label, right: right.to_string(), ok, pick, check };
     let pane_label = |n: usize| {
         if state.other_panes.len() == 1 {
@@ -710,6 +776,30 @@ fn step_rows(step: Step, query: &str, state: &State, apps: Option<&[crate::apps:
                 None,
             ),
         ],
+        Step::NewFile => std::iter::once(row("Empty file".into(), "", true, Pick::NewFile(None), None))
+            .chain(templates.iter().map(|t| {
+                let name = t.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                row(name, "template", true, Pick::NewFile(Some(t.clone())), None)
+            }))
+            .collect(),
+        Step::MountDrive => state
+            .volumes
+            .iter()
+            .map(|v| {
+                let size = crate::mounting::volumes::size_text(v.size);
+                let right = if v.locked { format!("{size}, locked") } else { format!("{size}, {}", v.fstype) };
+                row(v.name.clone(), &right, true, Pick::Mount(v.clone()), None)
+            })
+            .collect(),
+        // What is typed is the pattern, not a filter on rows, so the one row stays.
+        Step::SelectMatching => {
+            let pattern = query.trim();
+            return vec![if pattern.is_empty() {
+                row("Type a pattern".into(), "", false, Pick::SelectMatching(String::new()), None)
+            } else {
+                row(format!("Select {pattern}"), "upper and lower case alike", true, Pick::SelectMatching(pattern.to_string()), None)
+            }];
+        }
     };
     if !query.trim().is_empty() {
         let mut scored: Vec<(i32, Row)> = rows.into_iter().filter_map(|r| Some((score(query, &r.label)?, r))).collect();
@@ -754,6 +844,7 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
             snap = true;
         }
         let hint = match palette.step {
+            Some(Step::SelectMatching) => "A pattern like *.jpg or IMG_2026*; Backspace to go back".to_string(),
             Some(step) => format!("{}: type to narrow, Backspace to go back", step.title()),
             None => "Type a command, or /, ~ or $ for a folder".to_string(),
         };
@@ -772,7 +863,7 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
         }
         let folders = palette.step.is_none() && is_folder_query(palette.query.trim());
         let rows: Vec<Row> = if let Some(step) = palette.step {
-            step_rows(step, &palette.query, state, palette.apps.as_deref())
+            step_rows(step, &palette.query, state, palette.apps.as_deref(), &palette.templates)
         } else if folders {
             folder_rows(&palette.query, state, &mut palette.children)
         } else {
@@ -881,6 +972,17 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, state: &State) -> (Optio
                         pick = None;
                         ui.ctx().request_repaint();
                     }
+                    // A plain new file at once when there are no templates to choose from.
+                    Fire::Menu(Menu::NewFile) => {
+                        palette.templates = crate::fileops::templates();
+                        if !palette.templates.is_empty() {
+                            palette.step = Some(Step::NewFile);
+                            palette.query.clear();
+                            palette.cursor = 0;
+                            pick = None;
+                            ui.ctx().request_repaint();
+                        }
+                    }
                     Fire::Transfer { copy } => {
                         if state.other_panes.len() == 1 {
                             pick = Some(Pick::Transfer { pane: state.other_panes[0].0, copy: *copy });
@@ -935,7 +1037,7 @@ pub fn press(fire: Fire, raw: &mut egui::RawInput, ctx: &egui::Context) -> Optio
             return None;
         }
         // Done by main.rs, or the palette itself, as it is chosen.
-        Fire::Split(_) | Fire::Step(_) | Fire::Transfer { .. } | Fire::ResetColumnWidths | Fire::Menu(_) => return None,
+        Fire::Split(_) | Fire::Step(_) | Fire::Transfer { .. } | Fire::ResetColumnWidths | Fire::Menu(_) | Fire::Select(_) | Fire::PreviewSdr => return None,
     };
     raw.events.push(event);
     None
@@ -969,6 +1071,7 @@ mod tests {
             preview: false,
             sidebar: true,
             grid: false,
+            tree: false,
             map: false,
             sorts: Vec::new(),
             sort: crate::model::SortSpec::default(),
@@ -982,6 +1085,9 @@ mod tests {
             per_folder_view: true,
             view_own: false,
             view_subfolders: false,
+            hdr_preview: false,
+            sdr_preview: false,
+            volumes: Vec::new(),
         }
     }
 
@@ -1058,19 +1164,19 @@ mod tests {
             closed: vec![std::path::PathBuf::from("/tmp")],
             ..state()
         };
-        let rows = step_rows(Step::SortBy, "", &st, None);
+        let rows = step_rows(Step::SortBy, "", &st, None, &[]);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].check, Some(true));
-        assert_eq!(step_rows(Step::SortBy, "mod", &st, None)[0].label, "Modified");
+        assert_eq!(step_rows(Step::SortBy, "mod", &st, None, &[])[0].label, "Modified");
         // Reverse sort checks descending, so ascending Name is not ticked there.
-        let rev = step_rows(Step::SortByReverse, "", &st, None);
+        let rev = step_rows(Step::SortByReverse, "", &st, None, &[]);
         assert_eq!(rev.len(), 3);
         assert_eq!(rev[0].check, Some(false));
         assert!(matches!(rev[2].pick, Pick::Sort(SortKey::Modified, false)));
         // Open with always offers the full list at the end.
-        assert_eq!(step_rows(Step::OpenWith, "", &st, Some(&[])).last().unwrap().label, "Other application...");
-        assert_eq!(step_rows(Step::ClosedTabs, "", &st, None)[0].label, "/tmp");
-        assert_eq!(step_rows(Step::CompressTo, "zip", &st, None)[0].label, "zip");
+        assert_eq!(step_rows(Step::OpenWith, "", &st, Some(&[]), &[]).last().unwrap().label, "Other application...");
+        assert_eq!(step_rows(Step::ClosedTabs, "", &st, None, &[])[0].label, "/tmp");
+        assert_eq!(step_rows(Step::CompressTo, "zip", &st, None, &[])[0].label, "zip");
     }
 
     #[test]
@@ -1084,7 +1190,7 @@ mod tests {
             view_subfolders: true,
             ..state()
         };
-        let mv = step_rows(Step::MoveTabTo, "", &two, None);
+        let mv = step_rows(Step::MoveTabTo, "", &two, None, &[]);
         assert_eq!(mv.len(), 2);
         assert_eq!(mv[0].label, "Other pane");
         assert_eq!(mv[1].label, "New window");
@@ -1100,19 +1206,44 @@ mod tests {
             ],
             ..state()
         };
-        let cp = step_rows(Step::CopyToPane, "", &three, None);
+        let cp = step_rows(Step::CopyToPane, "", &three, None, &[]);
         assert_eq!(cp.len(), 2);
         assert_eq!(cp[0].label, "Pane 2");
         assert_eq!(cp[1].label, "Pane 3");
         assert!(matches!(cp[1].pick, Pick::Transfer { pane: 2, copy: true }));
 
-        let cols = step_rows(Step::Columns, "", &two, None);
+        let cols = step_rows(Step::Columns, "", &two, None, &[]);
         assert_eq!(cols.last().unwrap().label, "As in the settings");
         assert!(matches!(cols.last().unwrap().pick, Pick::ResetColumns));
 
-        let fv = step_rows(Step::FolderView, "", &two, None);
+        let fv = step_rows(Step::FolderView, "", &two, None, &[]);
         assert_eq!(fv.len(), 3);
         assert_eq!(fv[0].check, Some(true));
         assert!(fv[2].ok);
+    }
+
+    #[test]
+    fn new_file_and_select_matching_lists() {
+        let templates = [std::path::PathBuf::from("/t/Document.odt"), std::path::PathBuf::from("/t/Script.sh")];
+        let rows = step_rows(Step::NewFile, "", &state(), None, &templates);
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Empty file", "Document.odt", "Script.sh"]);
+        assert!(matches!(&rows[2].pick, Pick::NewFile(Some(p)) if p.ends_with("Script.sh")));
+        // The query is the pattern: one row, whatever is typed, and none to pick until then.
+        let typed = step_rows(Step::SelectMatching, "*.JPG ", &state(), None, &[]);
+        assert_eq!(typed.len(), 1);
+        assert!(typed[0].ok && matches!(&typed[0].pick, Pick::SelectMatching(p) if p == "*.JPG"));
+        assert!(!step_rows(Step::SelectMatching, "", &state(), None, &[])[0].ok);
+    }
+
+    #[test]
+    fn mount_drive_lists_the_drives_that_are_not_mounted() {
+        assert!(!state().allows(When::Unmounted));
+        let (blocks, drives) = crate::mounting::volumes::tests::machine();
+        let st = State { volumes: crate::mounting::volumes::unmounted(&blocks, &drives), ..state() };
+        assert!(st.allows(When::Unmounted));
+        let rows = step_rows(Step::MountDrive, "", &st, None, &[]);
+        let shown: Vec<(&str, &str)> = rows.iter().map(|r| (r.label.as_str(), r.right.as_str())).collect();
+        assert_eq!(shown, [("Win11 Performance", "512 GB, ntfs"), ("300 MB Volume", "300 MB, vfat"), ("28 GB Volume", "28 GB, locked")]);
+        assert!(matches!(&step_rows(Step::MountDrive, "win", &st, None, &[])[0].pick, Pick::Mount(v) if v.name == "Win11 Performance"));
     }
 }

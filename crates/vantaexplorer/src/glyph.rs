@@ -21,6 +21,10 @@ pub enum Glyph {
     Edit,
     /// A window with a column at its left: the sidebar, filled while it is shown.
     Sidebar(bool),
+    /// A padlock: an encrypted drive that is locked.
+    Lock,
+    /// A cogwheel: the settings.
+    Gear,
 }
 
 pub fn paint(p: &egui::Painter, rect: egui::Rect, glyph: Glyph, col: egui::Color32) {
@@ -94,6 +98,33 @@ pub fn paint(p: &egui::Painter, rect: egui::Rect, glyph: Glyph, col: egui::Color
             }
             p.rect_stroke(frame, 2.0, thin, egui::StrokeKind::Middle);
         }
+        Glyph::Lock => {
+            // A filled body, and the shackle over it as an arch of line segments.
+            let body = egui::Rect::from_center_size(egui::pos2(c.x, c.y + r * 0.45), egui::vec2(r * 2.3, r * 1.6));
+            p.rect_filled(body, 1.5, col);
+            let (w, top) = (r * 0.7, body.min.y);
+            let steps = 10;
+            let pts: Vec<egui::Pos2> = (0..=steps)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (i as f32 / steps as f32);
+                    egui::pos2(c.x - w * a.cos(), top - r * 0.35 - w * a.sin())
+                })
+                .collect();
+            let mut shackle = vec![egui::pos2(c.x - w, top)];
+            shackle.extend(pts);
+            shackle.push(egui::pos2(c.x + w, top));
+            p.add(egui::Shape::line(shackle, egui::Stroke::new(1.4, col)));
+        }
+        Glyph::Gear => {
+            // Eight teeth round a ring, the hole left open.
+            let (outer, inner) = (r * 1.25, r * 0.85);
+            for i in 0..8 {
+                let a = std::f32::consts::TAU * i as f32 / 8.0;
+                let d = egui::vec2(a.cos(), a.sin());
+                p.add(egui::Shape::line_segment([c + d * inner, c + d * outer], egui::Stroke::new(r * 0.55, col)));
+            }
+            p.circle_stroke(c, r * 0.72, egui::Stroke::new(r * 0.42, col));
+        }
         Glyph::Edit => {
             // A pencil lying corner to corner: a thick body with a pointed tip at the lower left.
             let d = r * 0.9;
@@ -159,6 +190,21 @@ pub fn paint(p: &egui::Painter, rect: egui::Rect, glyph: Glyph, col: egui::Color
     }
 }
 
+/// The tree's disclosure triangle before a folder's name: `ChevronRight`'s triangle, pointing
+/// right for a closed folder, turned `open` of a quarter turn clockwise (0 to 1), so it points
+/// down for an open one and turns smoothly while the folder opens or closes.
+pub fn disclosure(p: &egui::Painter, rect: egui::Rect, open: f32, col: egui::Color32) {
+    let c = rect.center();
+    let r = rect.width() * 0.26;
+    let (sin, cos) = (open.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin_cos();
+    let turned = |x: f32, y: f32| egui::pos2(c.x + x * cos - y * sin, c.y + x * sin + y * cos);
+    p.add(egui::Shape::convex_polygon(
+        vec![turned(-r * 0.6, -r), turned(-r * 0.6, r), turned(r * 0.9, 0.0)],
+        col,
+        egui::Stroke::NONE,
+    ));
+}
+
 /// The faint wash behind a small button under the pointer: white on a dark palette, as it has
 /// always been, and the text color on a light one, where white would not show. Read from egui's
 /// look, which follows the palette (`vanta_ui::theme::visuals`).
@@ -170,7 +216,7 @@ pub fn hover_wash(ui: &egui::Ui) -> egui::Color32 {
     }
 }
 
-/// A compact icon-only button. `tint` supplies the theme's normal/hover colours.
+/// A compact icon-only button. `tint` supplies the theme's normal/hover colors.
 pub fn button(
     ui: &mut egui::Ui,
     glyph: Glyph,

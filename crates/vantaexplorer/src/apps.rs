@@ -336,7 +336,7 @@ pub fn set_default(app: &AppEntry, path: &Path) {
     }
 }
 
-/// Minimal shell-style splitter honouring double quotes, Exec lines use them for paths
+/// Minimal shell-style splitter honoring double quotes, Exec lines use them for paths
 /// with spaces, and pulling in a full shell parser for that is overkill.
 fn shell_words(s: &str) -> Vec<String> {
     let mut out = Vec::new();

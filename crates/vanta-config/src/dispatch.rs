@@ -50,18 +50,38 @@ pub enum Dispatch {
     Exit,
 }
 
+/// `v` as a single-quoted Lua string, its backslashes, quotes and line breaks escaped.
+pub fn lua_str(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 2);
+    out.push('\'');
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 impl Dispatch {
     pub fn lua(&self) -> String {
+        // Every name goes in quoted as Lua reads it: one with a quote or a backslash in it (a
+        // workspace called "Walther's") used to break the whole line.
+        let q = |v: &str| lua_str(v);
         match self {
-            Dispatch::FocusMonitor(m) => format!("hl.dsp.focus({{ monitor = '{m}' }})"),
-            Dispatch::FocusWorkspace(w) => format!("hl.dsp.focus({{ workspace = '{w}' }})"),
-            Dispatch::FocusWindow(a) => format!("hl.dsp.focus({{ window = 'address:{a}' }})"),
+            Dispatch::FocusMonitor(m) => format!("hl.dsp.focus({{ monitor = {} }})", q(m)),
+            Dispatch::FocusWorkspace(w) => format!("hl.dsp.focus({{ workspace = {} }})", q(w)),
+            Dispatch::FocusWindow(a) => format!("hl.dsp.focus({{ window = {} }})", q(&format!("address:{a}"))),
             Dispatch::MoveWindow { window, workspace } => {
-                format!("hl.dsp.window.move({{ workspace = '{workspace}', follow = false, window = 'address:{window}' }})")
+                format!("hl.dsp.window.move({{ workspace = {}, follow = false, window = {} }})", q(workspace), q(&format!("address:{window}")))
             }
-            Dispatch::CloseWindow(a) => format!("hl.dsp.window.close({{ window = 'address:{a}' }})"),
+            Dispatch::CloseWindow(a) => format!("hl.dsp.window.close({{ window = {} }})", q(&format!("address:{a}"))),
             Dispatch::MoveCursor(x, y) => format!("hl.dsp.cursor.move({{ x = {x}, y = {y} }})"),
-            Dispatch::ToggleSpecial(n) => format!("hl.dsp.workspace.toggle_special('{n}')"),
+            Dispatch::ToggleSpecial(n) => format!("hl.dsp.workspace.toggle_special({})", q(n)),
             Dispatch::Exit => "hl.dsp.exit()".into(),
         }
     }
@@ -126,6 +146,16 @@ pub fn run(app: &str, d: &Dispatch) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_name_with_quotes_or_backslashes_stays_one_lua_string() {
+        assert_eq!(lua_str("plain"), "'plain'");
+        assert_eq!(lua_str("Walther's"), r"'Walther\'s'");
+        assert_eq!(lua_str(r"a\b"), r"'a\\b'");
+        let line = Dispatch::FocusWorkspace("name:it's".into()).lua();
+        assert_eq!(line, r"hl.dsp.focus({ workspace = 'name:it\'s' })");
+    }
+
     use super::*;
 
     #[test]

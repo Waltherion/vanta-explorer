@@ -24,7 +24,7 @@ pub struct ScaledSurface {
     pub scale_known: bool,
     pending: Option<(u32, u32)>,
     pending_since: Option<Instant>,
-    /// Logical size of the last realised configure.
+    /// Logical size of the last realized configure.
     pub logical: (u32, u32),
 }
 
@@ -37,7 +37,7 @@ impl Drop for ScaledSurface {
     }
 }
 
-/// A configure that is ready to be realised.
+/// A configure that is ready to be realized.
 pub struct Realize {
     pub logical: (u32, u32),
     pub buffer: (u32, u32),
@@ -77,7 +77,7 @@ impl ScaledSurface {
         }
     }
 
-    /// Records a configure. Returns whether it can be realised right away.
+    /// Records a configure. Returns whether it can be realized right away.
     pub fn configure(&mut self, w: u32, h: u32) -> bool {
         self.pending = Some((w.max(1), h.max(1)));
         if self.pending_since.is_none() {
@@ -86,8 +86,8 @@ impl ScaledSurface {
         self.scale_known
     }
 
-    /// Records a `preferred_scale` event (in 120ths). Returns whether a realise is due: either
-    /// a parked configure is waiting, or the scale changed under an already realised surface
+    /// Records a `preferred_scale` event (in 120ths). Returns whether a realize is due: either
+    /// a parked configure is waiting, or the scale changed under an already realized surface
     /// (in which case the last logical size is re-queued so the caller rebuilds).
     pub fn preferred_scale(&mut self, scale120: u32) -> bool {
         let new = scale120 as f64 / 120.0;
@@ -114,7 +114,7 @@ impl ScaledSurface {
     }
 
     /// Call from the event loop's idle tick: gives up waiting for a scale after [`SCALE_WAIT`].
-    /// Returns whether a realise is now due.
+    /// Returns whether a realize is now due.
     pub fn tick(&mut self, now: Instant) -> bool {
         if self.pending.is_some()
             && !self.scale_known

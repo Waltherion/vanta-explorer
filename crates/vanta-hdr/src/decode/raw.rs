@@ -1,7 +1,7 @@
 //! Camera RAW through the system libraw.
 //!
-//! A RAW file is not an image yet: it is one brightness per photosite behind a colour filter,
-//! plus the metadata needed to turn that into colour. libraw does the turning, and the settings
+//! A RAW file is not an image yet: it is one brightness per photosite behind a color filter,
+//! plus the metadata needed to turn that into color. libraw does the turning, and the settings
 //! below decide what kind of image comes out:
 //!
 //! - the camera's own white balance, because that is what the photographer saw;

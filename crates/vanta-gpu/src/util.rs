@@ -61,7 +61,7 @@ pub fn mip_levels(w: u32, h: u32) -> u32 {
     32 - w.max(h).max(1).leading_zeros()
 }
 
-/// A simple colour render pass: one attachment, cleared on load, ending in `final_layout`.
+/// A simple color render pass: one attachment, cleared on load, ending in `final_layout`.
 ///
 /// # Safety
 /// Vulkan.

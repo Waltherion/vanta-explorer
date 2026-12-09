@@ -20,7 +20,7 @@ pub struct Gpu {
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub device_name: String,
     /// Whether this device can share images with the compositor as dmabufs, which is what a
-    /// screen capture needs to arrive in the output's own colours rather than flattened to SDR.
+    /// screen capture needs to arrive in the output's own colors rather than flattened to SDR.
     pub dmabuf: bool,
 }
 
@@ -45,7 +45,7 @@ impl Gpu {
             .application_name(app_name)
             .api_version(vk::API_VERSION_1_1);
         // VK_EXT_swapchain_colorspace is what exposes EXTENDED_SRGB_LINEAR_EXT at all. Without
-        // it the surface never offers that colour space and every output is drawn in SDR.
+        // it the surface never offers that color space and every output is drawn in SDR.
         let mut instance_exts = vec![khr::surface::NAME.as_ptr(), khr::wayland_surface::NAME.as_ptr()];
         let available = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
         if available.iter().any(|e| e.extension_name_as_c_str() == Ok(ext::swapchain_colorspace::NAME)) {
@@ -70,94 +70,121 @@ impl Gpu {
             .context("create Vulkan instance")?;
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
         let wayland_loader = khr::wayland_surface::Instance::new(&entry, &instance);
-        let surface = wayland_loader
-            .create_wayland_surface(
-                &vk::WaylandSurfaceCreateInfoKHR::default()
-                    .display(display.cast())
-                    .surface(first_surface.cast()),
-                None,
-            )
-            .context("create Wayland Vulkan surface")?;
+        let surface = match wayland_loader.create_wayland_surface(
+            &vk::WaylandSurfaceCreateInfoKHR::default()
+                .display(display.cast())
+                .surface(first_surface.cast()),
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                instance.destroy_instance(None);
+                return Err(e).context("create Wayland Vulkan surface");
+            }
+        };
+        // Everything from here on is undone if a step fails: an app that tries again (the bar,
+        // on every screen that comes) must not leave an instance behind each time.
+        let made = (|| -> Result<_> {
 
-        // Prefer a discrete GPU with a graphics queue that can present to this surface, unless
-        // VANTA_VK_DEVICE names another (any part of its name, case-insensitive): on a laptop
-        // whose integrated GPU drives the screen, that one saves waking the discrete one.
-        let wanted = std::env::var("VANTA_VK_DEVICE").ok().filter(|w| !w.is_empty()).map(|w| w.to_lowercase());
-        let mut best: Option<(vk::PhysicalDevice, u32, i32)> = None;
-        for pd in instance.enumerate_physical_devices()? {
-            let props = instance.get_physical_device_properties(pd);
-            let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().to_lowercase();
-            let score = match props.device_type {
-                _ if wanted.as_deref().is_some_and(|w| name.contains(w)) => 3,
-                vk::PhysicalDeviceType::DISCRETE_GPU => 2,
-                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-                _ => 0,
-            };
-            for (i, qf) in instance
-                .get_physical_device_queue_family_properties(pd)
-                .iter()
-                .enumerate()
-            {
-                if qf.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-                    // A card that cannot answer is passed over, not a reason to give up on all.
-                    && surface_loader.get_physical_device_surface_support(pd, i as u32, surface).unwrap_or(false)
+            // The GPU a screen hangs off, with a graphics queue that can present to this surface. On
+            // a laptop whose integrated GPU drives the screen, that one, rather than waking the
+            // discrete one for a bar or a lock screen. Where both drive one, or that cannot be told,
+            // the discrete one, as before. VANTA_VK_DEVICE names another (any part of its name,
+            // case-insensitive) and wins over all of it.
+            let wanted = std::env::var("VANTA_VK_DEVICE").ok().filter(|w| !w.is_empty()).map(|w| w.to_lowercase());
+            let screens = screen_cards();
+            let mut best: Option<(vk::PhysicalDevice, u32, i32)> = None;
+            for pd in instance.enumerate_physical_devices()? {
+                let props = instance.get_physical_device_properties(pd);
+                let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().to_lowercase();
+                let kind = match props.device_type {
+                    vk::PhysicalDeviceType::DISCRETE_GPU => 2,
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                    _ => 0,
+                };
+                let drives = drm_primary(&instance, pd).is_some_and(|d| screens.contains(&d));
+                let score = device_score(wanted.as_deref().is_some_and(|w| name.contains(w)), drives, kind);
+                for (i, qf) in instance
+                    .get_physical_device_queue_family_properties(pd)
+                    .iter()
+                    .enumerate()
                 {
-                    if best.map_or(true, |(_, _, s)| score > s) {
-                        best = Some((pd, i as u32, score));
+                    if qf.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                        // A card that cannot answer is passed over, not a reason to give up on all.
+                        && surface_loader.get_physical_device_surface_support(pd, i as u32, surface).unwrap_or(false)
+                    {
+                        if best.map_or(true, |(_, _, s)| score > s) {
+                            best = Some((pd, i as u32, score));
+                        }
+                        break;
                     }
-                    break;
                 }
             }
-        }
-        let (physical, queue_family, _) =
-            best.ok_or_else(|| anyhow!("no GPU can present to a Wayland surface"))?;
-        let props = instance.get_physical_device_properties(physical);
-        let device_name = CStr::from_ptr(props.device_name.as_ptr())
-            .to_string_lossy()
-            .into_owned();
-        let mem_props = instance.get_physical_device_memory_properties(physical);
+            let (physical, queue_family, _) =
+                best.ok_or_else(|| anyhow!("no GPU can present to a Wayland surface"))?;
+            let props = instance.get_physical_device_properties(physical);
+            let device_name = CStr::from_ptr(props.device_name.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            let mem_props = instance.get_physical_device_memory_properties(physical);
 
-        let prio = [1.0f32];
-        let qinfo = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family)
-            .queue_priorities(&prio)];
-        // The swapchain always; the dmabuf set when the driver has it, so an image can be handed
-        // to the compositor and read back here without going through shared memory.
-        let have: Vec<String> = instance
-            .enumerate_device_extension_properties(physical)?
-            .iter()
-            .map(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_string_lossy().into_owned())
-            .collect();
-        let shared = [
-            khr::external_memory_fd::NAME,
-            ext::external_memory_dma_buf::NAME,
-            ext::image_drm_format_modifier::NAME,
-            // Required by image_drm_format_modifier on a Vulkan 1.1 device.
-            khr::image_format_list::NAME,
-            ext::queue_family_foreign::NAME,
-        ];
-        let dmabuf = shared.iter().all(|n| have.iter().any(|h| h.as_str() == n.to_string_lossy()));
-        let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
-        if dmabuf {
-            dev_exts.extend(shared.iter().map(|n| n.as_ptr()));
-        }
-        let device = instance
-            .create_device(
-                physical,
-                &vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&qinfo)
-                    .enabled_extension_names(&dev_exts),
-                None,
-            )
-            .context("create logical device")?;
-        let queue = device.get_device_queue(queue_family, 0);
-        let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
-        let command_pool = device.create_command_pool(
-            &vk::CommandPoolCreateInfo::default()
+            let prio = [1.0f32];
+            let qinfo = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
-                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-            None,
-        )?;
+                .queue_priorities(&prio)];
+            // The swapchain always; the dmabuf set when the driver has it, so an image can be handed
+            // to the compositor and read back here without going through shared memory.
+            let have: Vec<String> = instance
+                .enumerate_device_extension_properties(physical)?
+                .iter()
+                .map(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_string_lossy().into_owned())
+                .collect();
+            let shared = [
+                khr::external_memory_fd::NAME,
+                ext::external_memory_dma_buf::NAME,
+                ext::image_drm_format_modifier::NAME,
+                // Required by image_drm_format_modifier on a Vulkan 1.1 device.
+                khr::image_format_list::NAME,
+                ext::queue_family_foreign::NAME,
+            ];
+            let dmabuf = shared.iter().all(|n| have.iter().any(|h| h.as_str() == n.to_string_lossy()));
+            let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
+            if dmabuf {
+                dev_exts.extend(shared.iter().map(|n| n.as_ptr()));
+            }
+            let device = instance
+                .create_device(
+                    physical,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&qinfo)
+                        .enabled_extension_names(&dev_exts),
+                    None,
+                )
+                .context("create logical device")?;
+            let queue = device.get_device_queue(queue_family, 0);
+            let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
+            let command_pool = match device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            ) {
+                Ok(pool) => pool,
+                Err(e) => {
+                    device.destroy_device(None);
+                    return Err(e.into());
+                }
+            };
+            Ok((physical, device, queue_family, queue, swapchain_loader, command_pool, props, mem_props, device_name, dmabuf))
+        })();
+        let (physical, device, queue_family, queue, swapchain_loader, command_pool, props, mem_props, device_name, dmabuf) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                surface_loader.destroy_surface(surface, None);
+                instance.destroy_instance(None);
+                return Err(e);
+            }
+        };
         Ok((
             Gpu {
                 entry,
@@ -321,4 +348,62 @@ impl std::error::Error for StillRunning {}
 /// Whether `e` is (or wraps) [`StillRunning`].
 pub fn still_running(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<StillRunning>())
+}
+
+/// How much a GPU is wanted: named in VANTA_VK_DEVICE above all, then one a screen is plugged
+/// into, then discrete before integrated before anything else.
+fn device_score(named: bool, drives: bool, kind: i32) -> i32 {
+    (named as i32) * 8 + (drives as i32) * 4 + kind
+}
+
+/// The DRM cards (major and minor, as in `/sys/class/drm/cardN/dev`) with a screen connected to
+/// one of their outputs.
+fn screen_cards() -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else { return out };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some((card, _)) = name.split_once('-').filter(|(c, _)| c.starts_with("card")) else { continue };
+        let connected = std::fs::read_to_string(e.path().join("status")).is_ok_and(|s| s.trim() == "connected");
+        if !connected {
+            continue;
+        }
+        let dev = std::fs::read_to_string(format!("/sys/class/drm/{card}/dev")).unwrap_or_default();
+        if let Some((major, minor)) = dev.trim().split_once(':') {
+            if let (Ok(major), Ok(minor)) = (major.parse(), minor.parse()) {
+                if !out.contains(&(major, minor)) {
+                    out.push((major, minor));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The DRM card a Vulkan device is, when the driver says (VK_EXT_physical_device_drm).
+unsafe fn drm_primary(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<(i64, i64)> {
+    let exts = instance.enumerate_device_extension_properties(pd).ok()?;
+    if !exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ext::physical_device_drm::NAME) {
+        return None;
+    }
+    let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+    instance.get_physical_device_properties2(pd, &mut props);
+    (drm.has_primary == vk::TRUE).then_some((drm.primary_major, drm.primary_minor))
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::device_score;
+
+    #[test]
+    fn the_gpu_with_the_screen_wins_and_a_named_one_wins_over_all() {
+        // A laptop whose screen is on the integrated GPU: it, not the sleeping discrete one.
+        assert!(device_score(false, true, 1) > device_score(false, false, 2));
+        // Both with a screen, or neither known: the discrete one, as before.
+        assert!(device_score(false, true, 2) > device_score(false, true, 1));
+        assert!(device_score(false, false, 2) > device_score(false, false, 1));
+        // VANTA_VK_DEVICE over everything.
+        assert!(device_score(true, false, 0) > device_score(false, true, 2));
+    }
 }

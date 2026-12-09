@@ -14,7 +14,7 @@ use crate::util::color_range;
 /// writes to the processor, before a byte is read. Blocks until the copy is done.
 ///
 /// # Safety
-/// Vulkan. `image` must be a colour image of `extent` in `layout`, not in use by the GPU.
+/// Vulkan. `image` must be a color image of `extent` in `layout`, not in use by the GPU.
 pub unsafe fn read_image(gpu: &Gpu, image: vk::Image, layout: vk::ImageLayout, extent: vk::Extent2D, bpp: u32) -> Result<Vec<u8>> {
     let size = extent.width as u64 * extent.height as u64 * bpp as u64;
     let buf = MappedBuffer::new(gpu, size, vk::BufferUsageFlags::TRANSFER_DST)?;

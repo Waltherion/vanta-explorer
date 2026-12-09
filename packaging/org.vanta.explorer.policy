@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Vanta Explorer acting as administrator: the helper an administrator tab starts as root
+  (pkexec vantaexplorer with the admin-helper flag). Installed, the password dialog names Vanta Explorer;
+  without it pkexec still works, with its own wording. The password is asked every time a tab
+  is switched to administrator and not kept: the helper lives as long as that tab does.
+-->
+<policyconfig>
+  <vendor>Vanta</vendor>
+  <action id="org.vanta.explorer.admin">
+    <description>Act as administrator in Vanta Explorer</description>
+    <message>Vanta Explorer wants to act as administrator</message>
+    <icon_name>vantaexplorer</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/vantaexplorer</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--admin-helper</annotate>
+  </action>
+</policyconfig>

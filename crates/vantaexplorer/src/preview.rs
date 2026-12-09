@@ -78,6 +78,9 @@ pub struct Preview {
     requested: Option<(PathBuf, u32)>,
     /// "Dark pages" switched off in the pane: documents as they print.
     pub show_original: std::cell::Cell<bool>,
+    /// An HDR picture or video shown as an SDR screen would show it, tone mapped, to compare
+    /// (`H` in the preview). Kept from file to file until it is switched back.
+    pub show_sdr: std::cell::Cell<bool>,
     /// The rendered document page as it came, to make dark or light again without a decode.
     raster_src: Option<egui::ColorImage>,
     /// The raster shown is a page (a PDF's), which `darkPages` may turn dark. A drawing (an
@@ -143,6 +146,7 @@ impl Preview {
             is_hdr: false,
             requested: None,
             show_original: std::cell::Cell::new(false),
+            show_sdr: std::cell::Cell::new(false),
             raster_src: None,
             raster_page: false,
             raster_dark: false,
@@ -285,7 +289,7 @@ impl Preview {
     }
 }
 
-/// Fit `(iw, ih)` inside `rect` preserving aspect ratio, centred.
+/// Fit `(iw, ih)` inside `rect` preserving aspect ratio, centered.
 pub fn fit(rect: egui::Rect, iw: u32, ih: u32) -> egui::Rect {
     if iw == 0 || ih == 0 {
         return rect;

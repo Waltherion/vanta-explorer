@@ -33,10 +33,11 @@ fn main() {
     }
 }
 
-/// Which commit this is and when it was built, for the F1 window. Without git (a source
-/// tarball), "unknown". Built again when the checked-out commit changes.
+/// Which commit this is and when it was built, for the F1 window. Without git of its own (a
+/// release tarball), empty, and the version number alone says which build it is. Built again
+/// when the checked-out commit changes.
 fn version_info() {
-    let git = |args: &[&str]| {
+    let run = |args: &[&str]| {
         Command::new("git")
             .args(args)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -46,7 +47,15 @@ fn version_info() {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty())
     };
-    let commit = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    // Only a repository the workspace is the top of counts. makepkg run in a clone unpacks the
+    // release tarball under packaging/src/, inside the clone, and git would answer with the
+    // clone's commit, which need not be the one the tarball was made from.
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().ok();
+    let own = run(&["rev-parse", "--show-toplevel"])
+        .and_then(|top| std::path::Path::new(&top).canonicalize().ok())
+        .is_some_and(|top| Some(top) == workspace);
+    let git = |args: &[&str]| if own { run(args) } else { None };
+    let commit = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default();
     let commit_time = git(&["log", "-1", "--format=%ct"]).unwrap_or_else(|| "0".into());
     let built = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

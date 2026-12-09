@@ -13,6 +13,7 @@ license=(GPL-3.0-or-later LGPL-3.0-or-later)
 options=(!debug)
 depends=(
   vulkan-icd-loader
+  vulkan-driver
   libxkbcommon
   fontconfig
   hicolor-icon-theme
@@ -36,6 +37,7 @@ optdepends=(
   'udisks2: mounting and unmounting drives from the sidebar'
   'ttf-nerd-fonts-symbols: the icons in the toolbar and sidebar, when the font in use has none'
   'xdg-desktop-portal: be the file chooser other programs get (see docs/install.md)'
+  'polkit: tabs acting as administrator (Ctrl+Alt+T)'
 )
 provides=(vantaexplorer)
 conflicts=(vantaexplorer)
@@ -74,6 +76,9 @@ package() {
     "$pkgdir/usr/share/applications/vantaexplorer.desktop"
   install -Dm644 crates/vantaexplorer/assets/vantaexplorer.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/vantaexplorer.svg"
+  # Names Vanta Explorer in the password dialog of a tab acting as administrator.
+  install -Dm644 packaging/org.vanta.explorer.policy \
+    "$pkgdir/usr/share/polkit-1/actions/org.vanta.explorer.policy"
 
   # The file chooser: the program that answers the portal, the entry that tells the portal it
   # exists, and the one that lets D-Bus start it. It is only used once chosen in portals.conf.

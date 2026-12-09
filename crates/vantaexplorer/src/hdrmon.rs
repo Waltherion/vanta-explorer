@@ -1,4 +1,4 @@
-//! Per-output colour state, polled from Hyprland (`hyprctl monitors -j`, asked over its socket).
+//! Per-output color state, polled from Hyprland (`hyprctl monitors -j`, asked over its socket).
 //!
 //! Beyond the HDR on/off flag this also reads the numbers Hyprland applies to *untagged* SDR
 //! content in HDR mode. Vanta Explorer's surface is tagged scRGB and therefore bypasses them, so to sit
@@ -6,7 +6,7 @@
 //!
 //!   sdrMaxLuminance = 80   -> SDR white references 80 nits (the scRGB 1.0 point)
 //!   sdrBrightness   = 5    -> e.g. untagged SDR white is lifted to 5 x 80 = 400 nits
-//!   sdrSaturation   = 1.2  -> e.g. untagged SDR colour is saturated by 1.2
+//!   sdrSaturation   = 1.2  -> e.g. untagged SDR color is saturated by 1.2
 //!
 //! So the chrome's scRGB multiplier is simply sdrBrightness * sdrMaxLuminance / 80.
 //!

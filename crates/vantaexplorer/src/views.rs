@@ -1,5 +1,5 @@
-//! The view of each folder: list or grid and how large, remembered per folder rather than per
-//! pane (`viewPer` in the settings). A folder without its own view takes the nearest parent's
+//! The view of each folder: list, tree or grid and how large, remembered per folder rather than
+//! per pane (`viewPer` in the settings). A folder without its own view takes the nearest parent's
 //! that is marked for its subfolders, else the default, else a list.
 //!
 //! State, not configuration: `~/.local/state/vantaexplorer/views.json`, next to the session.
@@ -17,18 +17,48 @@ use crate::panes::{Pane, MAX_ZOOM, MIN_ZOOM};
 /// A change is written this long after the last one: Ctrl+scroll changes the zoom every frame.
 const SAVE_AFTER: Duration = Duration::from_secs(1);
 
+/// How a folder is shown: the size of its icons, which makes it a list below
+/// `panes::GRID_THRESHOLD` and a grid from there, and whether the list is a tree (Ctrl+3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub zoom: f32,
+    pub tree: bool,
+}
+
+impl Look {
+    pub fn list(zoom: f32) -> Self {
+        Look { zoom, tree: false }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FolderView {
     pub zoom: f32,
+    /// The list is a tree. Written only when it is, so a file from before the tree reads the same.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tree: bool,
     /// Subfolders without a view of their own take this one.
     #[serde(default)]
     pub subfolders: bool,
+}
+
+impl FolderView {
+    pub fn look(&self) -> Look {
+        Look { zoom: self.zoom, tree: self.tree }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct File {
     #[serde(default)]
     default: Option<f32>,
+    /// The default is a tree.
+    #[serde(default, skip_serializing_if = "is_false")]
+    default_tree: bool,
     #[serde(default)]
     folders: BTreeMap<PathBuf, FolderView>,
 }
@@ -39,8 +69,8 @@ pub struct Views {
     path: Option<PathBuf>,
     /// The chooser reads the views and never writes them.
     writable: bool,
-    /// The zoom of a folder nothing says anything about.
-    fallback: f32,
+    /// How a folder nothing says anything about is shown.
+    fallback: Look,
     /// Folders changed here and not yet written; `None` in the set is the default.
     touched: BTreeSet<Option<PathBuf>>,
     changed_at: Option<Instant>,
@@ -66,9 +96,9 @@ fn read(path: &Path) -> Option<File> {
 }
 
 impl Views {
-    /// The views on disk. `seed`: folders and zooms to start from when there is no file yet (the
+    /// The views on disk. `seed`: folders and views to start from when there is no file yet (the
     /// session's panes, so an update changes nothing anyone sees).
-    pub fn load(writable: bool, fallback: f32, seed: &[(PathBuf, f32)]) -> Self {
+    pub fn load(writable: bool, fallback: Look, seed: &[(PathBuf, Look)]) -> Self {
         let path = file_path();
         let mut v = Views::new(path.clone(), writable, fallback);
         match path.as_deref().and_then(|p| read(p).map(|f| (f, modified(p)))) {
@@ -78,8 +108,8 @@ impl Views {
                 v.prune();
             }
             None if writable && path.as_deref().is_some_and(|p| !p.exists()) => {
-                for (folder, zoom) in seed {
-                    v.set(folder, *zoom);
+                for (folder, look) in seed {
+                    v.set(folder, *look);
                 }
                 v.save();
             }
@@ -88,7 +118,7 @@ impl Views {
         v
     }
 
-    fn new(path: Option<PathBuf>, writable: bool, fallback: f32) -> Self {
+    fn new(path: Option<PathBuf>, writable: bool, fallback: Look) -> Self {
         Views {
             file: File::default(),
             path,
@@ -104,7 +134,7 @@ impl Views {
 
     #[cfg(test)]
     fn in_memory(fallback: f32) -> Self {
-        Views::new(None, true, fallback)
+        Views::new(None, true, Look::list(fallback))
     }
 
     /// Forgets folders that are gone: those whose parent is there without them. A folder on a
@@ -115,15 +145,19 @@ impl Views {
 
     /// The view a folder is shown in, if anything says: its own, the nearest parent's that is
     /// for its subfolders too, or the default.
-    pub fn lookup(&self, folder: &Path) -> Option<f32> {
+    pub fn lookup(&self, folder: &Path) -> Option<Look> {
         if let Some(v) = self.file.folders.get(folder) {
-            return Some(v.zoom);
+            return Some(v.look());
         }
-        folder.ancestors().skip(1).find_map(|a| self.file.folders.get(a).filter(|v| v.subfolders).map(|v| v.zoom)).or(self.file.default)
+        folder
+            .ancestors()
+            .skip(1)
+            .find_map(|a| self.file.folders.get(a).filter(|v| v.subfolders).map(FolderView::look))
+            .or(self.file.default.map(|zoom| Look { zoom, tree: self.file.default_tree }))
     }
 
     /// The view a folder is shown in.
-    pub fn effective(&self, folder: &Path) -> f32 {
+    pub fn effective(&self, folder: &Path) -> Look {
         self.lookup(folder).unwrap_or(self.fallback)
     }
 
@@ -137,13 +171,13 @@ impl Views {
     }
 
     /// The folder's own view, keeping whether it is for its subfolders too.
-    pub fn set(&mut self, folder: &Path, zoom: f32) {
+    pub fn set(&mut self, folder: &Path, look: Look) {
         if !self.writable || folder.to_str().is_none() {
             return;
         }
-        let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let zoom = look.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let subfolders = self.own(folder).is_some_and(|v| v.subfolders);
-        self.file.folders.insert(folder.to_path_buf(), FolderView { zoom, subfolders });
+        self.file.folders.insert(folder.to_path_buf(), FolderView { zoom, tree: look.tree, subfolders });
         self.touch(Some(folder.to_path_buf()));
         // Other open panes on this folder or inheriting subfolders pick up the change.
         self.generation += 1;
@@ -154,18 +188,19 @@ impl Views {
         if !self.writable || folder.to_str().is_none() {
             return;
         }
-        let zoom = self.effective(folder);
-        self.file.folders.insert(folder.to_path_buf(), FolderView { zoom, subfolders: on });
+        let look = self.effective(folder);
+        self.file.folders.insert(folder.to_path_buf(), FolderView { zoom: look.zoom, tree: look.tree, subfolders: on });
         self.touch(Some(folder.to_path_buf()));
         self.generation += 1;
     }
 
     /// The view of every folder nothing else says anything about.
-    pub fn set_default(&mut self, zoom: f32) {
+    pub fn set_default(&mut self, look: Look) {
         if !self.writable {
             return;
         }
-        self.file.default = Some(zoom.clamp(MIN_ZOOM, MAX_ZOOM));
+        self.file.default = Some(look.zoom.clamp(MIN_ZOOM, MAX_ZOOM));
+        self.file.default_tree = look.tree;
         self.touch(None);
         self.generation += 1;
     }
@@ -178,24 +213,26 @@ impl Views {
     }
 
     /// Runs once a frame for every pane, before and after the panes are drawn. A folder the pane
-    /// has not shown yet gets its view; a zoom changed in a folder it has (Ctrl+scroll, the keys,
+    /// has not shown yet gets its view; a view changed in a folder it has (Ctrl+scroll, the keys,
     /// the status bar) becomes that folder's own. `record` false: views are applied only.
     pub fn sync(&mut self, pane: &mut Pane, record: bool) {
         let folder = pane.tab_ref().path();
+        let look = pane.look();
         match &pane.view_for {
-            Some((p, zoom, g)) if p == folder && *g == self.generation => {
-                if pane.zoom != *zoom {
+            Some((p, was, g)) if p == folder && *g == self.generation => {
+                if look != *was {
                     if record {
-                        self.set(folder, pane.zoom);
+                        self.set(folder, look);
                     }
                     let folder = folder.to_path_buf();
-                    pane.view_for = Some((folder, pane.zoom, self.generation));
+                    pane.view_for = Some((folder, look, self.generation));
                 }
             }
             _ => {
                 let folder = folder.to_path_buf();
-                pane.zoom = self.effective(&folder);
-                pane.view_for = Some((folder, pane.zoom, self.generation));
+                let look = self.effective(&folder);
+                pane.set_look(look);
+                pane.view_for = Some((folder, look, self.generation));
             }
         }
     }
@@ -264,7 +301,7 @@ impl Views {
 impl Default for Views {
     /// Views kept nowhere, written nowhere.
     fn default() -> Self {
-        Views::new(None, false, crate::panes::DEFAULT_ZOOM)
+        Views::new(None, false, Look::list(crate::panes::DEFAULT_ZOOM))
     }
 }
 
@@ -284,27 +321,27 @@ mod tests {
         let mut v = Views::in_memory(DEFAULT_ZOOM);
         let pics = Path::new("/home/u/Pictures");
         let trip = Path::new("/home/u/Pictures/2026/Rome");
-        assert_eq!(v.effective(trip), DEFAULT_ZOOM, "nothing said: a list");
-        v.set(pics, 128.0);
-        assert_eq!(v.effective(pics), 128.0);
-        assert_eq!(v.effective(trip), DEFAULT_ZOOM, "a parent's own view is its own");
+        assert_eq!(v.effective(trip).zoom, DEFAULT_ZOOM, "nothing said: a list");
+        v.set(pics, Look::list(128.0));
+        assert_eq!(v.effective(pics).zoom, 128.0);
+        assert_eq!(v.effective(trip).zoom, DEFAULT_ZOOM, "a parent's own view is its own");
         v.set_subfolders(pics, true);
-        assert_eq!(v.effective(trip), 128.0, "unless it is for its subfolders too");
-        v.set(trip, 20.0);
-        assert_eq!(v.effective(trip), 20.0, "and a folder's own beats it");
-        v.set(pics, 140.0);
+        assert_eq!(v.effective(trip).zoom, 128.0, "unless it is for its subfolders too");
+        v.set(trip, Look::list(20.0));
+        assert_eq!(v.effective(trip).zoom, 20.0, "and a folder's own beats it");
+        v.set(pics, Look::list(140.0));
         assert!(v.own(pics).unwrap().subfolders, "changing the zoom keeps the mark");
-        v.set_default(96.0);
-        assert_eq!(v.effective(Path::new("/srv")), 96.0);
+        v.set_default(Look::list(96.0));
+        assert_eq!(v.effective(Path::new("/srv")).zoom, 96.0);
         v.forget(trip);
-        assert_eq!(v.effective(trip), 140.0);
+        assert_eq!(v.effective(trip).zoom, 140.0);
     }
 
     #[test]
     fn applying_a_view_is_not_taken_for_a_change() {
         let mut v = Views::in_memory(DEFAULT_ZOOM);
         let mut pane = Pane::new(PathBuf::from("/a"));
-        v.set(Path::new("/b"), 128.0);
+        v.set(Path::new("/b"), Look::list(128.0));
         v.touched.clear();
         v.sync(&mut pane, true);
         assert_eq!(pane.zoom, DEFAULT_ZOOM);
@@ -316,7 +353,7 @@ mod tests {
         v.sync(&mut pane, true);
         assert_eq!(v.own(Path::new("/b")).unwrap().zoom, 64.0, "a changed zoom is the folder's own");
         pane.zoom = 80.0;
-        let mut read_only = Views::new(None, false, DEFAULT_ZOOM);
+        let mut read_only = Views::new(None, false, Look::list(DEFAULT_ZOOM));
         read_only.sync(&mut pane, true);
         assert!(read_only.touched.is_empty(), "the chooser writes nothing");
     }
@@ -326,9 +363,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vx-views-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("here")).unwrap();
         let mut v = Views::in_memory(DEFAULT_ZOOM);
-        v.set(&dir.join("here"), 100.0);
-        v.set(&dir.join("deleted"), 100.0);
-        v.set(Path::new("/run/media/nobody-vx/USB/Photos"), 100.0);
+        v.set(&dir.join("here"), Look::list(100.0));
+        v.set(&dir.join("deleted"), Look::list(100.0));
+        v.set(Path::new("/run/media/nobody-vx/USB/Photos"), Look::list(100.0));
         v.prune();
         assert!(v.own(&dir.join("here")).is_some());
         assert!(v.own(&dir.join("deleted")).is_none());
@@ -341,11 +378,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vx-views-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("views.json");
-        let mut a = Views::new(Some(path.clone()), true, DEFAULT_ZOOM);
-        let mut b = Views::new(Some(path.clone()), true, DEFAULT_ZOOM);
-        a.set(Path::new("/a"), 100.0);
+        let mut a = Views::new(Some(path.clone()), true, Look::list(DEFAULT_ZOOM));
+        let mut b = Views::new(Some(path.clone()), true, Look::list(DEFAULT_ZOOM));
+        a.set(Path::new("/a"), Look::list(100.0));
         a.save();
-        b.set(Path::new("/b"), 50.0);
+        b.set(Path::new("/b"), Look::list(50.0));
         b.save();
         let file = read(&path).unwrap();
         assert_eq!(file.folders.len(), 2);
@@ -362,11 +399,11 @@ mod tests {
         let parent = Path::new("/home/u/Docs");
         let child = Path::new("/home/u/Docs/Sub");
         let own_child = Path::new("/home/u/Docs/Own");
-        v.set(own_child, 20.0);
-        v.set(parent, 96.0);
+        v.set(own_child, Look::list(20.0));
+        v.set(parent, Look::list(96.0));
         v.set_subfolders(parent, true);
-        assert_eq!(v.effective(child), 96.0);
-        assert_eq!(v.effective(own_child), 20.0, "a subfolder's own view is kept");
+        assert_eq!(v.effective(child).zoom, 96.0);
+        assert_eq!(v.effective(own_child).zoom, 20.0, "a subfolder's own view is kept");
 
         // Another open pane showing an inheriting subfolder follows when the parent's zoom changes.
         let mut pane_parent = Pane::new(parent.to_path_buf());
@@ -378,5 +415,27 @@ mod tests {
         v.sync(&mut pane_parent, true);
         v.sync(&mut pane_child, true);
         assert_eq!(pane_child.zoom, 128.0);
+    }
+
+    #[test]
+    fn the_tree_is_a_folders_own_as_the_list_and_grid_are() {
+        let mut v = Views::in_memory(DEFAULT_ZOOM);
+        let mut pane = Pane::new(PathBuf::from("/a"));
+        v.sync(&mut pane, true);
+        assert!(!pane.tree);
+        pane.tree = true;
+        v.sync(&mut pane, true);
+        assert_eq!(v.own(Path::new("/a")).map(|f| f.look()), Some(Look { zoom: DEFAULT_ZOOM, tree: true }), "Ctrl+3 is recorded for the folder");
+        pane.tab().navigate(PathBuf::from("/b"));
+        v.sync(&mut pane, true);
+        assert!(!pane.tree, "another folder has its own view");
+        pane.tab().back();
+        v.sync(&mut pane, true);
+        assert!(pane.tree, "and back in the first it is a tree again");
+        // A file from before the tree reads as lists, and a list is written as it was.
+        let old: File = serde_json::from_str(r#"{"default": 20.0, "folders": {"/x": {"zoom": 16.0}}}"#).unwrap();
+        assert!(!old.default_tree && !old.folders[Path::new("/x")].tree);
+        let written = serde_json::to_string(&old).unwrap();
+        assert!(!written.contains("tree"), "{written}");
     }
 }

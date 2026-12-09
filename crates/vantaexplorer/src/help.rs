@@ -17,13 +17,16 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Enter", "Open the marked folder in a new tab"),
             ("Alt+Up", "Parent folder"),
             ("Right, Left (list)", "Into the marked folder, out to the parent"),
+            ("Right, Left (tree)", "Open the marked folder or go into it; close it or go to the folder it is in"),
+            ("*, Shift+click a triangle (tree)", "Open every level under the folder"),
             ("Backspace, Alt+Left", "Back"),
             ("Alt+Right", "Forward"),
             ("Alt+Home", "Home folder"),
             ("Ctrl+L", "Type a path (~ and $VAR expand)"),
             ("F5", "Reload"),
             ("Typing", "Filter this folder by name"),
-            ("Ctrl+F", "Search the subfolders too"),
+            ("Ctrl+F", "Search the subfolders too: by name, or Contents for the text inside files"),
+            ("ext:pdf size:>10m mod:<7d", "In the filter or search: only that type, size or age (also <, >; k m g; h d w mo y)"),
             ("Escape", "Clear the filter"),
         ],
     ),
@@ -31,6 +34,7 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
         "Files",
         &[
             ("Ctrl+C, Ctrl+X, Ctrl+V", "Copy, cut, paste (also between windows)"),
+            ("Ctrl+Shift+V", "Paste as links to the copied files"),
             ("Ctrl+Alt+C", "Copy the path as text"),
             ("Ctrl+A", "Select all"),
             ("Ctrl+arrows, Ctrl+Home/End", "Move the cursor without changing the selection"),
@@ -44,7 +48,8 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("Alt+Enter", "Properties (of the folder, when nothing is marked)"),
             ("F10, Menu key", "The right-click menu (of the folder, when nothing is marked)"),
             ("Ctrl+E", "Edit a text file in the preview; Ctrl+S saves, Escape stops"),
-            ("Drag", "Move; with Ctrl: copy; with the right button: ask"),
+            ("Drag", "Move; with Ctrl: copy; with the right button: ask (copy, move or link)"),
+            ("Click an arrow in the path", "The folders in the one before it"),
         ],
     ),
     (
@@ -52,7 +57,8 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Space", "Show or hide the preview"),
             ("Ctrl+H", "Show hidden files"),
-            ("Ctrl+1, Ctrl+2, Ctrl+3", "List, grid, disk map"),
+            ("H", "In the preview: an HDR picture or video as HDR or as SDR (tone mapped), to compare"),
+            ("Ctrl+1, Ctrl+2, Ctrl+3, Ctrl+4", "List, grid, tree, disk map"),
             ("Ctrl+Plus, Ctrl+Minus, Ctrl+scroll", "Bigger, smaller"),
             ("Ctrl+0", "Default size"),
             ("F9", "Show or hide the sidebar"),
@@ -63,6 +69,7 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Ctrl+T, Ctrl+W", "New tab, close tab"),
             ("Ctrl+Shift+T", "Reopen the last closed tab"),
+            ("Ctrl+Alt+T", "New tab acting as administrator (asks for the password)"),
             ("Ctrl+Page Down, Ctrl+Page Up", "Next, previous tab"),
             ("Ctrl+Shift+Page Up, Ctrl+Shift+Page Down", "Move the tab left, right"),
             ("Ctrl+Tab, Ctrl+Shift+Tab", "Next, previous pane"),
@@ -77,8 +84,11 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
         "Other",
         &[
             ("Ctrl+Shift+P", "Command palette: every command by name; /, ~ or $ first: go to a folder (Tab fills it in)"),
+            ("In the palette", "Select matching (*.jpg), Select the same type, Invert selection, New file from a template, Mount drive"),
+            ("Click a dimmed drive", "Mount it and open it (an encrypted one asks for its passphrase); right-click a drive to unmount, safely remove or hide it"),
             ("Dialogs", "Left, Right or Tab choose a button, Enter picks, Escape cancels"),
             ("F4", "Terminal in this folder"),
+            ("Ctrl+,", "Settings"),
             ("F1", "This window"),
         ],
     ),
@@ -114,11 +124,15 @@ pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, date_format: &st
         // from the palette on a light one (`vanta_ui::theme::visuals`).
         let text = ui.visuals().strong_text_color();
         ui.heading(egui::RichText::new("Vanta Explorer").color(theme.accent_text));
-        let mut version = format!("{} (commit {COMMIT}", env!("CARGO_PKG_VERSION"));
-        if let Some(t) = when(COMMIT_TIME, date_format) {
-            version.push_str(&format!(", from {t}"));
+        // A release is built from a tarball without git, and there the version is all there is.
+        let mut version = env!("CARGO_PKG_VERSION").to_string();
+        if !COMMIT.is_empty() {
+            version.push_str(&format!(" (commit {COMMIT}"));
+            if let Some(t) = when(COMMIT_TIME, date_format) {
+                version.push_str(&format!(", from {t}"));
+            }
+            version.push(')');
         }
-        version.push(')');
         ui.label(egui::RichText::new(version).color(text.gamma_multiply(0.7)));
         if let Some(t) = when(BUILT, date_format) {
             ui.label(egui::RichText::new(format!("Built and installed {t}")).color(text.gamma_multiply(0.7)));

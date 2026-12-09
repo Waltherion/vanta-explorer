@@ -145,14 +145,14 @@ pub fn thumbnail(path: &Path, max_px: u32) -> Result<DocContent, String> {
     }
 }
 
-/// SVG rasterised with resvg, on a checkerboard.
+/// SVG rasterized with resvg, on a checkerboard.
 ///
 /// Vectors have no background of their own, and artwork comes both dark-on-transparent and
-/// light-on-transparent, against any flat colour one of those is invisible. A checkerboard
+/// light-on-transparent, against any flat color one of those is invisible. A checkerboard
 /// shows both, and shows honestly where the file is actually transparent. (PDFs get white
 /// instead, because a page really is white.)
 ///
-/// Unlike the icon rasteriser this keeps the real aspect ratio, and it scales UP to fill the
+/// Unlike the icon rasterizer this keeps the real aspect ratio, and it scales UP to fill the
 /// preview: that is the entire point of a vector.
 fn render_svg(path: &Path, max_px: u32) -> Result<egui::ColorImage, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
