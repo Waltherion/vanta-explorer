@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use crate::glyph::Glyph;
 use crate::settings::Settings;
 
 const OPEN: &str = "settings-open";
@@ -422,13 +423,14 @@ fn icons(ui: &mut egui::Ui, st: &mut State) {
             ui.horizontal(|ui| {
                 ui.label(name);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                    // Every row has all three, grayed where they cannot act, so they line up.
+                    if mark(ui, Glyph::Cross, true, "Remove") {
                         action = Some((i, 0));
                     }
-                    if i + 1 < list.len() && ui.small_button("↓").clicked() {
+                    if mark(ui, Glyph::ChevronDown, i + 1 < list.len(), "Move down") {
                         action = Some((i, 1));
                     }
-                    if i > 0 && ui.small_button("↑").clicked() {
+                    if mark(ui, Glyph::Up, i > 0, "Move up") {
                         action = Some((i, -1));
                     }
                 });
@@ -490,6 +492,7 @@ fn actions(ui: &mut egui::Ui, st: &mut State) {
     let mut changed = false;
     let mut typed = false;
     let mut action: Option<(usize, i32)> = None;
+    let n = list.len();
     for (i, a) in list.iter_mut().enumerate() {
         ui.add_space(8.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -502,13 +505,13 @@ fn actions(ui: &mut egui::Ui, st: &mut State) {
                         a["name"] = json!(name);
                         typed = true;
                     }
-                    if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                    if mark(ui, Glyph::Cross, true, "Remove") {
                         action = Some((i, 0));
                     }
-                    if ui.small_button("↓").clicked() {
+                    if mark(ui, Glyph::ChevronDown, i + 1 < n, "Move down") {
                         action = Some((i, 1));
                     }
-                    if ui.small_button("↑").clicked() {
+                    if mark(ui, Glyph::Up, i > 0, "Move up") {
                         action = Some((i, -1));
                     }
                 });
@@ -570,6 +573,12 @@ fn actions(ui: &mut egui::Ui, st: &mut State) {
         st.draft.insert("actions".into(), Value::Array(list));
         st.last_edit = if typed { Instant::now() } else { Instant::now() - SETTLE };
     }
+}
+
+/// A small drawn mark as a button: the font may not have ✕ or the arrows.
+fn mark(ui: &mut egui::Ui, glyph: Glyph, enabled: bool, tip: &str) -> bool {
+    let text = ui.visuals().strong_text_color();
+    crate::glyph::button(ui, glyph, enabled, tip, text.gamma_multiply(0.7), text)
 }
 
 /// The keys set now (`keys`), by command or action.
@@ -708,7 +717,7 @@ fn keys(ui: &mut egui::Ui, st: &mut State) {
                     if ui.add(egui::Button::new(egui::RichText::new(shown).monospace()).selected(waiting)).on_hover_text("Click, then press the new key").clicked() {
                         start = Some((label.clone(), Some(i)));
                     }
-                    if ui.small_button("✕").on_hover_text("Take this key away").clicked() {
+                    if mark(ui, Glyph::Cross, true, "Take this key away") {
                         let mut rest = keys.clone();
                         rest.remove(i);
                         change = Some((label.clone(), rest));
