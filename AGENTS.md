@@ -47,7 +47,7 @@ grep -c '{{' ~/.local/state/omarchy/current/theme/vanta-colors.jsonc   # 0: noth
 xdg-mime query default inode/directory                       # vantaexplorer.desktop
 hyprctl configerrors                                         # no errors
 grep -s '^ *"iconThemes"' ~/.config/vanta/explorer.local.jsonc  # nothing, unless asked for
-ls /usr/share/icons/vantaexplorer/index.theme               # Explorer's own icons are there
+ls /usr/share/icons/vanta-breeze/index.theme               # Explorer's own icons are there
 ```
 
 Then ask the person to press `Super + Shift + F` and to switch Omarchy theme once with the

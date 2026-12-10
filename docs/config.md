@@ -708,8 +708,9 @@ panel is open, and what it fetched is kept in `~/.cache/vantabar/` for the next 
 
   // Icon themes to look in, best first. Empty: Explorer's own icons, Vanta Round (outline
   // folders, file types and drives, the folders in the accent or color.folder), then the
-  // desktop's theme for anything they lack. "vanta-sharp" comes with it too, and a theme such
-  // as "breeze-dark" gives its own full folders.
+  // desktop's theme for anything they lack. "vanta-sharp" comes with it too, and "vanta-breeze"
+  // (Breeze's full folders in the accent, with Breeze's file types and drives) or a theme such
+  // as "breeze-dark" gives full folders.
   // "desktop" stands for the desktop's own theme (GTK, KDE or GNOME setting), followed when it
   // changes: ["desktop"] uses the desktop's icons only. Name a theme yourself and the last one
   // should stay "hicolor", which every desktop ships. A theme that is repainted in place (some

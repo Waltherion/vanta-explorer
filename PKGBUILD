@@ -94,7 +94,7 @@ package() {
 
   # Its own icons: the folders, file types and drives of KDE's Breeze (LGPL-3.0-or-later, see
   # the README there), as an icon theme of their own. -d keeps the links between them.
-  cp -dr --no-preserve=ownership crates/vantaexplorer/assets/icon-theme/vantaexplorer \
+  cp -dr --no-preserve=ownership crates/vantaexplorer/assets/icon-theme/vanta-breeze \
     "$pkgdir/usr/share/icons/"
   # The Vanta icons, Explorer's own drawing: Vanta Round (the default) and Vanta Sharp, with
   # folders, file types and drives. What they do not draw comes from the theme above.

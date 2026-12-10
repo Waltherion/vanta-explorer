@@ -1,7 +1,7 @@
 [Icon Theme]
 Name=Vanta Round
 Comment=Outline icons for Vanta Explorer with rounded corners
-Inherits=vantaexplorer,hicolor
+Inherits=vanta-breeze,hicolor
 Directories=places/scalable,mimetypes/scalable,devices/scalable
 
 [places/scalable]

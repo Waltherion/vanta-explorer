@@ -1126,11 +1126,9 @@ fn draw_row(
     } else {
         egui::Rect::from_min_size(egui::pos2(rect.min.x + row.indent, rect.min.y + 3.0), egui::vec2(icon_sz, icon_sz))
     };
-    // Walk the fallback chain so a future custom drive-harddisk-nvme.svg wins automatically.
-    let tex = row
-        .icons
-        .iter()
-        .find_map(|n| icons.get(ui.ctx(), n, icon_sz, ppp, theme.icon_tint));
+    // The fallback chain, from the first theme that has any of it: a drive-harddisk-nvme.svg in
+    // a theme lights up by itself, and one further down never wins over the first theme's.
+    let tex = icons.get_first(ui.ctx(), &row.icons, icon_sz, ppp, theme.icon_tint);
     if let Some(tex) = tex {
         ui.painter().image(
             tex,

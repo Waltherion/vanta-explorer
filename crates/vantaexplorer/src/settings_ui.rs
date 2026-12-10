@@ -415,7 +415,7 @@ fn columns(ui: &mut egui::Ui, st: &mut State) {
 }
 
 fn icons(ui: &mut egui::Ui, st: &mut State) {
-    row(ui, st, "iconThemes", "Icon themes", "Looked in, the first first. None: Vanta Round, Explorer's own outline icons, then the desktop's icons. vanta-sharp is the same icons with sharp corners. \"desktop\" follows the desktop's theme. A theme such as breeze-dark gives its own full folders.", |ui, st| {
+    row(ui, st, "iconThemes", "Icon themes", "Looked in, the first first. None: Vanta Round, Explorer's own outline icons, then the desktop's icons. vanta-sharp is the same icons with sharp corners. \"desktop\" follows the desktop's theme. vanta-breeze is Breeze's full folders in the accent, a theme such as breeze-dark its own.", |ui, st| {
         let mut list: Vec<String> = st.draft.get("iconThemes").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
         let mut changed = false;
         let mut action: Option<(usize, i32)> = None;

@@ -57,6 +57,7 @@ Explorer section, and `colors.jsonc` for colors and font). Changes are picked up
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
-The icons in `crates/vantaexplorer/assets/icon-theme` are from KDE's
+The icons in `crates/vantaexplorer/assets/icon-theme/vanta-breeze` are from KDE's
 [Breeze](https://invent.kde.org/frameworks/breeze-icons) and keep its license,
-LGPL-3.0-or-later (see the README and COPYING there).
+LGPL-3.0-or-later (see the README and COPYING there). Vanta Round and Vanta Sharp beside it are
+Vanta's own.

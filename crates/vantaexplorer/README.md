@@ -344,10 +344,9 @@ documents, text and code as a sheet with a symbol on it, and pictures, video, mu
 archives, disc images, programs and the like as a shape of their own (a frame, a film strip,
 notes, a box, a disc), so they tell apart at list size. One they have no icon of its own for
 gets their generic one (a .docx their document, a .zip their archive), so a folder never mixes
-styles. What they do not draw
-comes from KDE's Breeze, which comes with Explorer too.
-`"iconThemes": ["breeze-dark"]` gives Breeze's full folders, and `["desktop"]` the desktop's
-icon theme.
+styles. What they do not draw comes from **Vanta Breeze** (`vanta-breeze`), KDE's Breeze
+as Explorer ships it, which is a choice of its own too: Breeze's full folders in the accent, with
+Breeze's file types and drives. `["desktop"]` gives the desktop's icon theme.
 Appearance lives in its own file so a theme switcher can overwrite it wholesale; your
 sidebar and settings are kept apart and survive.
 
