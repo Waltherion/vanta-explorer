@@ -79,6 +79,10 @@ pub struct Tab {
     /// rather than renaming at once, so a double-click can cancel it and open instead:
     /// egui fires `clicked()` on a double-click's first press too.
     pub rename_armed: Option<(String, std::time::Instant)>,
+    /// The last press in this pane came while it already had the keys: it was the active pane
+    /// in a focused window. Only such a click on the selected name starts a rename; the one
+    /// that makes the pane or the window active never does.
+    pub press_settled: bool,
     /// A file to select and scroll to once the listing arrives, by NAME, because the
     /// visible index it will land on does not exist until the directory has streamed in.
     /// Set when Vanta Explorer is launched pointing at a file; cleared by the view that consumes it.
@@ -154,6 +158,7 @@ impl Tab {
             kind: None,
             renaming: None,
             rename_armed: None,
+            press_settled: false,
             scroll_to: None,
             pending_reveal: None,
             mark_first: false,

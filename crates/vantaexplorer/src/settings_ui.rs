@@ -848,7 +848,7 @@ mod layout_tests {
         // Many frames: it grew a little with each.
         for _ in 0..40 {
             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| super::show(ui.ctx(), &theme, &settings));
+            ctx.run_ui(input, |ui| super::show(ui.ctx(), &theme, &settings)).drop_without_applying_deltas();
         }
         let rect = ctx.memory(|m| m.area_rect(egui::Id::new("settings"))).expect("the panel is shown");
         assert!(screen.contains_rect(rect), "{rect:?} is not inside the window");

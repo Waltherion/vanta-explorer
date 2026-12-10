@@ -1336,7 +1336,12 @@ impl App {
 
         let egui_ctx = egui::Context::default();
         // Ctrl+plus/minus/0 zoom the icons (browser.rs), not the whole interface.
-        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        egui_ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            // Half a second, as in Windows: egui's 0.3 s read a slower double-click as two
+            // clicks, and the second one renamed the file instead of opening it.
+            o.input_options.max_double_click_delay = browser::DOUBLE_CLICK.as_secs_f64();
+        });
         let egui_winit = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -1987,6 +1992,9 @@ fn app_ui(
     chooser: &mut Option<chooser::State>,
 ) {
     root.ctx().data_mut(|d| d.insert_temp(egui::Id::new(browser::ANIMATIONS), settings.animations));
+    // Read before this frame's clicks move the keys: a press outside the sidebar, the preview or
+    // a text field takes them away below, and that click only brings the keys to the list.
+    let keys_elsewhere = sidebar.focused || app_ops.preview_focused || root.ctx().text_edit_focused();
     // Any modal up? Computed before anything reads the keyboard, so dialogs and panes cannot
     // both act on the same keystroke.
     help::handle_key(root.ctx());
@@ -2296,7 +2304,20 @@ fn app_ui(
     let editor_event = std::cell::Cell::new(None);
 
     let sidebar_targets = sidebar.targets();
+    // Whether the list already had the keys before this frame's input: the window focused last
+    // frame as well as now, and no dialog, menu, text field, sidebar or preview holding them. A
+    // click that brings the keys here (or closes a menu, or leaves a field) does only that and
+    // never renames.
+    let focused = root.input(|i| i.focused);
+    let focus_id = egui::Id::new("window-focused-last-frame");
+    let focused_before = root.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or(focus_id, focused), focused));
+    let keys_settled = focused
+        && focused_before
+        && !modal_open
+        && !egui::Popup::is_any_open(root.ctx())
+        && !keys_elsewhere;
     let view = browser::View {
+        keys_settled,
         theme,
         settings,
         preview,

@@ -613,6 +613,9 @@ fn subfolder_menu(sep: &egui::Response, dir: &std::path::Path, show_hidden: bool
 
 /// Read-only presentation context handed down the pane tree.
 pub struct View<'a> {
+    /// The window and the list had the keys before this frame's input (main.rs). A click that
+    /// only brings them here does not start a rename.
+    pub keys_settled: bool,
     /// Ctrl+Right from the rightmost pane put the keys in the preview (`preview_keys`).
     pub preview_focused: bool,
     pub theme: &'a Theme,
@@ -1286,6 +1289,12 @@ fn show_pane(
 ) -> Option<PaneAction> {
     let theme = view.theme;
     let mut action = None;
+
+    // Whether this press comes while the pane already has the keys. Read before the press
+    // makes it the active pane, which happens after the panes are drawn (show_panes).
+    if ui.input(|i| i.pointer.primary_pressed()) && ui.rect_contains_pointer(ui.max_rect()) {
+        pane.tab().press_settled = is_active && view.keys_settled;
+    }
 
     // Mouse back/forward buttons navigate the hovered pane's history, browser-style.
     if ui.rect_contains_pointer(ui.max_rect()) {
@@ -4981,6 +4990,7 @@ fn show_rows_view(
                         && !mods.ctrl
                         && !mods.shift
                         && tab.renaming.is_none()
+                        && tab.press_settled
                         && tab.selection.len() == 1
                         && tab.selection.contains(&entry_name)
                         && resp.interact_pointer_pos().is_some_and(|p| name_text_rect.expand(2.0).contains(p));
@@ -5163,6 +5173,9 @@ fn show_rows_view(
 /// this, four tiles in one cell are too small to tell apart.
 const FOLDER_PREVIEW_MIN_PX: f32 = 64.0;
 
+/// Two clicks within this are a double-click (egui's `max_double_click_delay`, set in main.rs).
+pub const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Turn an armed click into an inline rename once the double-click window has passed.
 ///
 /// Shared by both views: renaming by clicking the name of an already-selected item is not a
@@ -5170,9 +5183,9 @@ const FOLDER_PREVIEW_MIN_PX: f32 = 64.0;
 fn fire_armed_rename(ui: &egui::Ui, tab: &mut crate::panes::Tab) -> bool {
     let Some((name, armed_at)) = tab.rename_armed.clone() else { return false };
     let waited = armed_at.elapsed();
-    // The delay must exceed egui's double-click time (0.3s), or opening a file would rename
-    // it on the way.
-    const ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+    // A little longer than the double-click time, as in Windows and Finder: a second click
+    // within it opens the file (and cancels this), so only a click left alone renames.
+    const ARM_DELAY: std::time::Duration = DOUBLE_CLICK.saturating_add(std::time::Duration::from_millis(50));
     if waited < ARM_DELAY {
         // Nothing else will wake us in a quiet window, ask for the frame explicitly.
         ui.ctx().request_repaint_after(ARM_DELAY - waited);
@@ -5557,6 +5570,7 @@ fn show_grid(
                                 && !mods.ctrl
                                 && !mods.shift
                                 && tab.renaming.is_none()
+                                && tab.press_settled
                                 && tab.selection.len() == 1
                                 && tab.selection.contains(&entry_name)
                                 && resp
@@ -6207,14 +6221,16 @@ mod tests {
             if f >= 3 {
                 input.events.push(egui::Event::PointerMoved(egui::pos2(20.0, 9.0)));
             }
-            let _ = ctx.run_ui(input, |ui| {
+            // No GPU here takes the font atlas, so its update is let go on purpose.
+            ctx.run_ui(input, |ui| {
                 ui.horizontal(|ui| {
                     let a = super::selectable(ui, false, "Hidden");
                     let b = super::selectable(ui, true, "Preview");
                     let after = ui.label("after");
                     seen.push((a.rect, b.rect, after.rect.min));
                 });
-            });
+            })
+            .drop_without_applying_deltas();
         }
         assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
     }
