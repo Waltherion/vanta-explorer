@@ -339,9 +339,12 @@ and without losing your tabs. Explorer comes with icons of its own, drawn as out
 two styles: **Vanta Round** (the default) and **Vanta Sharp**, listed with the other icon
 themes in Settings under Icons. Folders and drives are painted in the theme's accent (or
 `color.folder`) as they are drawn, with a symbol on a folder in the text color, and the sidebar
-shows the same symbols without the folder. A file type is a sheet in the text color with a
-colored symbol for its kind; one they have no icon of its own for gets their generic one (a .docx
-their document, a .zip their archive), so a folder never mixes styles. What they do not draw
+shows the same symbols without the folder. A file type is drawn in one color for its kind:
+documents, text and code as a sheet with a symbol on it, and pictures, video, music, fonts,
+archives, disc images, programs and the like as a shape of their own (a frame, a film strip,
+notes, a box, a disc), so they tell apart at list size. One they have no icon of its own for
+gets their generic one (a .docx their document, a .zip their archive), so a folder never mixes
+styles. What they do not draw
 comes from KDE's Breeze, which comes with Explorer too.
 `"iconThemes": ["breeze-dark"]` gives Breeze's full folders, and `["desktop"]` the desktop's
 icon theme.

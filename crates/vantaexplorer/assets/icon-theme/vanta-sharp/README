@@ -6,10 +6,13 @@ places/scalable: folders, each in two sets: with a symbol on the folder (folder-
 file view, and the symbol alone (folder-music-symbolic) for the sidebar. inode-directory links
 to folder.
 
-mimetypes/scalable: file types. A sheet of paper with a symbol for the type, plus the generic
-icons shared-mime-info points to (x-office-document, package-x-generic, image-x-generic and so
-on), so a type with no icon of its own still gets a Vanta one. Explorer looks for these in the
-Vanta theme before it asks Breeze for the type's own icon, so a folder never mixes the two.
+mimetypes/scalable: file types, each in one color for its kind. Documents, text and code are
+a sheet of paper with a symbol for the type; pictures, video, music, fonts, archives, disc
+images, programs, libraries, databases, torrents and launchers are a shape of their own, so
+they tell apart at list size. With them the generic icons shared-mime-info points to
+(x-office-document, package-x-generic, image-x-generic and so on), so a type with no icon
+of its own still gets a Vanta one. Explorer looks for these in the Vanta theme before it asks
+Breeze for the type's own icon, so a folder never mixes the two.
 A few names are links to match the MIME names in use today: text-rust, text-x-shellscript,
 application-vnd.efi.iso and application-vnd.sqlite3, and application-octet-stream (a file of
 no known type) is unknown.
@@ -23,6 +26,5 @@ Colors: no <style> blocks, gradients or text elements, Explorer paints element b
   symbol on it class="ColorScheme-Text" and is painted in the text color. The sidebar's
   -symbolic set is all ColorScheme-Accent.
 - Drives: all ColorScheme-Accent, one color like the sidebar's symbols, as they are drawn there.
-- File types: the paper is class="ColorScheme-Text" and follows the text color. The symbol has a
-  fixed color per kind of file (teal for code and markup, purple for images, and so on) and does
-  not follow the theme.
+- File types: no class and no currentColor, one fixed color per kind of file (teal for code and
+  markup, purple for images, and so on), which does not follow the theme.

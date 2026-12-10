@@ -1,4 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <path class="ColorScheme-Text" style="fill:none;stroke:currentColor;stroke-width:1;stroke-linecap:round;stroke-linejoin:round" d="M7.5 3.5 L14.086 3.5 Q14.5 3.5 14.793 3.793 L19.207 8.207 Q19.5 8.5 19.5 8.914 L19.5 18.5 Q19.5 20.5 17.5 20.5 L7.5 20.5 Q5.5 20.5 5.5 18.5 L5.5 5.5 Q5.5 3.5 7.5 3.5 Z M14.5 3.5 L14.5 7.5 Q14.5 8.5 15.5 8.5 L19.5 8.5"/>
-  <path style="fill:none;stroke:#b07a3c;stroke-width:1;stroke-linecap:round;stroke-linejoin:round" d="M12.5 10.5 L12.5 16.5 M10.5 11.5 L12.5 11.5 M12.5 13.5 L14.5 13.5 M10.5 15.5 L12.5 15.5 M12 16.5 L13 16.5 Q13.5 16.5 13.5 17 L13.5 18 Q13.5 18.5 13 18.5 L12 18.5 Q11.5 18.5 11.5 18 L11.5 17 Q11.5 16.5 12 16.5 Z"/>
+  <path style="fill:none;stroke:#b07a3c;stroke-width:1;stroke-linecap:round;stroke-linejoin:round" d="M4.5 4.5 L19.5 4.5 Q20.5 4.5 20.5 5.5 L20.5 7.5 Q20.5 8.5 19.5 8.5 L4.5 8.5 Q3.5 8.5 3.5 7.5 L3.5 5.5 Q3.5 4.5 4.5 4.5 Z"/>
+  <path style="fill:none;stroke:#b07a3c;stroke-width:1;stroke-linecap:round;stroke-linejoin:round" d="M4.5 8.5 L4.5 18.5 Q4.5 19.5 5.5 19.5 L18.5 19.5 Q19.5 19.5 19.5 18.5 L19.5 8.5"/>
+  <path style="fill:none;stroke:#b07a3c;stroke-width:1;stroke-linecap:round;stroke-linejoin:round" d="M9.5 11.5 L14.5 11.5"/>
 </svg>
