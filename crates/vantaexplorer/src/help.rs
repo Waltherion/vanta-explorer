@@ -6,6 +6,8 @@ use std::time::{Duration, UNIX_EPOCH};
 const COMMIT: &str = env!("VANTA_EXPLORER_COMMIT");
 const COMMIT_TIME: &str = env!("VANTA_EXPLORER_COMMIT_TIME");
 const BUILT: &str = env!("VANTA_EXPLORER_BUILT");
+/// Where Explorer is published on its own: news, issues, the package.
+const HOME: &str = "https://github.com/Waltherion/vanta-explorer";
 
 /// Kept by hand next to the code that handles each key; check it here when one changes.
 const GROUPS: &[(&str, &[(&str, &str)])] = &[
@@ -137,6 +139,7 @@ pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, date_format: &st
         if let Some(t) = when(BUILT, date_format) {
             ui.label(egui::RichText::new(format!("Built and installed {t}")).color(text.gamma_multiply(0.7)));
         }
+        ui.hyperlink_to(HOME.trim_start_matches("https://"), HOME).on_hover_text("Open in the browser: news, and where to report a problem");
         ui.add_space(8.0);
         egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.7).show(ui, |ui| {
             // The keys of one's own first: they go before what is listed below.
