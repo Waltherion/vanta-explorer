@@ -17,8 +17,8 @@
   copies, renames and trashing, archives, drag and drop and copy and paste between windows
   and with other file managers, and a disk map of what takes the room.
 - **Follows your theme live**: colors, font and folder icons change with the desktop theme,
-  without a restart and without losing your tabs. It comes with its own icons (from KDE's
-  Breeze), with the folders in your theme's accent color.
+  without a restart and without losing your tabs. It comes with its own outline icons
+  (Vanta Round or Sharp) for folders, file types and drives, the folders in your theme's accent.
 
 The full feature list is in [crates/vantaexplorer/README.md](crates/vantaexplorer/README.md).
 

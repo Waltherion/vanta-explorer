@@ -39,7 +39,8 @@ omarchy-theme-refresh
   restart.
 - `omarchy-theme-refresh` writes the file once now, for the theme already in use.
 
-Explorer comes with its own icons (KDE's Breeze) and paints the folders in the theme's accent, so
+Explorer comes with its own outline icons (Vanta Round or Sharp) for folders, file types and
+drives, and paints the folders in the theme's accent, so
 they follow every theme switch with the colors; there is nothing to set up for them. Nautilus
 keeps Omarchy's icons. If `~/.config/vanta/explorer.local.jsonc` has an `"iconThemes"` line from
 an earlier setup, remove it, or Explorer keeps using the themes named there.

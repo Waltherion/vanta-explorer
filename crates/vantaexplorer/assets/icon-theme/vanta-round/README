@@ -1,0 +1,26 @@
+Vanta Round and Vanta Sharp: Vanta Explorer's own icons, part of Vanta and under its license
+(GPL-3.0-or-later). Both are 24 px outline icons with a stroke of 1, drawn on the half pixel so
+they stay sharp at their native size. Round has rounded corners, Sharp has square ones.
+
+places/scalable: folders, each in two sets: with a symbol on the folder (folder-music) for the
+file view, and the symbol alone (folder-music-symbolic) for the sidebar. inode-directory links
+to folder.
+
+mimetypes/scalable: file types. A sheet of paper with a symbol for the type, plus the generic
+icons shared-mime-info points to (x-office-document, package-x-generic, image-x-generic and so
+on), so a type with no icon of its own still gets a Vanta one. Explorer looks for these in the
+Vanta theme before it asks Breeze for the type's own icon, so a folder never mixes the two.
+A few names are links to match the MIME names in use today: text-rust, text-x-shellscript,
+application-vnd.efi.iso and application-vnd.sqlite3, and application-octet-stream (a file of
+no known type) is unknown.
+
+devices/scalable: drives. NVMe, SSD, hard disk, optical, removable media and USB.
+
+Everything else is inherited from the vantaexplorer theme (KDE's Breeze).
+
+Colors: no <style> blocks, gradients or text elements, Explorer paints element by element.
+- Folders and drives: the body is class="ColorScheme-Accent" and is painted in the folder color,
+  the symbol on it class="ColorScheme-Text" and is painted in the text color.
+- File types: the paper is class="ColorScheme-Text" and follows the text color. The symbol has a
+  fixed color per kind of file (teal for code and markup, purple for images, and so on) and does
+  not follow the theme.

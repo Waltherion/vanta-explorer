@@ -415,7 +415,7 @@ fn columns(ui: &mut egui::Ui, st: &mut State) {
 }
 
 fn icons(ui: &mut egui::Ui, st: &mut State) {
-    row(ui, st, "iconThemes", "Icon themes", "Looked in, the first first. None: Explorer's own icons, then the desktop's. \"desktop\" follows the desktop's theme.", |ui, st| {
+    row(ui, st, "iconThemes", "Icon themes", "Looked in, the first first. None: Vanta Round, Explorer's own outline icons, then the desktop's icons. vanta-sharp is the same icons with sharp corners. \"desktop\" follows the desktop's theme. A theme such as breeze-dark gives its own full folders.", |ui, st| {
         let mut list: Vec<String> = st.draft.get("iconThemes").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
         let mut changed = false;
         let mut action: Option<(usize, i32)> = None;
@@ -446,7 +446,7 @@ fn icons(ui: &mut egui::Ui, st: &mut State) {
             changed = true;
         }
         if list.is_empty() {
-            ui.label(egui::RichText::new("Explorer's own icons").weak());
+            ui.label(egui::RichText::new("Vanta Round, then the desktop's").weak());
         }
         egui::ComboBox::from_id_salt("settings-add-theme").selected_text("Add a theme...").show_ui(ui, |ui| {
             for name in std::iter::once("desktop".to_string()).chain(st.themes.iter().cloned()) {
@@ -461,7 +461,6 @@ fn icons(ui: &mut egui::Ui, st: &mut State) {
             st.last_edit = Instant::now() - SETTLE;
         }
     });
-    checkbox(ui, st, "outlineFolders", "Outline folders", "Folders as Breeze's small one-color outline, at every size.");
 }
 
 fn files(ui: &mut egui::Ui, st: &mut State) {

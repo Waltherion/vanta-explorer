@@ -12,8 +12,22 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Explorer's own icons: the folders, file types and drives of Breeze Dark, installed with it as
-/// an icon theme of this name. Its folders are painted in the folder color (`paint_accent`).
+/// an icon theme of this name. Its folders are painted in the folder color (`paint_own`). Under
+/// the Vanta themes it gives what they do not draw themselves.
 pub const OWN_THEME: &str = "vantaexplorer";
+
+/// The icons Explorer is drawn with when nothing else is set: Vanta Round, outline icons with
+/// folders in the folder color. Vanta Sharp comes with it too. They hold folders (and, for the
+/// sidebar, the same symbols without a folder, `-symbolic`), file types and drives; everything
+/// else is `OWN_THEME`'s, which they inherit.
+pub const DEFAULT_THEME: &str = "vanta-round";
+
+/// Vanta Round and Sharp: icons in `currentColor`, a folder or drive marked
+/// `ColorScheme-Accent` and a symbol on it `ColorScheme-Text`. A file type's sheet is
+/// `ColorScheme-Text`, its symbol in a color of its own.
+fn is_vanta(theme: &str) -> bool {
+    theme.starts_with("vanta-")
+}
 
 /// The entry in the `iconThemes` setting that stands for the desktop's own icon theme.
 const DESKTOP: &str = "desktop";
@@ -23,11 +37,18 @@ const DESKTOP: &str = "desktop";
 /// desktop's theme behind them for anything they do not have. Without its own icons installed
 /// (run from a build tree), that leaves the desktop's.
 fn resolve(setting: &[String]) -> (Vec<String>, bool) {
-    let default = [OWN_THEME.to_string(), DESKTOP.to_string()];
+    let default = [DEFAULT_THEME.to_string(), DESKTOP.to_string()];
     let names = if setting.is_empty() { &default[..] } else { setting };
     let mut out: Vec<String> = Vec::new();
     for name in names {
-        let expanded = if name == DESKTOP { desktop_themes() } else { vec![name.clone()] };
+        let expanded = if name == DESKTOP {
+            desktop_themes()
+        } else if is_vanta(name) {
+            // What it does not draw itself comes from Explorer's own icons, before any other theme's.
+            vec![name.clone(), OWN_THEME.to_string()]
+        } else {
+            vec![name.clone()]
+        };
         for t in expanded {
             if !out.contains(&t) {
                 out.push(t);
@@ -74,8 +95,12 @@ pub struct IconCache {
     setting: Vec<String>,
     /// What the folders in Explorer's own icons are painted, as "#rrggbb".
     folder_color: String,
-    /// Folders in the file view drawn as the small outline folder, scaled up (`OUTLINE_SIZE`).
-    outline_folders: bool,
+    /// The name the sidebar's icons are drawn by: with a Vanta theme first, its symbol without
+    /// a folder (`-symbolic`) where it has one.
+    sidebar_names: HashMap<String, String>,
+    /// For a file view entry's names (`entry_names`, joined), the one a Vanta theme first in
+    /// line draws itself, if any (`own_first`).
+    own_names: HashMap<String, Option<String>>,
 }
 
 impl IconCache {
@@ -92,15 +117,8 @@ impl IconCache {
             last_desktop_check: Instant::now(),
             setting,
             folder_color: hex(folder_color),
-            outline_folders: false,
-        }
-    }
-
-    /// Outline folders in the file view, or the full ones.
-    pub fn set_outline_folders(&mut self, on: bool) {
-        if on != self.outline_folders {
-            self.outline_folders = on;
-            self.clear();
+            sidebar_names: HashMap::new(),
+            own_names: HashMap::new(),
         }
     }
 
@@ -130,6 +148,8 @@ impl IconCache {
     /// Drop all rasterized icons; next frame re-reads and re-renders the SVGs.
     pub fn clear(&mut self) {
         self.textures.clear();
+        self.sidebar_names.clear();
+        self.own_names.clear();
     }
 
     /// Detect that the icon theme itself was repainted, and drop the cache when it was.
@@ -153,7 +173,7 @@ impl IconCache {
                 log::info!("icon themes are now {}; icon cache dropped", themes.join(", "));
                 self.themes = themes;
                 self.theme_stamp = icon_theme_stamp(&self.themes);
-                self.textures.clear();
+                self.clear();
                 return true;
             }
         }
@@ -162,29 +182,50 @@ impl IconCache {
             return false;
         }
         self.theme_stamp = now;
-        self.textures.clear();
+        // What a theme has may have changed with it (icons added or taken away), not only colors.
+        self.clear();
         log::info!("icon theme repainted; icon cache dropped");
         true
     }
 
-    pub fn icon_name_for(&self, path: &Path, is_dir: bool) -> String {
+    /// The names an entry's icon goes by, the most specific first: an override, or for a folder
+    /// `inode-directory` and `folder`, or for a file the names of its type (`type_names`).
+    fn entry_names(&self, path: &Path, is_dir: bool) -> Vec<String> {
         if let Some(name) = self.overrides.get(path) {
-            return name.clone();
+            let mut names = vec![name.clone()];
+            if let Some(major) = name.split('-').next() {
+                names.push(format!("{major}-x-generic"));
+            }
+            names.push("text-x-generic".to_string());
+            dedup(&mut names);
+            return names;
         }
         if is_dir {
-            // The freedesktop name for a folder, which icon themes (and Dolphin) use.
-            return "inode-directory".into();
+            // The freedesktop name for a folder, which icon themes (and Dolphin) use; some
+            // themes name a folder only `folder`.
+            return ["inode-directory", "folder", "text-x-generic"].map(String::from).to_vec();
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        let guess = self.mime_db.get_mime_types_from_file_name(&name);
-        let mime = guess.first();
-        match mime {
-            Some(m) => m.to_string().replace('/', "-"),
-            None => "text-x-generic".into(),
-        }
+        let file = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        type_names(&self.mime_db, &file)
+    }
+
+    /// `names` with what the first theme draws itself in front, when it is a Vanta theme
+    /// (`own_first_by`). Asked once per set of names; `clear` forgets the answers.
+    fn own_first(&mut self, names: Vec<String>) -> Vec<String> {
+        let Some(first) = self.themes.first().filter(|t| is_vanta(t)).cloned() else {
+            return names;
+        };
+        let key = names.join("\n");
+        let own = match self.own_names.get(&key) {
+            Some(own) => own.clone(),
+            None => {
+                let has = |n: &str| lookup(std::slice::from_ref(&first), n, LOOKUP_SIZE.into(), Some(LOOKUP_SIZE)).is_some_and(|p| in_theme(&p, &first));
+                let own = names.iter().find(|n| has(n)).cloned();
+                self.own_names.insert(key, own.clone());
+                own
+            }
+        };
+        own_first_by(names, own.as_deref())
     }
 
     /// Rasterize (or fetch cached) at `logical * ppp` physical pixels.
@@ -198,7 +239,27 @@ impl IconCache {
         ppp: f32,
         tint: [u8; 3],
     ) -> Option<egui::TextureId> {
-        self.get_sized(ctx, name, logical, ppp, tint, None)
+        let px = (logical * ppp).round().max(1.0) as u32;
+        let name = self.sidebar_name(name, px);
+        self.get_sized(ctx, &name, logical, ppp, tint, None)
+    }
+
+    /// `name`, or its symbol without a folder when the first theme is a Vanta theme that has
+    /// one. Only the Vanta theme's own: the symbolic icons it inherits are another style.
+    fn sidebar_name(&mut self, name: &str, px: u32) -> String {
+        if let Some(n) = self.sidebar_names.get(name) {
+            return n.clone();
+        }
+        let chosen = match self.themes.first() {
+            Some(first) if is_vanta(first) && !name.ends_with("-symbolic") => {
+                let symbolic = format!("{name}-symbolic");
+                let own = lookup(std::slice::from_ref(first), &symbolic, px, None).is_some_and(|p| in_theme(&p, first));
+                if own { symbolic } else { name.to_string() }
+            }
+            _ => name.to_string(),
+        };
+        self.sidebar_names.insert(name.to_string(), chosen.clone());
+        chosen
     }
 
     fn get_sized(
@@ -228,8 +289,8 @@ impl IconCache {
         id
     }
 
-    /// Resolve + rasterize with mime fallback chain: exact mime icon, then major-generic,
-    /// then text-x-generic.
+    /// Resolve + rasterize, trying the names of `entry_names` in turn (a Vanta theme's own
+    /// first, `own_first`).
     pub fn get_for_entry(
         &mut self,
         ctx: &egui::Context,
@@ -239,24 +300,10 @@ impl IconCache {
         ppp: f32,
         tint: [u8; 3],
     ) -> Option<egui::TextureId> {
-        let name = self.icon_name_for(path, is_dir);
-        let bucket = Some(if is_dir && self.outline_folders { OUTLINE_SIZE } else { LOOKUP_SIZE });
-        if let Some(id) = self.get_sized(ctx, &name, logical, ppp, tint, bucket) {
-            return Some(id);
-        }
-        // Some themes name a folder only `folder`, not `inode-directory`.
-        if name == "inode-directory" {
-            if let Some(id) = self.get_sized(ctx, "folder", logical, ppp, tint, bucket) {
-                return Some(id);
-            }
-        }
-        if let Some(major) = name.split('-').next() {
-            let generic = format!("{major}-x-generic");
-            if let Some(id) = self.get_sized(ctx, &generic, logical, ppp, tint, bucket) {
-                return Some(id);
-            }
-        }
-        self.get_sized(ctx, "text-x-generic", logical, ppp, tint, bucket)
+        let names = self.entry_names(path, is_dir);
+        let names = self.own_first(names);
+        let bucket = Some(LOOKUP_SIZE);
+        names.iter().find_map(|name| self.get_sized(ctx, name, logical, ppp, tint, bucket))
     }
 }
 
@@ -296,7 +343,13 @@ fn rasterize(themes: &[String], name: &str, px: u32, tint: [u8; 3], folder: &str
         return bitmap(themes, name, &path, px);
     }
     let svg = std::fs::read_to_string(&path).ok()?;
-    let svg = if from_own_theme(&path) { paint_own(&svg, &path, folder, &on_folder(tint, folder)) } else { svg };
+    let svg = if from_own_theme(&path) {
+        paint_own(&svg, &path, folder, &on_folder(tint, folder))
+    } else if from_vanta_theme(&path) {
+        paint_vanta(&svg, folder, &hex(tint))
+    } else {
+        svg
+    };
     // usvg does not resolve CSS currentColor, and breeze icons rely on it, so the theme's text
     // color is substituted in before the SVG is parsed.
     let svg = svg.replace("currentColor", &hex(tint));
@@ -334,10 +387,6 @@ fn rasterize(themes: &[String], name: &str, px: u32, tint: [u8; 3], folder: &str
 /// visually, and it is what 46 logical pixels resolved to. 96 is the largest and matches the
 /// larger zoom steps.
 const LOOKUP_SIZE: u16 = 96;
-
-/// The size folders are looked up at with `outlineFolders`: Breeze's small folder, an outline in
-/// one color (the folder color, in Explorer's own icons), drawn at whatever size is shown.
-const OUTLINE_SIZE: u16 = 24;
 
 /// `bucket` pins the size looked up for the FILE VIEW, where an icon must not change shape as
 /// the grid zooms. Chrome drawn at a fixed size (the sidebar) passes None and gets the
@@ -417,13 +466,78 @@ fn unscaled(path: &Path, want: u16) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+/// The names a file's icon goes by, from its type, the most specific first: the type's own
+/// icon (`image-jpeg`), the generic icon shared-mime-info gives the type (`x-office-document`
+/// for a .docx, `package-x-generic` for a .zip, `text-x-script` for a .sh), and the generic icon
+/// of its major type (`image-x-generic`). `text-x-generic` is last for anything.
+fn type_names(db: &xdg_mime::SharedMimeInfo, file: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    // Where several types match (`*.json` is both `application/json` and
+    // `application/schema+json`, in no set order), the one the others are kinds of, else the
+    // first by name, so a file has the same icon every time.
+    let mut guesses = db.get_mime_types_from_file_name(file);
+    guesses.sort_by(|a, b| a.essence_str().cmp(b.essence_str()));
+    let base = guesses.iter().position(|a| guesses.iter().all(|b| db.mime_type_subclass(b, a))).unwrap_or(0);
+    if let Some(mime) = guesses.get(base) {
+        names.push(mime.essence_str().replace('/', "-"));
+        names.extend(db.lookup_generic_icon_name(mime));
+        names.push(format!("{}-x-generic", mime.type_()));
+    }
+    names.push("text-x-generic".to_string());
+    dedup(&mut names);
+    names
+}
+
+fn dedup(names: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
+}
+
+/// `names` with `own`, the most specific of them a Vanta theme draws itself, moved to the
+/// front. A theme's lookup follows its `Inherits=` for each name in turn, so without this
+/// Breeze's `image-jpeg` wins over Vanta Round's own `image-x-generic`, and a folder shows
+/// Vanta file types and Breeze ones side by side. Any other theme keeps the freedesktop order.
+fn own_first_by(mut names: Vec<String>, own: Option<&str>) -> Vec<String> {
+    if let Some(own) = own {
+        if let Some(i) = names.iter().position(|n| n == own) {
+            let n = names.remove(i);
+            names.insert(0, n);
+        }
+    }
+    names
+}
+
 fn hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
 /// Whether an icon file is one of Explorer's own, wherever the theme is installed.
 fn from_own_theme(path: &Path) -> bool {
-    path.components().collect::<Vec<_>>().windows(2).any(|w| w[0].as_os_str() == "icons" && w[1].as_os_str() == OWN_THEME)
+    in_theme(path, OWN_THEME)
+}
+
+/// Whether `path` is in the icon theme folder `theme` (`.../icons/<theme>/...`).
+fn in_theme(path: &Path, theme: &str) -> bool {
+    path.components().collect::<Vec<_>>().windows(2).any(|w| w[0].as_os_str() == "icons" && w[1].as_os_str() == theme)
+}
+
+fn from_vanta_theme(path: &Path) -> bool {
+    path.components().collect::<Vec<_>>().windows(2).any(|w| w[0].as_os_str() == "icons" && is_vanta(&w[1].as_os_str().to_string_lossy()))
+}
+
+/// A Vanta folder: the folder (`ColorScheme-Accent`) in the folder color, a symbol on it
+/// (`ColorScheme-Text`) in the text color. They are outlines, so the symbol sits on the window,
+/// not on a colored folder, and reads in the text color as text does.
+fn paint_vanta(svg: &str, folder: &str, text: &str) -> String {
+    paint_tags(svg, |tag| {
+        if tag.contains("ColorScheme-Accent") {
+            Some(folder)
+        } else if tag.contains("ColorScheme-Text") {
+            Some(text)
+        } else {
+            None
+        }
+    })
 }
 
 /// The white Breeze Dark draws the symbol on a colored folder in (Documents, Music, ...).
@@ -558,10 +672,9 @@ mod tests {
         assert_eq!(large.size, [128, 128]);
         let mid = large.pixels[64 * 128 + 64];
         assert_eq!((mid.r(), mid.b()), (0, 255), "the 256 artwork scaled down, not the 48 scaled up");
-        // The file view: the full folder, or with outlineFolders the small one at any size.
+        // The file view: the folder looked up at one size, whatever size it is shown at.
         let file = |bucket| lookup(&themes, "folder", 128, Some(bucket)).unwrap();
         assert!(file(LOOKUP_SIZE).ends_with("48x48/places/folder.png"));
-        assert!(file(OUTLINE_SIZE).ends_with("22x22/places/folder.png"));
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -574,12 +687,12 @@ mod tests {
         assert_eq!(out.pixels[16 * 32 + 16].g(), 255, "the picture sits in the middle");
     }
 
-    /// No setting: Explorer's own icons first, the desktop's behind them, and the desktop's is
+    /// No setting: Explorer's own icons first (Vanta Round's folders, then the file types), the desktop's behind them, and the desktop's is
     /// followed. A list of names is used as written; "desktop" in it stands for the desktop's.
     #[test]
     fn the_setting_resolves_to_own_icons_then_the_desktops() {
         let (themes, follows) = resolve(&[]);
-        assert_eq!(themes[0], OWN_THEME);
+        assert_eq!(themes[..2], [DEFAULT_THEME, OWN_THEME]);
         assert!(themes.len() > 1 && themes.last().unwrap() == "hicolor");
         assert!(follows);
 
@@ -589,6 +702,128 @@ mod tests {
         let (themes, follows) = resolve(&["desktop".to_string()]);
         assert!(!themes.contains(&OWN_THEME.to_string()));
         assert!(follows);
+    }
+
+    /// The small one-color folder in Explorer's own icons (the sidebar's, when the Breeze ones
+    /// are chosen) is drawn in the folder color as a whole, not in the text color.
+    #[test]
+    fn the_own_small_folder_takes_the_folder_color() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon-theme/vantaexplorer/places/22/folder.svg");
+        let svg = std::fs::read_to_string(&path).unwrap();
+        assert!(svg.contains("currentColor"));
+        let out = paint_own(&svg, &path, "#e68e0d", ON_FOLDER);
+        assert!(out.contains("#e68e0d") && !out.contains("currentColor"), "{out}");
+    }
+
+    /// The Vanta folders come with Explorer and are its default: every one of them reads, and
+    /// takes the folder color for the folder and the text color for a symbol on it, with no
+    /// other color left in it. The sidebar's set has the same names with `-symbolic`.
+    #[test]
+    fn the_vanta_folders_are_whole_and_take_the_theme_colors() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon-theme");
+        let names = [
+            "folder", "folder-open", "user-home", "folder-documents", "folder-download", "folder-pictures", "folder-music", "folder-videos",
+            "user-desktop", "folder-templates", "folder-publicshare", "folder-cloud", "folder-network", "folder-recent", "user-trash", "user-trash-full",
+        ];
+        for (theme, dirs) in [("vanta-round", &["scalable"][..]), ("vanta-sharp", &["scalable"])] {
+            let index = std::fs::read_to_string(root.join(theme).join("index.theme")).unwrap();
+            assert!(index.contains("Inherits=vantaexplorer"), "{theme}: what it does not draw comes from Explorer's own icons");
+            for dir in dirs {
+                let places = root.join(theme).join("places").join(dir);
+                for name in names.iter().flat_map(|n| [n.to_string(), format!("{n}-symbolic")]).chain(["inode-directory".to_string()]) {
+                    let path = places.join(format!("{name}.svg"));
+                    let svg = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                    let painted = paint_vanta(&svg, "#e68e0d", "#123456");
+                    assert!(!painted.contains("currentColor"), "{}: a part with no class", path.display());
+                    assert!(!svg.contains("<style") && !svg.contains("Gradient") && !svg.contains("<text"), "{}", path.display());
+                    let colors: std::collections::BTreeSet<&str> = painted.match_indices('#').map(|(i, _)| &painted[i..i + 7]).collect();
+                    assert!(colors.iter().all(|c| *c == "#e68e0d" || *c == "#123456"), "{}: {colors:?}", path.display());
+                    assert!(resvg::usvg::Tree::from_str(&painted, &Default::default()).is_ok(), "{}", path.display());
+                }
+            }
+        }
+        assert_eq!(resolve(&[]).0[..2], [DEFAULT_THEME.to_string(), OWN_THEME.to_string()]);
+        assert_eq!(resolve(&["vanta-sharp".into(), "hicolor".into()]).0, ["vanta-sharp", OWN_THEME, "hicolor"]);
+    }
+
+    /// The Vanta drives are painted as the folders are, the body in the folder color and the
+    /// rest in the text color. A file type's sheet takes the text color and nothing in it the
+    /// folder color; its symbol keeps a color of its own. Every icon reads, and none leaves
+    /// `currentColor` for a part without a class.
+    #[test]
+    fn the_vanta_drives_and_file_types_are_whole() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon-theme");
+        let drives = ["drive-harddisk", "drive-harddisk-solidstate", "drive-harddisk-nvme", "drive-optical", "drive-removable-media", "drive-removable-media-usb"];
+        for theme in ["vanta-round", "vanta-sharp"] {
+            let index = std::fs::read_to_string(root.join(theme).join("index.theme")).unwrap();
+            for dir in ["places/scalable", "mimetypes/scalable", "devices/scalable"] {
+                assert!(index.contains(&format!("[{dir}]")), "{theme}: {dir} is listed in index.theme");
+            }
+            for name in drives {
+                let path = root.join(theme).join(format!("devices/scalable/{name}.svg"));
+                let svg = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let painted = paint_vanta(&svg, "#e68e0d", "#123456");
+                assert!(painted.contains("#e68e0d") && painted.contains("#123456") && !painted.contains("currentColor"), "{}", path.display());
+                assert!(resvg::usvg::Tree::from_str(&painted, &Default::default()).is_ok(), "{}", path.display());
+            }
+            let types = std::fs::read_dir(root.join(theme).join("mimetypes/scalable")).unwrap();
+            let mut count = 0;
+            for e in types.flatten() {
+                let path = e.path();
+                let svg = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let painted = paint_vanta(&svg, "#e68e0d", "#123456");
+                assert!(!painted.contains("currentColor") && !painted.contains("#e68e0d"), "{}", path.display());
+                assert!(!svg.contains("<style") && !svg.contains("Gradient") && !svg.contains("<text"), "{}", path.display());
+                assert!(resvg::usvg::Tree::from_str(&painted, &Default::default()).is_ok(), "{}", path.display());
+                count += 1;
+            }
+            assert!(count >= 30, "{theme}: {count} file types");
+        }
+    }
+
+    /// Under a Vanta theme the most specific name it draws itself goes first, so a .jpg shows
+    /// its `image-x-generic` and not the `image-jpeg` it inherits from Breeze. Nothing of its
+    /// own leaves the freedesktop order as it is.
+    #[test]
+    fn a_vanta_themes_own_icon_goes_first() {
+        let names = ["image-jpeg", "image-x-generic", "text-x-generic"].map(String::from).to_vec();
+        assert_eq!(own_first_by(names.clone(), Some("image-x-generic")), ["image-x-generic", "image-jpeg", "text-x-generic"]);
+        assert_eq!(own_first_by(names.clone(), Some("image-jpeg")), names);
+        assert_eq!(own_first_by(names.clone(), None), names);
+    }
+
+    /// Common files get the Vanta icon meant for them, through the type's own name, its generic
+    /// icon in shared-mime-info, or the generic icon of its major type, and links such as
+    /// `text-rust` for `text-x-rust` keep up with the names shared-mime-info uses today.
+    #[test]
+    fn common_files_get_their_vanta_icon() {
+        let db = xdg_mime::SharedMimeInfo::new();
+        if db.get_mime_types_from_file_name("a.jpg").is_empty() {
+            eprintln!("no shared-mime-info here; nothing to check");
+            return;
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon-theme");
+        let files = [
+            ("a.txt", "text-x-generic"), ("a.md", "text-markdown"), ("a.pdf", "application-pdf"), ("a.jpg", "image-x-generic"),
+            ("a.png", "image-x-generic"), ("a.svg", "image-svg+xml"), ("a.mp4", "video-x-generic"), ("a.mkv", "video-x-generic"),
+            ("a.mp3", "audio-x-generic"), ("a.flac", "audio-x-generic"), ("a.zip", "package-x-generic"), ("a.7z", "package-x-generic"),
+            ("a.tar.gz", "package-x-generic"), ("a.docx", "x-office-document"), ("a.odt", "x-office-document"),
+            ("a.xlsx", "x-office-spreadsheet"), ("a.pptx", "x-office-presentation"), ("a.ttf", "font-x-generic"),
+            ("a.iso", "application-x-cd-image"), ("a.sh", "application-x-shellscript"), ("a.py", "text-x-python"),
+            ("a.rs", "text-x-rust"), ("a.c", "text-x-csrc"), ("a.json", "application-json"), ("a.html", "text-html"),
+            ("a.css", "text-css"), ("a.desktop", "application-x-desktop"), ("a.exe", "application-x-executable"),
+            ("a.epub", "application-epub+zip"), ("a.torrent", "application-x-bittorrent"), ("a.log", "text-x-log"),
+            ("a.vxq", "unknown"),
+        ];
+        for theme in ["vanta-round", "vanta-sharp"] {
+            let dir = root.join(theme).join("mimetypes/scalable");
+            for (file, want) in files {
+                let names = type_names(&db, file);
+                let own = names.iter().map(|n| dir.join(format!("{n}.svg"))).find(|p| p.exists());
+                let drawn = own.and_then(|p| std::fs::canonicalize(p).ok()).and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                assert_eq!(drawn.as_deref(), Some(want), "{theme}: {file} ({names:?})");
+            }
+        }
     }
 
     /// A Breeze folder: the body takes the folder color, the symbol on it stays white, and a

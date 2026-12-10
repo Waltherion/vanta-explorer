@@ -68,17 +68,15 @@ pub const DEFAULT_LOCAL: &str = r##"// Vanta Explorer, this machine only: kept w
   // "terminal": "",
   // "terminalArgs": [],
 
-  // Icon themes to look in, best first. Empty: Explorer's own icons (Breeze, with folders in
-  // the accent or color.folder), then the desktop's theme for anything they lack.
+  // Icon themes to look in, best first. Empty: Explorer's own icons, Vanta Round (outline
+  // folders, file types and drives, the folders in the accent or color.folder), then the
+  // desktop's theme for anything they lack. "vanta-sharp" comes with it too, and a theme such
+  // as "breeze-dark" gives its own full folders.
   // "desktop" stands for the desktop's own theme (GTK, KDE or GNOME setting), followed when it
   // changes: ["desktop"] uses the desktop's icons only. Name a theme yourself and the last one
   // should stay "hicolor", which every desktop ships. A theme that is repainted in place (some
   // desktops recolor their icons when the look changes) is picked up live.
   // "iconThemes": [],
-
-  // Folders drawn as an outline, Breeze's small one-color folder, at every size. false: the
-  // full folder.
-  // "outlineFolders": false,
 
   // A copy keeps the original's modification date, as cp -a, Dolphin and Nautilus do, so
   // sorting by date still says when a photo was taken. false: a copy is dated when it was

@@ -1,0 +1,26 @@
+[Icon Theme]
+Name=Vanta Round
+Comment=Outline icons for Vanta Explorer with rounded corners
+Inherits=vantaexplorer,hicolor
+Directories=places/scalable,mimetypes/scalable,devices/scalable
+
+[places/scalable]
+Size=24
+MinSize=16
+MaxSize=512
+Context=Places
+Type=Scalable
+
+[mimetypes/scalable]
+Size=24
+MinSize=16
+MaxSize=512
+Context=MimeTypes
+Type=Scalable
+
+[devices/scalable]
+Size=24
+MinSize=16
+MaxSize=512
+Context=Devices
+Type=Scalable

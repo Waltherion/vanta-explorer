@@ -96,6 +96,10 @@ package() {
   # the README there), as an icon theme of their own. -d keeps the links between them.
   cp -dr --no-preserve=ownership crates/vantaexplorer/assets/icon-theme/vantaexplorer \
     "$pkgdir/usr/share/icons/"
+  # The Vanta icons, Explorer's own drawing: Vanta Round (the default) and Vanta Sharp, with
+  # folders, file types and drives. What they do not draw comes from the theme above.
+  cp -dr --no-preserve=ownership crates/vantaexplorer/assets/icon-theme/vanta-{round,sharp} \
+    "$pkgdir/usr/share/icons/"
 
   install -Dm644 README.md docs/config.md docs/install.md docs/omarchy.md \
     -t "$pkgdir/usr/share/doc/vantaexplorer"
