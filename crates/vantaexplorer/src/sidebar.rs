@@ -17,6 +17,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 const ROW_H: f32 = 22.0;
 const ICON_SZ: f32 = 16.0;
+/// A drive's icon in Mounted Disks: it stands beside both lines of its row, the name and the
+/// capacity under it, where the 16 of a place left a lot of room around a small drive.
+const DRIVE_ICON_SZ: f32 = 28.0;
 const INDENT: f32 = 12.0;
 
 pub const DEFAULT_SIDEBAR: &str = r##"// Vanta Explorer, sidebar contents.
@@ -1084,7 +1087,9 @@ fn draw_row(
         return (RowAction::None, resp);
     }
 
-    let usage_h = if row.usage.is_some() { 16.0 } else { 0.0 };
+    // A drive has a second line, mounted or not, so its icon can stand beside both.
+    let is_drive = row.drive.is_some();
+    let usage_h = if row.usage.is_some() || is_drive { 16.0 } else { 0.0 };
     let height = ROW_H + usage_h;
     let (rect, mut resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
@@ -1111,15 +1116,21 @@ fn draw_row(
         ui.painter().rect_filled(rect, 2.0, theme.accent.gamma_multiply(0.18));
     }
 
-    let icon_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.min.x + row.indent, rect.min.y + 3.0),
-        egui::vec2(ICON_SZ, ICON_SZ),
-    );
+    // The middle of the first line, the name's.
+    let line_y = rect.min.y + 3.0 + ICON_SZ / 2.0;
+    let icon_sz = if is_drive { DRIVE_ICON_SZ } else { ICON_SZ };
+    let icon_rect = if is_drive {
+        // Moved left by the room a standing drive leaves at its sides, so the drive itself
+        // lines up with the icons of the places above.
+        egui::Rect::from_center_size(egui::pos2(rect.min.x + row.indent - 4.0 + icon_sz / 2.0, rect.center().y), egui::vec2(icon_sz, icon_sz))
+    } else {
+        egui::Rect::from_min_size(egui::pos2(rect.min.x + row.indent, rect.min.y + 3.0), egui::vec2(icon_sz, icon_sz))
+    };
     // Walk the fallback chain so a future custom drive-harddisk-nvme.svg wins automatically.
     let tex = row
         .icons
         .iter()
-        .find_map(|n| icons.get(ui.ctx(), n, ICON_SZ, ppp, theme.icon_tint));
+        .find_map(|n| icons.get(ui.ctx(), n, icon_sz, ppp, theme.icon_tint));
     if let Some(tex) = tex {
         ui.painter().image(
             tex,
@@ -1164,10 +1175,10 @@ fn draw_row(
     }
 
     // (1) Elide instead of painting past the sidebar edge.
-    let text_left = icon_rect.max.x + 6.0;
+    let text_left = icon_rect.max.x + if is_drive { 2.0 } else { 6.0 };
     let label = crate::text::elide_end(ui, &row.label, (text_right - text_left).max(16.0));
     ui.painter().text(
-        egui::pos2(text_left, icon_rect.center().y),
+        egui::pos2(text_left, line_y),
         egui::Align2::LEFT_CENTER,
         label,
         egui::TextStyle::Body.resolve(ui.style()),
@@ -1201,6 +1212,18 @@ fn draw_row(
             fitted,
             small,
             theme.text.gamma_multiply(0.6),
+        );
+    } else if let Some(v) = volume {
+        // A drive not mounted: what it is, where a mounted one has its capacity.
+        let what = if v.locked { "Encrypted" } else { "Not mounted" };
+        let text = format!("{what}  ·  {}  ·  {}", crate::mounting::volumes::size_text(v.size), v.fstype);
+        let fitted = crate::text::elide_end(ui, &text, (rect.max.x - 6.0 - text_left).max(16.0));
+        ui.painter().text(
+            egui::pos2(text_left, rect.min.y + ROW_H + 8.0),
+            egui::Align2::LEFT_CENTER,
+            fitted,
+            egui::FontId::proportional(10.0),
+            theme.text.gamma_multiply(0.6 * fade),
         );
     }
 

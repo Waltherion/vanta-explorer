@@ -22,8 +22,8 @@ pub const OWN_THEME: &str = "vantaexplorer";
 /// else is `OWN_THEME`'s, which they inherit.
 pub const DEFAULT_THEME: &str = "vanta-round";
 
-/// Vanta Round and Sharp: icons in `currentColor`, a folder or drive marked
-/// `ColorScheme-Accent` and a symbol on it `ColorScheme-Text`. A file type's sheet is
+/// Vanta Round and Sharp: icons in `currentColor`, a folder marked `ColorScheme-Accent` and a
+/// symbol on it `ColorScheme-Text`, a drive all `ColorScheme-Accent`. A file type's sheet is
 /// `ColorScheme-Text`, its symbol in a color of its own.
 fn is_vanta(theme: &str) -> bool {
     theme.starts_with("vanta-")
@@ -746,8 +746,8 @@ mod tests {
         assert_eq!(resolve(&["vanta-sharp".into(), "hicolor".into()]).0, ["vanta-sharp", OWN_THEME, "hicolor"]);
     }
 
-    /// The Vanta drives are painted as the folders are, the body in the folder color and the
-    /// rest in the text color. A file type's sheet takes the text color and nothing in it the
+    /// The Vanta drives are drawn in one color, the folder color, as the sidebar's symbols
+    /// are. A file type's sheet takes the text color and nothing in it the
     /// folder color; its symbol keeps a color of its own. Every icon reads, and none leaves
     /// `currentColor` for a part without a class.
     #[test]
@@ -763,7 +763,7 @@ mod tests {
                 let path = root.join(theme).join(format!("devices/scalable/{name}.svg"));
                 let svg = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 let painted = paint_vanta(&svg, "#e68e0d", "#123456");
-                assert!(painted.contains("#e68e0d") && painted.contains("#123456") && !painted.contains("currentColor"), "{}", path.display());
+                assert!(painted.contains("#e68e0d") && !painted.contains("#123456") && !painted.contains("currentColor"), "{}", path.display());
                 assert!(resvg::usvg::Tree::from_str(&painted, &Default::default()).is_ok(), "{}", path.display());
             }
             let types = std::fs::read_dir(root.join(theme).join("mimetypes/scalable")).unwrap();

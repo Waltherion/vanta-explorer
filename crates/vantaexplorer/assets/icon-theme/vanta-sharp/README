@@ -19,8 +19,10 @@ devices/scalable: drives. NVMe, SSD, hard disk, optical, removable media and USB
 Everything else is inherited from the vantaexplorer theme (KDE's Breeze).
 
 Colors: no <style> blocks, gradients or text elements, Explorer paints element by element.
-- Folders and drives: the body is class="ColorScheme-Accent" and is painted in the folder color,
-  the symbol on it class="ColorScheme-Text" and is painted in the text color.
+- Folders: the body is class="ColorScheme-Accent" and is painted in the folder color, the
+  symbol on it class="ColorScheme-Text" and is painted in the text color. The sidebar's
+  -symbolic set is all ColorScheme-Accent.
+- Drives: all ColorScheme-Accent, one color like the sidebar's symbols, as they are drawn there.
 - File types: the paper is class="ColorScheme-Text" and follows the text color. The symbol has a
   fixed color per kind of file (teal for code and markup, purple for images, and so on) and does
   not follow the theme.

@@ -289,10 +289,11 @@ Settings a command is one line, run by `sh -c`.
 - **Mounted disks** with capacity bars and drive-type icons, and an **eject button on
   removable USB media only**: it requires the device to sit under a USB controller, be
   hot-pluggable, and be absent from `/etc/fstab`, so an internal drive never gets one.
-- **Drives that are not mounted** are listed under them, dimmed, the moment they are there: a
-  USB stick shows up as it is plugged in and goes when it is pulled out. **One click mounts it and
-  opens it** in the tab you are in, through udisks2, which asks for the administrator's password
-  for an internal drive (through the desktop's polkit agent). Nothing is mounted on its own.
+- **Drives that are not mounted** are listed under them, dimmed, with their size and file
+  system under the name, the moment they are there: a USB stick shows up as it is plugged in
+  and goes when it is pulled out. **One click mounts it and opens it** in the tab you are in,
+  through udisks2, which asks for the administrator's password for an internal drive (through
+  the desktop's polkit agent). Nothing is mounted on its own.
   What the other file managers leave out is left out here too: EFI, BIOS boot, Microsoft reserved
   and Windows recovery partitions, swap, loop and zram devices, what udisks is told to ignore, and
   partitions under 1 GB on a drive built into the machine.
