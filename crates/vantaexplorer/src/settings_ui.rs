@@ -415,7 +415,7 @@ fn columns(ui: &mut egui::Ui, st: &mut State) {
 }
 
 fn icons(ui: &mut egui::Ui, st: &mut State) {
-    row(ui, st, "iconThemes", "Icon themes", "Looked in, the first first. None: Vanta Round, Explorer's own outline icons, then the desktop's icons. vanta-sharp is the same icons with sharp corners. \"desktop\" follows the desktop's theme. vanta-breeze is Breeze's full folders in the accent, a theme such as breeze-dark its own.", |ui, st| {
+    row(ui, st, "iconThemes", "Icon themes", "Looked in, the first first. None: Vanta Round, Explorer's own outline icons, or Vanta Sharp on a theme with square corners (cornerRadius 0), then the desktop's icons. vanta-sharp is the same icons with sharp corners. \"desktop\" follows the desktop's theme. vanta-breeze is Breeze's full folders in the accent, a theme such as breeze-dark its own.", |ui, st| {
         let mut list: Vec<String> = st.draft.get("iconThemes").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
         let mut changed = false;
         let mut action: Option<(usize, i32)> = None;
@@ -446,7 +446,7 @@ fn icons(ui: &mut egui::Ui, st: &mut State) {
             changed = true;
         }
         if list.is_empty() {
-            ui.label(egui::RichText::new("Vanta Round, then the desktop's").weak());
+            ui.label(egui::RichText::new("Vanta Round (Vanta Sharp when the theme's corners are square), then the desktop's").weak());
         }
         egui::ComboBox::from_id_salt("settings-add-theme").selected_text("Add a theme...").show_ui(ui, |ui| {
             for name in std::iter::once("desktop".to_string()).chain(st.themes.iter().cloned()) {

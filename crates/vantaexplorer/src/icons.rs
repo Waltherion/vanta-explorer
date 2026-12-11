@@ -25,6 +25,9 @@ const OLD_OWN_THEME: &str = "vantaexplorer";
 /// else is `OWN_THEME`'s, which they inherit.
 pub const DEFAULT_THEME: &str = "vanta-round";
 
+/// The default instead of Vanta Round when the theme's corners are square (`cornerRadius` 0).
+pub const SQUARE_THEME: &str = "vanta-sharp";
+
 /// Vanta Round and Sharp: icons in `currentColor`, a folder marked `ColorScheme-Accent` and a
 /// symbol on it `ColorScheme-Text`, a drive all `ColorScheme-Accent`. A file type is in one
 /// color of its own, written in, and does not follow the theme.
@@ -39,9 +42,10 @@ const DESKTOP: &str = "desktop";
 /// The themes to look in, from the `iconThemes` setting, and whether one of them is the
 /// desktop's (which can change while Explorer runs). Empty means Explorer's own icons, with the
 /// desktop's theme behind them for anything they do not have. Without its own icons installed
-/// (run from a build tree), that leaves the desktop's.
-fn resolve(setting: &[String]) -> (Vec<String>, bool) {
-    let default = [DEFAULT_THEME.to_string(), DESKTOP.to_string()];
+/// (run from a build tree), that leaves the desktop's. Explorer's own are Vanta Round, or Vanta
+/// Sharp when the theme's corners are `square`.
+fn resolve(setting: &[String], square: bool) -> (Vec<String>, bool) {
+    let default = [if square { SQUARE_THEME } else { DEFAULT_THEME }.to_string(), DESKTOP.to_string()];
     let names = if setting.is_empty() { &default[..] } else { setting };
     let mut out: Vec<String> = Vec::new();
     for name in names {
@@ -98,6 +102,8 @@ pub struct IconCache {
     last_desktop_check: Instant,
     /// The `iconThemes` setting as written, to resolve again when the desktop's theme changes.
     setting: Vec<String>,
+    /// The theme's corners are square: Vanta Sharp rather than Round when nothing is set.
+    square: bool,
     /// What the folders in Explorer's own icons are painted, as "#rrggbb".
     folder_color: String,
     /// The name the sidebar's icons are drawn by: with a Vanta theme first, its symbol without
@@ -108,8 +114,8 @@ pub struct IconCache {
 }
 
 impl IconCache {
-    pub fn new(setting: Vec<String>, folder_color: [u8; 3]) -> Self {
-        let (themes, follows_desktop) = resolve(&setting);
+    pub fn new(setting: Vec<String>, square: bool, folder_color: [u8; 3]) -> Self {
+        let (themes, follows_desktop) = resolve(&setting, square);
         Self {
             textures: HashMap::new(),
             mime_db: xdg_mime::SharedMimeInfo::new(),
@@ -120,6 +126,7 @@ impl IconCache {
             follows_desktop,
             last_desktop_check: Instant::now(),
             setting,
+            square,
             folder_color: hex(folder_color),
             sidebar_names: HashMap::new(),
             preferred_names: HashMap::new(),
@@ -135,11 +142,12 @@ impl IconCache {
         }
     }
 
-    /// The settings named other themes: look in those from now on, and forget what was drawn
-    /// from the old ones.
-    pub fn set_themes(&mut self, setting: Vec<String>) {
-        let (themes, follows_desktop) = resolve(&setting);
+    /// The settings named other themes, or the theme's corners changed between round and
+    /// square: look in those from now on, and forget what was drawn from the old ones.
+    pub fn set_themes(&mut self, setting: Vec<String>, square: bool) {
+        let (themes, follows_desktop) = resolve(&setting, square);
         self.setting = setting;
+        self.square = square;
         self.follows_desktop = follows_desktop;
         self.last_desktop_check = Instant::now();
         if themes != self.themes {
@@ -172,7 +180,7 @@ impl IconCache {
         self.last_check = Instant::now();
         if self.follows_desktop && self.last_desktop_check.elapsed() >= DESKTOP_THEME_CHECK {
             self.last_desktop_check = Instant::now();
-            let (themes, _) = resolve(&self.setting);
+            let (themes, _) = resolve(&self.setting, self.square);
             if themes != self.themes {
                 log::info!("icon themes are now {}; icon cache dropped", themes.join(", "));
                 self.themes = themes;
@@ -719,17 +727,28 @@ mod tests {
     /// followed. A list of names is used as written; "desktop" in it stands for the desktop's.
     #[test]
     fn the_setting_resolves_to_own_icons_then_the_desktops() {
-        let (themes, follows) = resolve(&[]);
+        let (themes, follows) = resolve(&[], false);
         assert_eq!(themes[..2], [DEFAULT_THEME, OWN_THEME]);
         assert!(themes.len() > 1 && themes.last().unwrap() == "hicolor");
         assert!(follows);
 
         let mine = vec!["breeze-dark-walther".to_string(), "hicolor".to_string()];
-        assert_eq!(resolve(&mine), (mine.clone(), false));
+        assert_eq!(resolve(&mine, false), (mine.clone(), false));
 
-        let (themes, follows) = resolve(&["desktop".to_string()]);
+        let (themes, follows) = resolve(&["desktop".to_string()], false);
         assert!(!themes.contains(&OWN_THEME.to_string()));
         assert!(follows);
+    }
+
+    /// A theme with square corners gets Vanta Sharp when nothing is set, but a theme named in the
+    /// setting is used whatever the corners.
+    #[test]
+    fn square_corners_give_vanta_sharp_unless_one_is_named() {
+        assert_eq!(resolve(&[], true).0[..2], [SQUARE_THEME, OWN_THEME]);
+        assert_eq!(resolve(&["vanta-round".into()], true).0, ["vanta-round", OWN_THEME]);
+        assert!(crate::config::Config::from_value(&serde_json::json!({ "shape": { "cornerRadius": 0 } })).square);
+        assert!(!crate::config::Config::from_value(&serde_json::json!({ "shape": { "cornerRadius": 6 } })).square);
+        assert!(!crate::config::Config::default().square, "Round when the theme says nothing");
     }
 
     /// The small one-color folder in Explorer's own icons (the sidebar's, when the Breeze ones
@@ -770,11 +789,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(resolve(&[]).0[..2], [DEFAULT_THEME.to_string(), OWN_THEME.to_string()]);
-        assert_eq!(resolve(&["vanta-sharp".into(), "hicolor".into()]).0, ["vanta-sharp", OWN_THEME, "hicolor"]);
+        assert_eq!(resolve(&[], false).0[..2], [DEFAULT_THEME.to_string(), OWN_THEME.to_string()]);
+        assert_eq!(resolve(&["vanta-sharp".into(), "hicolor".into()], false).0, ["vanta-sharp", OWN_THEME, "hicolor"]);
         // Vanta Breeze is Breeze, not a Vanta theme, and a setting with its old name still finds it.
         assert!(!is_vanta(OWN_THEME));
-        assert_eq!(resolve(&["vantaexplorer".into(), "vanta-round".into()]).0, [OWN_THEME, "vanta-round"]);
+        assert_eq!(resolve(&["vantaexplorer".into(), "vanta-round".into()], false).0, [OWN_THEME, "vanta-round"]);
     }
 
     /// The Vanta drives are drawn in one color, the folder color, as the sidebar's symbols

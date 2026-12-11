@@ -70,9 +70,10 @@ pub const DEFAULT_LOCAL: &str = r##"// Vanta Explorer, this machine only: kept w
 
   // Icon themes to look in, best first. Empty: Explorer's own icons, Vanta Round (outline
   // folders, file types and drives, the folders in the accent or color.folder), then the
-  // desktop's theme for anything they lack. "vanta-sharp" comes with it too, and "vanta-breeze"
-  // (Breeze's full folders in the accent, with Breeze's file types and drives) or a theme such
-  // as "breeze-dark" gives full folders.
+  // desktop's theme for anything they lack. A theme with square corners (shape.cornerRadius 0)
+  // gets Vanta Sharp instead, the same icons with sharp corners; name either to keep it.
+  // "vanta-breeze" (Breeze's full folders in the accent, with Breeze's file types and drives) or
+  // a theme such as "breeze-dark" gives full folders.
   // "desktop" stands for the desktop's own theme (GTK, KDE or GNOME setting), followed when it
   // changes: ["desktop"] uses the desktop's icons only. Name a theme yourself and the last one
   // should stay "hicolor", which every desktop ships. A theme that is repainted in place (some
@@ -225,6 +226,8 @@ pub struct Config {
     pub map_stops: Vec<Color>,
     pub font: Font,
     pub ui: Ui,
+    /// The theme's corners are square (`shape.cornerRadius` 0): Vanta Sharp is the default icons.
+    pub square: bool,
 }
 
 /// Explorer's own starting point, as the Vanta theme has it: the shared palette on a black window
@@ -270,6 +273,7 @@ impl Config {
             map_stops: if root.pointer("/rainbow/stops").is_some() { p.rainbow.stops.clone() } else { Vec::new() },
             font: Font { family: p.font.family, size: p.font.size },
             ui,
+            square: p.shape.corner_radius <= 0.0,
         }
     }
 

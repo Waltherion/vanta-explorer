@@ -336,8 +336,9 @@ Settings a command is one line, run by `sh -c`.
 
 Colors, font **and folder icons** reload live when the config changes, without restarting
 and without losing your tabs. Explorer comes with icons of its own, drawn as outlines in
-two styles: **Vanta Round** (the default) and **Vanta Sharp**, listed with the other icon
-themes in Settings under Icons. Folders and drives are painted in the theme's accent (or
+two styles: **Vanta Round** (the default) and **Vanta Sharp**, which a theme with square corners
+(`shape.cornerRadius` 0) gets instead, switching with the theme. Either can be chosen for good
+among the other icon themes in Settings under Icons. Folders and drives are painted in the theme's accent (or
 `color.folder`) as they are drawn, with a symbol on a folder in the text color, and the sidebar
 shows the same symbols without the folder. A file type is drawn in one color for its kind:
 documents, text and code as a sheet with a symbol on it, and pictures, video, music, fonts,
