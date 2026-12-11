@@ -1295,6 +1295,33 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// The folders xdg-user-dirs names: its key, the name it has when it names none, and the icon.
+pub const USER_DIRS: [(&str, &str, &str); 8] = [
+    ("DESKTOP", "Desktop", "user-desktop"),
+    ("DOCUMENTS", "Documents", "folder-documents"),
+    ("DOWNLOAD", "Downloads", "folder-download"),
+    ("MUSIC", "Music", "folder-music"),
+    ("PICTURES", "Pictures", "folder-pictures"),
+    ("PUBLICSHARE", "Public", "folder-publicshare"),
+    ("TEMPLATES", "Templates", "folder-templates"),
+    ("VIDEOS", "Videos", "folder-videos"),
+];
+
+/// Home and the folders xdg-user-dirs names, with the icon each is drawn with: where the
+/// sidebar has them, the list and the grid draw them the same. One that xdg-user-dirs points at
+/// Home itself (a folder it does not have) stays Home.
+pub fn special_folders() -> Vec<(PathBuf, &'static str)> {
+    let home = home_dir();
+    let mut out = vec![(home.clone(), "user-home")];
+    for (key, fallback_name, icon) in USER_DIRS {
+        let path = xdg_user_dir(key).unwrap_or_else(|| home.join(fallback_name));
+        if !out.iter().any(|(p, _)| *p == path) {
+            out.push((path, icon));
+        }
+    }
+    out
+}
+
 /// A folder xdg-user-dirs names (`key` as in `XDG_<key>_DIR`: "DOWNLOAD", "PICTURES" ...), read
 /// from `user-dirs.dirs`; None when it names none.
 pub fn xdg_user_dir(key: &str) -> Option<PathBuf> {

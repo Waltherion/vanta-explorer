@@ -1287,17 +1287,7 @@ fn special_rows() -> Vec<Row> {
         drive: None,
     }];
 
-    let dirs = [
-        ("DESKTOP", "Desktop", "user-desktop"),
-        ("DOCUMENTS", "Documents", "folder-documents"),
-        ("DOWNLOAD", "Downloads", "folder-download"),
-        ("MUSIC", "Music", "folder-music"),
-        ("PICTURES", "Pictures", "folder-pictures"),
-        ("PUBLICSHARE", "Public", "folder-publicshare"),
-        ("TEMPLATES", "Templates", "folder-templates"),
-        ("VIDEOS", "Videos", "folder-videos"),
-    ];
-    for (key, fallback_name, icon) in dirs {
+    for (key, fallback_name, icon) in crate::panes::USER_DIRS {
         let path = crate::panes::xdg_user_dir(key).unwrap_or_else(|| home.join(fallback_name));
         // xdg-user-dirs points a folder that does not exist at $HOME itself (Omarchy, for one,
         // has no Desktop, Public or Templates), and two keys may share a folder: neither is a

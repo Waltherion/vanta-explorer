@@ -28,8 +28,8 @@ pub const DEFAULT_THEME: &str = "vanta-round";
 /// The default instead of Vanta Round when the theme's corners are square (`cornerRadius` 0).
 pub const SQUARE_THEME: &str = "vanta-sharp";
 
-/// Vanta Round and Sharp: icons in `currentColor`, a folder marked `ColorScheme-Accent` and a
-/// symbol on it `ColorScheme-Text`, a drive all `ColorScheme-Accent`. A file type is in one
+/// Vanta Round and Sharp: icons in `currentColor`, a folder with its symbol and a drive all
+/// `ColorScheme-Accent`, in one color. A file type is in one
 /// color of its own, written in, and does not follow the theme.
 /// Vanta Breeze is named like them but is Breeze, drawn and painted as Breeze.
 fn is_vanta(theme: &str) -> bool {
@@ -109,6 +109,8 @@ pub struct IconCache {
     /// The name the sidebar's icons are drawn by: with a Vanta theme first, its symbol without
     /// a folder (`-symbolic`) where it has one.
     sidebar_names: HashMap<String, String>,
+    /// Home and the xdg-user-dirs folders, with the icon each has (`panes::special_folders`).
+    special: HashMap<PathBuf, &'static str>,
     /// For a list of names an icon goes by (joined), the one to draw it by (`preferred`).
     preferred_names: HashMap<(String, Option<u16>), Option<String>>,
 }
@@ -129,6 +131,7 @@ impl IconCache {
             square,
             folder_color: hex(folder_color),
             sidebar_names: HashMap::new(),
+            special: crate::panes::special_folders().into_iter().collect(),
             preferred_names: HashMap::new(),
         }
     }
@@ -214,8 +217,10 @@ impl IconCache {
         }
         if is_dir {
             // The freedesktop name for a folder, which icon themes (and Dolphin) use; some
-            // themes name a folder only `folder`.
-            return ["inode-directory", "folder", "text-x-generic"].map(String::from).to_vec();
+            // themes name a folder only `folder`. Home, Downloads and the like have their own
+            // first, as in the sidebar.
+            let special = self.special.get(path).copied();
+            return special.into_iter().chain(["inode-directory", "folder", "text-x-generic"]).map(String::from).collect();
         }
         let file = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
         type_names(&self.mime_db, &file)
@@ -561,9 +566,9 @@ fn from_vanta_theme(path: &Path) -> bool {
     path.components().collect::<Vec<_>>().windows(2).any(|w| w[0].as_os_str() == "icons" && is_vanta(&w[1].as_os_str().to_string_lossy()))
 }
 
-/// A Vanta folder: the folder (`ColorScheme-Accent`) in the folder color, a symbol on it
-/// (`ColorScheme-Text`) in the text color. They are outlines, so the symbol sits on the window,
-/// not on a colored folder, and reads in the text color as text does.
+/// A Vanta icon: what is marked `ColorScheme-Accent` (a folder and its symbol, a drive) in the
+/// folder color, and anything marked `ColorScheme-Text` in the text color (none of the folders
+/// is, since the symbols went over to the folder color).
 fn paint_vanta(svg: &str, folder: &str, text: &str) -> String {
     paint_tags(svg, |tag| {
         if tag.contains("ColorScheme-Accent") {
@@ -740,6 +745,20 @@ mod tests {
         assert!(follows);
     }
 
+    /// Downloads in the list is drawn as in the sidebar, with Vanta's download folder, and a
+    /// folder of the same name elsewhere is a plain folder.
+    #[test]
+    fn a_special_folder_in_the_list_has_its_own_icon() {
+        let mut cache = IconCache::new(Vec::new(), false, [0, 0, 0]);
+        cache.special = [(PathBuf::from("/home/u/Downloads"), "folder-download")].into_iter().collect();
+        assert_eq!(cache.entry_names(Path::new("/home/u/Downloads"), true)[..2], ["folder-download", "inode-directory"]);
+        assert_eq!(cache.entry_names(Path::new("/tmp/Downloads"), true)[0], "inode-directory");
+        let names = cache.preferred(cache.entry_names(Path::new("/home/u/Downloads"), true), LOOKUP_SIZE.into(), Some(LOOKUP_SIZE));
+        if lookup(&["vanta-round".to_string()], "folder-download", LOOKUP_SIZE.into(), Some(LOOKUP_SIZE)).is_some() {
+            assert_eq!(names[0], "folder-download", "Vanta Round draws it, so it is drawn by it");
+        }
+    }
+
     /// A theme with square corners gets Vanta Sharp when nothing is set, but a theme named in the
     /// setting is used whatever the corners.
     #[test]
@@ -763,8 +782,8 @@ mod tests {
     }
 
     /// The Vanta folders come with Explorer and are its default: every one of them reads, and
-    /// takes the folder color for the folder and the text color for a symbol on it, with no
-    /// other color left in it. The sidebar's set has the same names with `-symbolic`.
+    /// takes the folder color as a whole, the symbol on a folder too, with no other color left
+    /// in it. The sidebar's set has the same names with `-symbolic`.
     #[test]
     fn the_vanta_folders_are_whole_and_take_the_theme_colors() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon-theme");
@@ -784,7 +803,7 @@ mod tests {
                     assert!(!painted.contains("currentColor"), "{}: a part with no class", path.display());
                     assert!(!svg.contains("<style") && !svg.contains("Gradient") && !svg.contains("<text"), "{}", path.display());
                     let colors: std::collections::BTreeSet<&str> = painted.match_indices('#').map(|(i, _)| &painted[i..i + 7]).collect();
-                    assert!(colors.iter().all(|c| *c == "#e68e0d" || *c == "#123456"), "{}: {colors:?}", path.display());
+                    assert!(colors.iter().all(|c| *c == "#e68e0d"), "{}: one color, the folder's: {colors:?}", path.display());
                     assert!(resvg::usvg::Tree::from_str(&painted, &Default::default()).is_ok(), "{}", path.display());
                 }
             }
