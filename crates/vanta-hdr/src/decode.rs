@@ -199,10 +199,20 @@ fn raw_ext(_: &str) -> bool {
     false
 }
 
-/// Extensions this build will attempt. Used by the preview pane to avoid pointless work.
-/// A media file's picture size and length from its header (`video::media_info`); None without
-/// the video feature or for a file ffmpeg does not read.
-pub fn media_info(path: &Path) -> Option<(Option<(u32, u32)>, Option<f64>)> {
+/// What a media file's header says, without decoding a frame (`media_info`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MediaInfo {
+    /// The picture's size: its best video stream's, or a picture file's.
+    pub size: Option<(u32, u32)>,
+    /// The length in seconds.
+    pub secs: Option<f64>,
+    /// A video's frames per second.
+    pub fps: Option<f64>,
+}
+
+/// A media file's picture size, length and frame rate from its header (`video::media_info`);
+/// None without the video feature or for a file ffmpeg does not read.
+pub fn media_info(path: &Path) -> Option<MediaInfo> {
     #[cfg(feature = "video")]
     {
         video::media_info(path)
@@ -214,6 +224,7 @@ pub fn media_info(path: &Path) -> Option<(Option<(u32, u32)>, Option<f64>)> {
     }
 }
 
+/// Extensions this build will attempt. Used by the preview pane to avoid pointless work.
 pub fn is_supported(path: &Path) -> bool {
     const EXTS: &[&str] = &[
         "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "tga", "ico", "exr", "hdr",

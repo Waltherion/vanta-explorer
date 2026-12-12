@@ -83,6 +83,9 @@ pub struct Tab {
     /// in a focused window. Only such a click on the selected name starts a rename; the one
     /// that makes the pane or the window active never does.
     pub press_settled: bool,
+    /// The last click on an item, and when: a second one on the same item within the
+    /// double-click time opens it (`second_click`).
+    pub last_click: Option<(PathBuf, std::time::Instant)>,
     /// A file to select and scroll to once the listing arrives, by NAME, because the
     /// visible index it will land on does not exist until the directory has streamed in.
     /// Set when Vanta Explorer is launched pointing at a file; cleared by the view that consumes it.
@@ -159,6 +162,7 @@ impl Tab {
             renaming: None,
             rename_armed: None,
             press_settled: false,
+            last_click: None,
             scroll_to: None,
             pending_reveal: None,
             mark_first: false,
@@ -220,6 +224,21 @@ impl Tab {
 
     /// Starts renaming the entry called `name`: the field holds the name's last part, which is
     /// all of it except for a row in an open folder or a search's result.
+    /// A click on the item at `path`: whether it is the second of a double-click, the one
+    /// before it on the same item within the double-click time. The pair is used up, so a
+    /// third click starts a new one.
+    ///
+    /// Not egui's `double_clicked`: egui counts any click within twice the double-click time of
+    /// the click two before as a triple-click, whatever it landed on. Going into a folder and
+    /// back and in again at the same spot then gave triple-clicks only, so no double-click
+    /// opened anything, and each of them, as a click on the marked name, set off a rename.
+    pub fn second_click(&mut self, path: &Path) -> bool {
+        let now = std::time::Instant::now();
+        let double = self.last_click.as_ref().is_some_and(|(p, t)| p == path && now.duration_since(*t) < crate::browser::DOUBLE_CLICK);
+        self.last_click = if double { None } else { Some((path.to_path_buf(), now)) };
+        double
+    }
+
     pub fn start_rename(&mut self, name: &str) {
         let own = name.rsplit('/').next().unwrap_or(name).to_string();
         self.renaming = Some((name.to_string(), own));
@@ -348,6 +367,10 @@ impl Tab {
         self.pending_reveal = None;
         self.mark_first = true;
         self.menu_for = None;
+        // A rename waiting for its moment, or open, was for a row of the folder left.
+        self.rename_armed = None;
+        self.renaming = None;
+        self.last_click = None;
         // Latent bug: the filter used to survive navigation, so a new folder could open
         // looking half-empty for no visible reason.
         self.typeahead.clear();
@@ -1684,6 +1707,25 @@ mod tests {
         assert_eq!(paths, [Path::new("/c"), Path::new("/a"), Path::new("/b")]);
         assert!(pane.move_tab(1));
         assert_eq!(pane.active_tab, 1);
+    }
+
+    /// Two clicks on the same item make a double-click, a third starts over, and clicks on
+    /// two items never do: going in and out of a folder fast at the same spot keeps opening.
+    #[test]
+    fn a_double_click_is_two_clicks_on_the_same_item() {
+        let mut tab = Tab::new(PathBuf::from("/a"));
+        let (x, y) = (Path::new("/a/x"), Path::new("/a/y"));
+        assert!(!tab.second_click(x));
+        assert!(tab.second_click(x), "the second on the same item");
+        assert!(!tab.second_click(x), "a third starts a new pair");
+        assert!(tab.second_click(x));
+        assert!(!tab.second_click(y));
+        assert!(!tab.second_click(x), "not after a click on another item");
+        tab.last_click = Some((x.to_path_buf(), std::time::Instant::now() - crate::browser::DOUBLE_CLICK));
+        assert!(!tab.second_click(x), "nor after the double-click time");
+        tab.rename_armed = Some(("x".into(), std::time::Instant::now()));
+        tab.navigate(PathBuf::from("/b"));
+        assert!(tab.rename_armed.is_none() && tab.last_click.is_none(), "a rename for the folder left is let go");
     }
 
     #[test]

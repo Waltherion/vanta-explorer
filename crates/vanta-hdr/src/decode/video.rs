@@ -21,22 +21,32 @@ static INIT: Once = Once::new();
 
 /// A media file's picture size (its best video stream) and length, read from its header
 /// without decoding a frame: for a file manager's columns. Audio files have a length and no
-/// size; a picture file ffmpeg can read has a size and no length.
-pub fn media_info(path: &Path) -> Option<(Option<(u32, u32)>, Option<f64>)> {
+/// size; a picture file ffmpeg can read has a size and no length. A video has its frames per
+/// second too.
+pub fn media_info(path: &Path) -> Option<super::MediaInfo> {
     INIT.call_once(|| {
         ffmpeg::init().ok();
         ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Error);
     });
     let ictx = ffmpeg::format::input(&path).ok()?;
-    let size = ictx.streams().best(ffmpeg::media::Type::Video).and_then(|s| {
+    let stream = ictx.streams().best(ffmpeg::media::Type::Video);
+    let size = stream.as_ref().and_then(|s| {
         let p = s.parameters();
         // SAFETY: the parameters belong to the stream, alive as long as `ictx`.
         let (w, h) = unsafe { ((*p.as_ptr()).width, (*p.as_ptr()).height) };
         (w > 0 && h > 0).then_some((w as u32, h as u32))
     });
+    // The average rate, as ffprobe's avg_frame_rate; a stream that leaves it out has the base
+    // rate (r_frame_rate). A still picture in a video container (cover art) has neither.
+    let fps = stream.as_ref().and_then(|s| {
+        [s.avg_frame_rate(), s.rate()].into_iter().find_map(|r| {
+            let fps = f64::from(r.numerator()) / f64::from(r.denominator());
+            (r.denominator() > 0 && fps.is_finite() && fps > 0.0 && fps < 1000.0).then_some(fps)
+        })
+    });
     let d = ictx.duration();
     let secs = (d > 0).then(|| d as f64 / ffmpeg::ffi::AV_TIME_BASE as f64);
-    (size.is_some() || secs.is_some()).then_some((size, secs))
+    (size.is_some() || secs.is_some()).then_some(super::MediaInfo { size, secs, fps })
 }
 
 /// The best video stream's color, as ffprobe gives it (`color_transfer`, `color_primaries`), and

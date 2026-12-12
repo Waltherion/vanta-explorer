@@ -32,7 +32,8 @@ pub enum Kind {
 #[derive(Clone, Debug)]
 pub enum Value {
     Count(u64),
-    Media(Option<(u32, u32)>, Option<f64>),
+    /// Picture size, length in seconds, and a video's frames per second.
+    Media(Option<(u32, u32)>, Option<f64>, Option<f64>),
     Color(vanta_hdr::decode::ColorInfo),
     Pages(u32),
     /// Name in the folder, and its state ("modified", "untracked" ...). A folder holding
@@ -115,12 +116,12 @@ fn read(path: &Path, kind: Kind) -> Value {
             if let Ok(r) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
                 if r.format().is_some() {
                     if let Ok((w, h)) = r.into_dimensions() {
-                        return Value::Media(Some((w, h)), None);
+                        return Value::Media(Some((w, h)), None, None);
                     }
                 }
             }
             match vanta_hdr::decode::media_info(path) {
-                Some((size, secs)) => Value::Media(size, secs),
+                Some(m) => Value::Media(m.size, m.secs, m.fps),
                 None => Value::Nothing,
             }
         }

@@ -637,8 +637,8 @@ mod selection_tests {
         let mut l = Listing::new(PathBuf::from(dir), 0);
         let file = |n: &str| Entry { path: PathBuf::from(format!("{dir}/{n}")), ..entry(n, false, 1) };
         l.entries = vec![file("a.png"), file("b.png"), file("c.png"), file("d.txt"), Entry { path: PathBuf::from(format!("{dir}/z")), ..entry("z", true, 1) }];
-        insert_known(Path::new(&format!("{dir}/a.png")), Kind::Media, 0, Value::Media(Some((1920, 1080)), None));
-        insert_known(Path::new(&format!("{dir}/b.png")), Kind::Media, 0, Value::Media(Some((3840, 2160)), None));
+        insert_known(Path::new(&format!("{dir}/a.png")), Kind::Media, 0, Value::Media(Some((1920, 1080)), None, None));
+        insert_known(Path::new(&format!("{dir}/b.png")), Kind::Media, 0, Value::Media(Some((3840, 2160)), None, None));
         let names = |l: &Listing| l.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
         l.sort = SortSpec { key: SortKey::Extra(Column::Dimensions), ascending: false };
         l.apply_sort();

@@ -4969,7 +4969,7 @@ fn show_rows_view(
                 });
                 context_popup(&resp, entry_menu, key_at, |ui| entry_context_menu(ui, tab, &entry_name, entry_is_dir, view));
 
-                if resp.double_clicked() {
+                if resp.clicked() && tab.second_click(&entry_path) {
                     // Cancels the rename the first press of this double-click armed.
                     tab.rename_armed = None;
                     if entry_is_dir {
@@ -5552,7 +5552,7 @@ fn show_grid(
                         });
                         context_popup(&resp, right_click_opens(&resp), key_at, |ui| entry_context_menu(ui, tab, &entry_name, entry_is_dir, view));
 
-                        if resp.double_clicked() {
+                        if resp.clicked() && tab.second_click(&entry_path) {
                             // Cancels the rename the first press of this double-click armed.
                             tab.rename_armed = None;
                             if entry_is_dir {
@@ -6093,12 +6093,15 @@ fn image_area(ui: &mut egui::Ui, view: &View, path: &std::path::Path) {
                 // The file's own size, from its header: the preview is decoded at most 2048 px
                 // on its long side, so the texture's size would make a 4K picture look small.
                 let stamp = crate::probe::stamp(std::fs::metadata(p).and_then(|m| m.modified()).ok());
-                let real = match crate::probe::get(p, crate::probe::Kind::Media, stamp) {
-                    Some(crate::probe::Value::Media(Some(size), _)) => Some(size),
-                    _ => None,
+                let (real, fps) = match crate::probe::get(p, crate::probe::Kind::Media, stamp) {
+                    Some(crate::probe::Value::Media(size, _, fps)) => (size, fps),
+                    _ => (None, None),
                 };
                 if let Some((w, h)) = real.or(view.preview.texture_size) {
                     ui.weak(format!("• {}x{} px", w, h));
+                }
+                if let Some(fps) = fps {
+                    ui.weak(format!("• {} fps", crate::columns::frame_rate(fps)));
                 }
                 // The picture's or video's color, as the Color column says it.
                 if matches!(view.preview.shown, crate::preview::Shown::Hdr) {

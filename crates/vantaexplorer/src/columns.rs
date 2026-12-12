@@ -271,8 +271,8 @@ pub fn cell_text(c: Column, e: &Entry, date_format: &str, folder: &Path, git_sta
             _ => String::new(),
         },
         Column::Dimensions | Column::Duration if !e.is_dir && is_media(e) => match get(&e.path, Kind::Media, st) {
-            Some(Value::Media(Some((w, h)), _)) if c == Column::Dimensions => format!("{w} × {h}"),
-            Some(Value::Media(_, Some(secs))) if c == Column::Duration => duration(secs),
+            Some(Value::Media(Some((w, h)), ..)) if c == Column::Dimensions => format!("{w} × {h}"),
+            Some(Value::Media(_, Some(secs), _)) if c == Column::Duration => duration(secs),
             _ => String::new(),
         },
         Column::Color if may_be_hdr(e) => match get(&e.path, Kind::Color, st) {
@@ -311,8 +311,8 @@ pub fn probe_order(c: Column, e: &Entry, folder: &Path, git_stamp: u64, ask: boo
             _ => None,
         },
         Column::Dimensions | Column::Duration if !e.is_dir && is_media(e) => match get(&e.path, Kind::Media, st)? {
-            Value::Media(Some((w, h)), _) if c == Column::Dimensions => Some(w as f64 * h as f64 + w as f64 / 1e6),
-            Value::Media(_, Some(secs)) if c == Column::Duration => Some(secs),
+            Value::Media(Some((w, h)), ..) if c == Column::Dimensions => Some(w as f64 * h as f64 + w as f64 / 1e6),
+            Value::Media(_, Some(secs), _) if c == Column::Duration => Some(secs),
             _ => None,
         },
         Column::Pages if !e.is_dir && extension(e) == "pdf" => match get(&e.path, Kind::Pages, st)? {
@@ -474,6 +474,13 @@ fn duration(secs: f64) -> String {
     let s = secs.round() as u64;
     let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// Frames per second as players write them: `60`, `23.976`, `29.97`, at most three decimals
+/// and no trailing zeros.
+pub fn frame_rate(fps: f64) -> String {
+    let s = format!("{fps:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// The Size column for a folder whose contents are added up: "…" until they are, "—" for one
@@ -722,6 +729,15 @@ pub fn group_name(gid: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_frame_rate_reads_as_players_write_it() {
+        assert_eq!(super::frame_rate(60.0), "60");
+        assert_eq!(super::frame_rate(24000.0 / 1001.0), "23.976");
+        assert_eq!(super::frame_rate(30000.0 / 1001.0), "29.97");
+        assert_eq!(super::frame_rate(12.5), "12.5");
+    }
+
     use super::*;
 
     #[test]
