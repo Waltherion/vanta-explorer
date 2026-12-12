@@ -214,6 +214,7 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   and what you may do with it, dates, the drive it is on, and the application that opens it.
   On something of your own, boxes for who may read, write and run it, and "Allow running as a
   program" for a file; Ctrl+Z gives the old permissions back. A file's SHA-256, on request.
+  A script or AppImage has Make executable in its right-click menu too.
 - **Command palette** (`Ctrl+Shift+P`): every command by name, with its key beside it. A few
   letters find it ("spl" for the splits), and what cannot run right now is grayed out.
   Start with `/`, `~` or `$` to go to a folder instead: the one typed, its subfolders as you type

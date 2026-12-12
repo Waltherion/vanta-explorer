@@ -3380,6 +3380,27 @@ fn fix_selection_for_context(tab: &mut crate::panes::Tab, name: &str) {
 }
 
 /// The per-entry context menu, shared by list and grid.
+/// Extensions of files made to be run: scripts and AppImages.
+const RUNNABLE_EXTS: [&str; 9] = ["sh", "bash", "zsh", "fish", "py", "pl", "rb", "appimage", "run"];
+
+/// The run permission the menu offers for `marked`: None unless every one is a plain file
+/// (not a folder or a link) and one of them is made to be run or already may be. Then turned
+/// on when any of them may not run yet, else off, with each file's new mode.
+fn run_toggle(marked: &[&crate::model::Entry]) -> Option<(bool, Vec<(PathBuf, u32)>)> {
+    if marked.is_empty() || marked.iter().any(|e| e.is_dir || e.is_symlink) {
+        return None;
+    }
+    let runs = |e: &crate::model::Entry| e.meta.mode & 0o111 != 0;
+    let script = |e: &crate::model::Entry| {
+        e.path.extension().and_then(|x| x.to_str()).is_some_and(|x| RUNNABLE_EXTS.contains(&x.to_ascii_lowercase().as_str()))
+    };
+    if !marked.iter().any(|e| script(e) || runs(e)) {
+        return None;
+    }
+    let on = !marked.iter().all(|e| runs(e));
+    Some((on, marked.iter().map(|e| (e.path.clone(), crate::props::runnable(e.meta.mode & 0o7777, on))).collect()))
+}
+
 fn entry_context_menu(
     ui: &mut egui::Ui,
     tab: &mut crate::panes::Tab,
@@ -3549,6 +3570,22 @@ fn entry_context_menu(
             ui.close();
         }
         ui.separator();
+    }
+
+    // Scripts and AppImages: run permission on or off without opening Properties. Undone
+    // with Ctrl+Z like any other change of permissions.
+    if crate::archive::split(tab.path()).is_none() {
+        let marked: Vec<&crate::model::Entry> = paths.iter().filter_map(|p| tab.entries().find(|e| e.path == *p)).collect();
+        if let Some((on, modes)) = run_toggle(&marked) {
+            if ui
+                .button(if on { "Make executable" } else { "Make not executable" })
+                .on_hover_text(if on { "Allow running it as a program" } else { "Stop it running as a program" })
+                .clicked()
+            {
+                push(Action::Submit(crate::fileops::Request { kind: crate::fileops::OpKind::SetMode, modes, ..Default::default() }));
+                ui.close();
+            }
+        }
     }
 
     {
@@ -6210,6 +6247,39 @@ pub fn line_numbers(ui: &mut egui::Ui, text: &str, theme: &Theme) {
 
 #[cfg(test)]
 mod tests {
+
+    fn file(name: &str, mode: u32) -> crate::model::Entry {
+        crate::model::Entry {
+            path: std::path::PathBuf::from(name),
+            name: name.into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 0,
+            modified: None,
+            hidden: false,
+            meta: crate::model::Meta { mode, ..Default::default() },
+        }
+    }
+
+    /// A script that may not run is offered to be made runnable; one that may, the other way;
+    /// a plain document or a folder is offered neither.
+    #[test]
+    fn a_script_is_offered_its_run_permission() {
+        let sh = file("go.sh", 0o100644);
+        let (on, modes) = super::run_toggle(&[&sh]).unwrap();
+        assert!(on);
+        assert_eq!(modes, vec![(std::path::PathBuf::from("go.sh"), 0o755)]);
+
+        let ran = file("Tool.AppImage", 0o100755);
+        assert_eq!(super::run_toggle(&[&ran]), Some((false, vec![(std::path::PathBuf::from("Tool.AppImage"), 0o644)])));
+        // Mixed: made to run, both of them.
+        assert!(super::run_toggle(&[&sh, &ran]).unwrap().0);
+
+        assert_eq!(super::run_toggle(&[&file("notes.txt", 0o100644)]), None);
+        let mut dir = file("bin", 0o040755);
+        dir.is_dir = true;
+        assert_eq!(super::run_toggle(&[&sh, &dir]), None);
+    }
 
     /// A selectable label stays the size it was when the pointer comes over it, chosen or not,
     /// in Explorer's own look: what is after it does not move.

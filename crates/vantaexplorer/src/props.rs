@@ -332,7 +332,7 @@ fn with_bit(mode: u32, shift: u32, what: u32, on: bool) -> u32 {
 
 /// "Allow running as a program": on, the owner may run it, and so may the group and the others
 /// where they may read it; off, nobody may.
-fn runnable(mode: u32, on: bool) -> u32 {
+pub fn runnable(mode: u32, on: bool) -> u32 {
     if !on {
         return mode & !0o111;
     }
