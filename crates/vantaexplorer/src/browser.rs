@@ -2042,6 +2042,13 @@ impl Cols {
         self.name_left + self.name_w
     }
 
+    /// Name moved `dx` to the right and the rest where they were: the list scrolled sideways by
+    /// `dx` with Name staying put (`freezeName`).
+    fn frozen(mut self, dx: f32) -> Self {
+        self.name_left += dx;
+        self
+    }
+
     fn end(&self) -> f32 {
         self.cells.last().map_or(self.name_end(), |&(_, left, w)| left + w)
     }
@@ -3158,9 +3165,11 @@ fn group_title_at(tab: &crate::panes::Tab, rows: &[usize], groups: &[crate::grou
 fn group_title(ui: &mut egui::Ui, size: egui::Vec2, g: &crate::groups::Group, focused: bool, theme: &Theme) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let p = ui.painter();
-    // In the grid the row is a cell high: the title sits at its foot, over the group.
+    // In the grid the row is a cell high: the title sits at its foot, over the group. In a list
+    // scrolled sideways it stays in view, from the list's left edge.
     let line_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
-    let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - line_h.min(rect.height())), rect.max);
+    let left = rect.left().max(ui.clip_rect().left());
+    let band = egui::Rect::from_min_max(egui::pos2(left, rect.bottom() - line_h.min(rect.height())), egui::pos2(rect.right().min(ui.clip_rect().right()).max(left), rect.bottom()));
     if resp.hovered() {
         p.rect_filled(band, 2.0, theme.accent.gamma_multiply(0.12));
     }
@@ -4533,14 +4542,21 @@ fn show_rows_view(
     // The titles' shapes, moved after the list is drawn by however far it scrolled this frame,
     // so they never lag a frame behind the rows.
     let header_shapes = ui.painter().add(egui::Shape::Noop);
+    let freeze = settings.freeze_name;
+    // Where the frozen Name title's shapes are, from and to.
+    let mut frozen_name: (Option<egui::layers::ShapeIdx>, Option<egui::layers::ShapeIdx>) = (None, None);
     {
         let (hrect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), HEADER_H),
             egui::Sense::hover(),
         );
         ui.set_clip_rect(clip_before.intersect(hrect));
+        let header_clip = ui.clip_rect();
         let hrect = egui::Rect::from_min_size(egui::pos2(hrect.min.x - scroll_x, hrect.min.y), egui::vec2(content_w, HEADER_H));
-        let cols = Cols::layout(hrect.min.x, widths.name, &widths.cells);
+        // Name staying put (`freezeName`): where the list's left edge is, whatever the scroll; the
+        // other titles pass under it, cut off at its right edge.
+        let cols = Cols::layout(hrect.min.x, widths.name, &widths.cells).frozen(if freeze { scroll_x } else { 0.0 });
+        let cells_clip = if freeze { header_clip.intersect(egui::Rect::everything_right_of(cols.name_end())) } else { header_clip };
         let spec = tab.listing.sort;
         let font = egui::TextStyle::Body.resolve(ui.style());
         let col = theme.text.gamma_multiply(0.7);
@@ -4578,7 +4594,15 @@ fn show_rows_view(
         ui.interact(ui.clip_rect(), ui.id().with(("hdr-bg", pane_idx)), egui::Sense::click()).context_menu(titles_menu);
         for (rect, label, key, align, column) in titles {
             let sense = if column.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() };
-            let resp = ui.interact(rect, ui.id().with(("hdr", pane_idx, label)), sense);
+            // The frozen Name's shapes are left where they are when the titles follow the scroll.
+            let first_shape = ui.painter().add(egui::Shape::Noop);
+            if column.is_none() {
+                frozen_name.0 = Some(first_shape);
+            }
+            ui.set_clip_rect(if column.is_some() { cells_clip } else { header_clip });
+            // Under the frozen Name a title is not there to click.
+            let hit = if column.is_some() { rect.intersect(cells_clip) } else { rect };
+            let resp = ui.interact(if hit.is_positive() { hit } else { egui::Rect::NOTHING }, ui.id().with(("hdr", pane_idx, label)), sense);
             resp.context_menu(titles_menu);
             if resp.hovered() && moving.is_none() && key.is_some() {
                 ui.painter().rect_filled(rect, 2.0, theme.accent.gamma_multiply(0.18));
@@ -4631,7 +4655,11 @@ fn show_rows_view(
                     theme.accent_text,
                 );
             }
+            if column.is_none() {
+                frozen_name.1 = Some(ui.painter().add(egui::Shape::Noop));
+            }
         }
+        ui.set_clip_rect(header_clip);
         // While a title is moved: it follows the pointer, and a line shows where it would go.
         if let (Some(c), Some(x)) = (moving, pointer_x) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -4921,7 +4949,9 @@ fn show_rows_view(
             // Every row shares the same x-extent, so the boundary is computed once here
             // rather than per row.
             let row_w = content_w;
-            let split_x = Cols::layout(ui.cursor().min.x, widths.name, &widths.cells).name_end();
+            // Name staying put (`freezeName`): as far right as the list has scrolled.
+            let row_freeze = |left: f32, clip: egui::Rect| if freeze { (clip.min.x - left).max(0.0) } else { 0.0 };
+            let split_x = Cols::layout(ui.cursor().min.x, widths.name, &widths.cells).frozen(row_freeze(ui.cursor().min.x, ui.clip_rect())).name_end();
             // While the button is down, judge by where the press STARTED. Using the live
             // hover position would flip the sense mid-drag as the cursor crossed into the
             // Size column, cancelling a drag-and-drop halfway through.
@@ -4995,7 +5025,8 @@ fn show_rows_view(
                 }
 
                 // icon + name | size | modified, same Cols geometry as the header
-                let cols = Cols::layout(rect.min.x, widths.name, &widths.cells);
+                let fdx = row_freeze(rect.min.x, ui.clip_rect());
+                let cols = Cols::layout(rect.min.x, widths.name, &widths.cells).frozen(fdx);
                 // In the tree the Name column is indented a step per level, with the triangle of
                 // a folder in the step before its icon.
                 let indent = if tree_on { (depth + 1) as f32 * step } else { 0.0 };
@@ -5082,6 +5113,13 @@ fn show_rows_view(
                     Some(p) if depth > 0 => p,
                     _ => tab.listing.path.as_path(),
                 };
+                // The columns pass under a frozen Name, cut off at its right edge, with a line there.
+                let row_clip = ui.clip_rect();
+                if fdx > 0.0 {
+                    ui.set_clip_rect(row_clip.intersect(egui::Rect::everything_right_of(cols.name_end())));
+                    let x = cols.name_end();
+                    ui.painter().line_segment([egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)], egui::Stroke::new(1.0, theme.text.gamma_multiply(0.15)));
+                }
                 for &(c, left, w) in &cols.cells {
                     let cell = egui::Rect::from_min_max(egui::pos2(left, rect.min.y), egui::pos2(left + w, rect.max.y));
                     if c == crate::columns::Column::Usage {
@@ -5109,6 +5147,7 @@ fn show_rows_view(
                     };
                     ui.painter().text(pos, align, shown, font.clone(), color);
                 }
+                ui.set_clip_rect(row_clip);
 
                 let entry_name = entry.name.clone();
                 let entry_is_dir = entry.is_dir;
@@ -5281,8 +5320,14 @@ fn show_rows_view(
             let t = egui::emath::TSTransform::from_translation(egui::vec2(-dx, 0.0));
             ui.ctx().graphics_mut(|g| {
                 let list = g.entry(ui.layer_id());
+                let kept = match frozen_name {
+                    (Some(a), Some(b)) if freeze => a.0..b.0,
+                    _ => 0..0,
+                };
                 for i in header_shapes.0..header_end.0 {
-                    list.mutate_shape(egui::layers::ShapeIdx(i), |cs| cs.shape.transform(t));
+                    if !kept.contains(&i) {
+                        list.mutate_shape(egui::layers::ShapeIdx(i), |cs| cs.shape.transform(t));
+                    }
                 }
             });
         }
@@ -6585,6 +6630,17 @@ mod tests {
         assert_eq!(c.end(), 674.0);
         let wider = Cols::layout(10.0, 300.0, &[(Column::Size, 190.0), (Column::Modified, 150.0), (Column::Type, 120.0)]);
         assert_eq!(wider.cells[1].1, 504.0, "Modified moves along with Size");
+    }
+
+    /// Scrolled sideways with Name frozen: Name stays at the list's edge, the rest scroll.
+    #[test]
+    fn a_frozen_name_stays_while_the_rest_scroll() {
+        use crate::columns::Column;
+        // Scrolled 200 to the right: the rows start at -190, the list's edge is at 10.
+        let c = Cols::layout(-190.0, 300.0, &[(Column::Size, 90.0), (Column::Modified, 150.0)]).frozen(200.0);
+        assert_eq!(c.name_left, 14.0);
+        assert_eq!(c.name_end(), 314.0);
+        assert_eq!(c.cells[0].1, 114.0, "Size scrolls on, under Name");
     }
 
     /// Automatic widths: each column as fitted (up to its limit) unless dragged, and Name the

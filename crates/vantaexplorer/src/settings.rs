@@ -43,6 +43,9 @@ pub struct Settings {
     /// after it, so a row is easy to follow to its size and date; true: Name takes the room
     /// left, the other columns at the right edge.
     pub name_fills: bool,
+    /// Name stays where it is when the list scrolls sideways, the other columns passing under
+    /// it, as Excel's frozen first column. Off, as in Windows Explorer, Finder and Dolphin.
+    pub freeze_name: bool,
     /// Tint every second row in the list view so a wide row is easier to follow across columns.
     pub alternating_rows: bool,
     /// Actions of one's own in the right-click menu (`actions`).
@@ -217,6 +220,7 @@ impl Default for Settings {
             folder_sizes: false,
             column_widths: ColumnWidths::Auto,
             name_fills: false,
+            freeze_name: false,
             alternating_rows: true,
             actions: Vec::new(),
             keys: Default::default(),

@@ -49,6 +49,7 @@ pub fn to_json(s: &Settings) -> Map<String, Value> {
     m.insert("folderSizes".into(), json!(s.folder_sizes));
     m.insert("columnWidths".into(), json!(if s.column_widths == ColumnWidths::Manual { "manual" } else { "auto" }));
     m.insert("nameFills".into(), json!(s.name_fills));
+    m.insert("freezeName".into(), json!(s.freeze_name));
     m.insert("alternatingRows".into(), json!(s.alternating_rows));
     m.insert("actions".into(), serde_json::to_value(&s.actions).unwrap_or_else(|_| json!([])));
     m.insert(
@@ -127,7 +128,7 @@ mod tests {
             "iconThemes": ["breeze-dark", "hicolor"], "keepDates": false,
             "foldersFirst": false, "darkPages": "all", "viewPer": "pane", "numberLocale": "da_DK",
             "animations": false, "columns": ["git", "type"], "folderSizes": true, "columnWidths": "manual",
-            "nameFills": true, "alternatingRows": false,
+            "nameFills": true, "freezeName": true, "alternatingRows": false,
             "actions": [{ "name": "A", "command": ["a", "{file}"], "on": ["jpg"] }, { "name": "B", "command": "b {files}" }],
             "keys": { "Close tab": ["Ctrl+W", "Ctrl+F4"], "Split side by side": "", "A": "Alt+A" },
         });

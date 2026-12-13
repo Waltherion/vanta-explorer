@@ -781,6 +781,11 @@ panel is open, and what it fetched is kept in `~/.cache/vantabar/` for the next 
   // left in the pane, the other columns at its right edge.
   // "nameFills": false,
 
+  // Name stays where it is when the list is wider than the pane and scrolls sideways
+  // (Shift with the wheel), the other columns passing under it. false: Name scrolls with them,
+  // as in Windows Explorer, Finder and Dolphin.
+  // "freezeName": false,
+
   // Tint every second row in the list view so a wide row is easier to follow across columns.
   // false: plain background on every row.
   // "alternatingRows": true,

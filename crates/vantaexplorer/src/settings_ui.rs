@@ -769,6 +769,7 @@ fn columns(ui: &mut egui::Ui, st: &mut State) {
         choice(ui, st, "columnWidths", &[("auto", "Fit each folder"), ("manual", "As dragged, the same everywhere")]);
     });
     checkbox(ui, st, "nameFills", "Name takes the room left", "Off: Name is as narrow as its names, the other columns right after it.");
+    checkbox(ui, st, "freezeName", "Name stays put", "When the columns are wider than the pane and the list scrolls sideways, Name stays at the left and the other columns pass under it.");
     checkbox(ui, st, "alternatingRows", "Striped rows", "Every second row tinted, so a wide row is easy to follow.");
 }
 

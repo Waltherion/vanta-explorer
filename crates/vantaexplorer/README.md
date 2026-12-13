@@ -108,7 +108,7 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   folder. A window opened on a folder, by Show in folder or another program, is one tab on that
   folder, and it and any second window save nothing, so they never overwrite your tabs.
 - **Columns** that fit the folder: each as narrow as what it shows lets it be, the others
-  right after Name so a row is easy to follow (`nameFills` lets Name take the rest). Drag
+  right after Name so a row is easy to follow (`nameFills` lets Name take the rest; `freezeName` keeps Name in place when the list scrolls sideways, the other columns passing under it). Drag
   one to a width of its own for that folder, double-click its edge to make it automatic
   again, drag a title to move its column. Type is there by default; Created,
   Accessed, Permissions, Owner, Group, Link target, Items, Dimensions, Duration, Color, Pages,
