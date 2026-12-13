@@ -414,6 +414,16 @@ the value, or puts the `//` back for the default, so the rest of the file, comme
 stays as it was. The file as it was before the first change of a session is kept as
 `explorer.local.jsonc.bak`.
 
+It is made for the keyboard as much as the pointer. Up and Down choose a section, Right or
+Enter goes into it, and there the arrows go to the setting that lies that way on screen (across
+two columns too) and Tab to the next in order, outlined in the accent: Space or Enter turns one
+on or off or presses it, Left and Right choose among options before they move on, and a field
+takes the typing while the keyboard is on it. Ctrl+PageUp and Ctrl+PageDown change
+section from anywhere, Escape goes back to the sections and then closes. In Icons, Delete
+takes a theme out and Ctrl+Up and Ctrl+Down move it, as they move an action in Actions; in
+Keys, Left and Right choose one of a command's keys or its +, Enter sets it, Delete takes it
+away, and Backspace gives the command its own keys back.
+
 Explorer reads the layered files every Vanta app shares (every key is in `docs/config.md`):
 
 ```

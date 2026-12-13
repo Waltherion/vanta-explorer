@@ -5,6 +5,11 @@
 //!
 //! The panel works on the settings as the file has them, by key (`settings_file::to_json`),
 //! and writes a key when its value changes; typing in a field is written when it pauses.
+//!
+//! The keyboard has its own way through it (`Nav`), not egui's focus, which wanders to
+//! whatever lies nearest: Up and Down choose a section, Right or Enter goes into it, and there
+//! Up, Down and Tab go from setting to setting, Space or Enter turns one on or off, Left and
+//! Right choose among options, and Escape goes back out, then closes.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -18,7 +23,7 @@ const OPEN: &str = "settings-open";
 /// Typing is written once it pauses this long.
 const SETTLE: Duration = Duration::from_millis(400);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Section {
     General,
     Columns,
@@ -76,6 +81,260 @@ struct State {
     key_note: Option<String>,
     /// The commands shown in Keys, narrowed by name.
     key_filter: String,
+    /// Where the keyboard is: the sections, or a setting in the section shown.
+    zone: Zone,
+    /// The keyboard's place among the settings, counted as they are drawn (`stop`).
+    cursor: usize,
+    /// How many places there were last frame, and the count so far this one.
+    count: usize,
+    next: usize,
+    /// The keys pressed this frame.
+    nav: Nav,
+    /// The keyboard was used last (not the pointer): only then is its place outlined.
+    keyboard: bool,
+    /// The keyboard's place moved: scrolled into view as it is drawn.
+    scroll: bool,
+    /// Left or Right was used by the setting the keyboard is on (to choose an option); else it
+    /// goes to the setting that lies that way, and Left with none there to the sections.
+    side_used: bool,
+    /// Where each place was drawn last frame, and this frame so far: the arrows go by them.
+    rects: Vec<egui::Rect>,
+    rects_now: Vec<egui::Rect>,
+    /// In Keys: which of a command's keys the keyboard is on (its count: the +).
+    sub: usize,
+    /// An action was just added: the keyboard goes to its name.
+    to_new_action: bool,
+    ring: egui::Color32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Zone {
+    Sections,
+    Settings,
+}
+
+/// The keys the panel goes by, read once a frame. In a text field the arrows Left and Right,
+/// Space, Delete and Backspace are the field's.
+#[derive(Clone, Copy, Default)]
+struct Nav {
+    up: bool,
+    down: bool,
+    left: bool,
+    right: bool,
+    /// Space or Enter.
+    activate: bool,
+    back: bool,
+    /// Tab, and whether with Shift.
+    tab: Option<bool>,
+    /// Ctrl+PageDown or Ctrl+PageUp: the next or previous section from anywhere.
+    section: i32,
+    delete: bool,
+    backspace: bool,
+    /// Ctrl+Up or Ctrl+Down: moves the item the keyboard is on.
+    shift_item: i32,
+}
+
+impl Nav {
+    fn any(&self) -> bool {
+        self.up || self.down || self.left || self.right || self.activate || self.back || self.tab.is_some() || self.section != 0 || self.delete || self.backspace || self.shift_item != 0
+    }
+}
+
+fn read_nav(ctx: &egui::Context) -> Nav {
+    use egui::Key;
+    let text = ctx.text_edit_focused();
+    ctx.input_mut(|i| {
+        let m = i.modifiers;
+        let bare = !m.ctrl && !m.alt && !m.shift;
+        let back = i.consume_key(egui::Modifiers::NONE, Key::Escape);
+        let enter = bare && i.key_pressed(Key::Enter);
+        Nav {
+            // Enter in a field is done with it: on to the next.
+            up: bare && i.key_pressed(Key::ArrowUp),
+            down: (bare && i.key_pressed(Key::ArrowDown)) || (text && enter),
+            left: !text && bare && i.key_pressed(Key::ArrowLeft),
+            right: !text && bare && i.key_pressed(Key::ArrowRight),
+            activate: !text && (enter || (bare && i.key_pressed(Key::Space))),
+            back,
+            tab: (!m.ctrl && !m.alt && i.key_pressed(Key::Tab)).then_some(m.shift),
+            section: if m.ctrl && i.key_pressed(Key::PageDown) {
+                1
+            } else if m.ctrl && i.key_pressed(Key::PageUp) {
+                -1
+            } else {
+                0
+            },
+            delete: !text && bare && i.key_pressed(Key::Delete),
+            backspace: !text && bare && i.key_pressed(Key::Backspace),
+            shift_item: if m.ctrl && !m.alt && i.key_pressed(Key::ArrowUp) {
+                -1
+            } else if m.ctrl && !m.alt && i.key_pressed(Key::ArrowDown) {
+                1
+            } else {
+                0
+            },
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Dir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// The place an arrow goes to from `from`: the nearest that lies that way. Up and Down take
+/// the next line first and, on it, the one most nearly above or below; Left and Right only
+/// what shares the line.
+fn nearest(rects: &[egui::Rect], from: egui::Rect, dir: Dir) -> Option<usize> {
+    // How far apart two ranges are, 0 when they overlap.
+    let gap = |a: egui::Rangef, b: egui::Rangef| (b.min - a.max).max(a.min - b.max).max(0.0);
+    let c = from.center();
+    rects
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| **r != from)
+        .filter_map(|(i, r)| {
+            let rc = r.center();
+            let score = match dir {
+                Dir::Down if rc.y > from.bottom() - 2.0 && r.top() > c.y => (r.top() - from.bottom()).max(0.0) + 0.3 * gap(from.x_range(), r.x_range()),
+                Dir::Up if rc.y < from.top() + 2.0 && r.bottom() < c.y => (from.top() - r.bottom()).max(0.0) + 0.3 * gap(from.x_range(), r.x_range()),
+                Dir::Right if rc.x > c.x && r.y_range().contains(c.y) || rc.x > c.x && from.y_range().contains(rc.y) => (r.left() - from.right()).max(0.0) + (rc.y - c.y).abs(),
+                Dir::Left if rc.x < c.x && r.y_range().contains(c.y) || rc.x < c.x && from.y_range().contains(rc.y) => (from.left() - r.right()).max(0.0) + (rc.y - c.y).abs(),
+                _ => return None,
+            };
+            Some((i, score))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
+/// The section `step` away from `now`, not past either end.
+fn section_step(now: Section, step: i32) -> Section {
+    let at = SECTIONS.iter().position(|(s, _)| *s == now).unwrap_or(0) as i32;
+    SECTIONS[(at + step).clamp(0, SECTIONS.len() as i32 - 1) as usize].0
+}
+
+/// Goes by this frame's keys before anything is drawn: from section to section, into one and
+/// out again, and from setting to setting. What a setting does with a key is its own (`stop`).
+fn navigate(ctx: &egui::Context, st: &mut State) {
+    let nav = st.nav;
+    if nav.any() {
+        st.keyboard = true;
+    }
+    // Only a field keeps egui's focus, and only as `field` gives it: egui's own Tab and arrows
+    // hand it to a checkbox or a button too, and Space there would then press it twice.
+    if !ctx.text_edit_focused() {
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+    }
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        st.keyboard = false;
+    }
+    if nav.section != 0 {
+        st.section = section_step(st.section, nav.section);
+        st.cursor = 0;
+        st.scroll = true;
+        return;
+    }
+    match st.zone {
+        Zone::Sections => {
+            if nav.up || nav.down {
+                st.section = section_step(st.section, if nav.up { -1 } else { 1 });
+                st.cursor = 0;
+            } else if nav.right || nav.activate || nav.tab == Some(false) {
+                st.zone = Zone::Settings;
+                st.cursor = 0;
+                st.scroll = true;
+            } else if nav.back {
+                close(ctx);
+            }
+        }
+        Zone::Settings => {
+            if nav.back || (nav.tab == Some(true) && st.cursor == 0) {
+                st.zone = Zone::Sections;
+            } else if nav.tab == Some(false) {
+                st.cursor = (st.cursor + 1).min(st.count.saturating_sub(1));
+                st.scroll = true;
+                st.sub = 0;
+            } else if nav.tab == Some(true) {
+                st.cursor = st.cursor.saturating_sub(1);
+                st.scroll = true;
+                st.sub = 0;
+            } else if nav.up || nav.down {
+                // The one that lies that way on screen; in order where none was drawn yet.
+                let dir = if nav.up { Dir::Up } else { Dir::Down };
+                let to = match st.rects.get(st.cursor) {
+                    Some(from) => nearest(&st.rects, *from, dir),
+                    None if nav.down => Some((st.cursor + 1).min(st.count.saturating_sub(1))),
+                    None => Some(st.cursor.saturating_sub(1)),
+                };
+                if let Some(to) = to {
+                    st.cursor = to;
+                    st.scroll = true;
+                    st.sub = 0;
+                }
+            }
+        }
+    }
+    if st.zone == Zone::Sections {
+        // Nothing in the settings is to keep the keys meant for the sections.
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+    }
+}
+
+/// The next place the keyboard can be among the settings, at `rect`; whether it is there now.
+/// `clicked`: the pointer chose it, so the keyboard goes on from there.
+fn stop_at(ui: &egui::Ui, st: &mut State, rect: egui::Rect, clicked: bool) -> bool {
+    let n = st.next;
+    st.next += 1;
+    st.rects_now.push(rect);
+    if clicked {
+        st.cursor = n;
+        st.zone = Zone::Settings;
+    }
+    let on = st.zone == Zone::Settings && st.cursor == n;
+    if on && st.keyboard {
+        ui.painter().rect_stroke(rect.expand(3.0), 4.0, egui::Stroke::new(1.5, st.ring), egui::StrokeKind::Outside);
+        if st.scroll {
+            ui.scroll_to_rect(rect.expand(28.0), None);
+            st.scroll = false;
+        }
+    }
+    on
+}
+
+/// `stop_at` for a widget: chosen when clicked, and pressed with Space or Enter.
+fn stop(ui: &egui::Ui, st: &mut State, resp: &egui::Response) -> bool {
+    stop_at(ui, st, resp.rect, resp.clicked())
+}
+
+/// A button the keyboard can reach: clicked, or Space or Enter on it.
+fn pressed(ui: &egui::Ui, st: &mut State, resp: &egui::Response) -> bool {
+    let on = stop(ui, st, resp);
+    resp.clicked() || (on && st.nav.activate)
+}
+
+/// A one-line field the keyboard can reach: it has the typing while the keyboard is on it.
+fn field(ui: &egui::Ui, st: &mut State, resp: &egui::Response) {
+    let on = stop(ui, st, resp);
+    if on {
+        st.side_used = true;
+        if st.keyboard && !resp.has_focus() {
+            resp.request_focus();
+        }
+    } else if resp.has_focus() {
+        resp.surrender_focus();
+    }
 }
 
 thread_local! {
@@ -145,6 +404,19 @@ pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, settings: &Setti
                 recording: None,
                 key_note: None,
                 key_filter: String::new(),
+                zone: Zone::Sections,
+                cursor: 0,
+                count: 0,
+                next: 0,
+                nav: Nav::default(),
+                keyboard: false,
+                scroll: false,
+                side_used: false,
+                rects: Vec::new(),
+                rects_now: Vec::new(),
+                sub: 0,
+                to_new_action: false,
+                ring: theme.accent,
             }
         });
         if let Some(label) = SET_KEY.with(|k| k.borrow_mut().take()) {
@@ -156,10 +428,20 @@ pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, settings: &Setti
         if st.section != Section::Keys {
             st.recording = None;
         }
+        // Where the keyboard was before this frame's keys: the Right that goes into a section
+        // is not also the Right that moves along in it.
+        let mut was = st.zone;
         if st.recording.is_some() {
             record(st);
+            st.nav = Nav::default();
         } else {
             crate::keys::take_recorded();
+            st.nav = read_nav(ctx);
+            was = st.zone;
+            navigate(ctx, st);
+        }
+        if !is_open(ctx) {
+            return;
         }
         let resp = egui::Modal::new(egui::Id::new("settings"))
             // Light, so what a change does shows behind it.
@@ -168,6 +450,22 @@ pub fn show(ctx: &egui::Context, theme: &crate::browser::Theme, settings: &Setti
         if resp.should_close() {
             close(ctx);
         }
+        // Left or Right on a setting that has no use for it: the setting that lies that way, and
+        // Left with none there goes back to the sections.
+        if (st.nav.left || st.nav.right) && st.zone == Zone::Settings && was == Zone::Settings && !st.side_used {
+            let dir = if st.nav.left { Dir::Left } else { Dir::Right };
+            match st.rects.get(st.cursor).and_then(|from| nearest(&st.rects, *from, dir)) {
+                Some(to) => {
+                    st.cursor = to;
+                    st.scroll = true;
+                    st.sub = 0;
+                    ctx.request_repaint();
+                }
+                None if st.nav.left => st.zone = Zone::Sections,
+                None => {}
+            }
+        }
+        st.side_used = false;
         if let Some(wait) = flush(st, false) {
             ctx.request_repaint_after(wait);
         }
@@ -188,6 +486,10 @@ fn flush(st: &mut State, now: bool) -> Option<Duration> {
     let left = SETTLE.saturating_sub(st.last_edit.elapsed());
     if !now && !left.is_zero() {
         return Some(left);
+    }
+    // Tests drive the panel without writing the real file.
+    if cfg!(test) {
+        return None;
     }
     for key in changed {
         let value = st.draft[&key].clone();
@@ -234,6 +536,8 @@ fn panel(ui: &mut egui::Ui, st: &mut State, theme: &crate::browser::Theme) {
         ui.vertical(|ui| {
             egui::ScrollArea::vertical().max_height(size.y).auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(ui.available_width() - 12.0);
+                st.next = 0;
+                st.rects_now.clear();
                 match st.section {
                     Section::General => general(ui, st),
                     Section::Columns => columns(ui, st),
@@ -243,6 +547,9 @@ fn panel(ui: &mut egui::Ui, st: &mut State, theme: &crate::browser::Theme) {
                     Section::Actions => actions(ui, st),
                     Section::Keys => keys(ui, st),
                 }
+                st.count = st.next;
+                st.rects = std::mem::take(&mut st.rects_now);
+                st.cursor = st.cursor.min(st.count.saturating_sub(1));
             });
         });
     });
@@ -251,9 +558,13 @@ fn panel(ui: &mut egui::Ui, st: &mut State, theme: &crate::browser::Theme) {
         ui.colored_label(ui.visuals().error_fg_color, e);
     }
     ui.label(
-        egui::RichText::new("Changes are saved at once in explorer.local.jsonc. Colors and font come from the theme.")
-            .color(text.gamma_multiply(0.5))
-            .small(),
+        egui::RichText::new(if st.keyboard {
+            "Arrows: move · Tab: next · Space or Enter: turn on or off · Ctrl+PageUp/PageDown: section · Escape: back"
+        } else {
+            "Changes are saved at once in explorer.local.jsonc. Colors and font come from the theme."
+        })
+        .color(text.gamma_multiply(0.5))
+        .small(),
     );
 }
 
@@ -269,6 +580,8 @@ fn sections(ui: &mut egui::Ui, st: &mut State, theme: &crate::browser::Theme) {
         let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
         if r.clicked() {
             st.section = s;
+            st.zone = Zone::Sections;
+            st.cursor = 0;
         }
         rows.push((s, label, rect, r.hovered()));
     }
@@ -276,6 +589,9 @@ fn sections(ui: &mut egui::Ui, st: &mut State, theme: &crate::browser::Theme) {
     if let Some(to) = chosen {
         let at = crate::browser::glide_rect(ui.ctx(), egui::Id::new("settings-section-glide"), to, enabled);
         ui.painter().rect_filled(at, radius, theme.accent.gamma_multiply(0.35));
+        if st.keyboard && st.zone == Zone::Sections {
+            ui.painter().rect_stroke(to, radius, egui::Stroke::new(1.5, theme.accent), egui::StrokeKind::Inside);
+        }
     }
     let text = ui.visuals().strong_text_color();
     for (s, label, rect, hovered) in rows {
@@ -293,9 +609,8 @@ fn row(ui: &mut egui::Ui, st: &mut State, key: &str, title: &str, about: &str, c
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(title).strong());
-        if st.draft.get(key) != st.defaults.get(key)
-            && ui.small_button("↺").on_hover_text("Back to the default").clicked()
-        {
+        let reset = (st.draft.get(key) != st.defaults.get(key)).then(|| ui.small_button("↺").on_hover_text("Back to the default"));
+        if reset.is_some_and(|b| pressed(ui, st, &b)) {
             if let Some(d) = st.defaults.get(key).cloned() {
                 st.draft.insert(key.into(), d);
                 st.buffers.retain(|k, _| !k.starts_with(key));
@@ -314,7 +629,13 @@ fn checkbox(ui: &mut egui::Ui, st: &mut State, key: &str, title: &str, about: &s
     let mut on = st.draft.get(key).and_then(Value::as_bool).unwrap_or(false);
     let default = st.defaults.get(key).and_then(Value::as_bool).unwrap_or(false);
     ui.horizontal(|ui| {
-        if ui.checkbox(&mut on, egui::RichText::new(title).strong()).changed() {
+        let r = ui.checkbox(&mut on, egui::RichText::new(title).strong());
+        let mut changed = r.changed();
+        if stop(ui, st, &r) && st.nav.activate {
+            on = !on;
+            changed = true;
+        }
+        if changed {
             st.draft.insert(key.into(), json!(on));
             st.last_edit = Instant::now() - SETTLE;
         }
@@ -327,21 +648,48 @@ fn checkbox(ui: &mut egui::Ui, st: &mut State, key: &str, title: &str, about: &s
     }
 }
 
+/// One of a few, as radio buttons; Left and Right choose with the keyboard, Space goes round.
 fn choice(ui: &mut egui::Ui, st: &mut State, key: &str, options: &[(&str, &str)]) {
     let now = st.draft.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-    ui.horizontal_wrapped(|ui| {
+    let mut picked = None;
+    let r = ui.horizontal_wrapped(|ui| {
         for (value, label) in options {
             if ui.radio(now == *value, *label).clicked() {
-                st.draft.insert(key.into(), json!(value));
-                st.last_edit = Instant::now() - SETTLE;
+                picked = Some(*value);
             }
         }
     });
+    if stop_at(ui, st, r.response.rect, picked.is_some()) {
+        let at = options.iter().position(|(v, _)| *v == now).unwrap_or(0);
+        let n = options.len();
+        // Past the first or last option, the arrow goes on to what lies that way.
+        let to = if st.nav.left {
+            (at > 0).then(|| at - 1)
+        } else if st.nav.right {
+            (at + 1 < n).then_some(at + 1)
+        } else if st.nav.activate {
+            Some((at + 1) % n)
+        } else {
+            None
+        };
+        if (st.nav.left || st.nav.right) && to.is_some() {
+            st.side_used = true;
+        }
+        if let Some(to) = to {
+            picked = Some(options[to].0);
+        }
+    }
+    if let Some(value) = picked {
+        st.draft.insert(key.into(), json!(value));
+        st.last_edit = Instant::now() - SETTLE;
+    }
 }
 
 fn text_field(ui: &mut egui::Ui, st: &mut State, key: &str, hint: &str) {
     let mut t = st.draft.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-    if ui.add(egui::TextEdit::singleline(&mut t).hint_text(hint).desired_width(320.0)).changed() {
+    let r = ui.add(egui::TextEdit::singleline(&mut t).hint_text(hint).desired_width(320.0));
+    field(ui, st, &r);
+    if r.changed() {
         st.draft.insert(key.into(), json!(t));
         st.last_edit = Instant::now();
     }
@@ -351,12 +699,15 @@ fn text_field(ui: &mut egui::Ui, st: &mut State, key: &str, hint: &str) {
 fn words_field(ui: &mut egui::Ui, st: &mut State, key: &str, hint: &str) {
     let now = || st.draft.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
     let initial = now();
-    let buf = st.buffers.entry(key.into()).or_insert(initial);
-    if ui.add(egui::TextEdit::singleline(buf).hint_text(hint).desired_width(320.0)).changed() {
+    let mut buf = st.buffers.entry(key.into()).or_insert(initial).clone();
+    let r = ui.add(egui::TextEdit::singleline(&mut buf).hint_text(hint).desired_width(320.0));
+    field(ui, st, &r);
+    if r.changed() {
         let words: Vec<String> = buf.split_whitespace().map(String::from).collect();
         st.draft.insert(key.into(), json!(words));
         st.last_edit = Instant::now();
     }
+    st.buffers.insert(key.into(), buf);
 }
 
 fn general(ui: &mut egui::Ui, st: &mut State) {
@@ -367,7 +718,8 @@ fn general(ui: &mut egui::Ui, st: &mut State) {
             ui.label(egui::RichText::new(format!("Now: {}", crate::model::format_mtime(Some(std::time::SystemTime::now()), &f))).weak());
             ui.add_space(12.0);
             for preset in ["%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M", "%m/%d/%Y %I:%M %p"] {
-                if ui.small_button(preset).clicked() {
+                let b = ui.small_button(preset);
+                if pressed(ui, st, &b) {
                     st.draft.insert("dateFormat".into(), json!(preset));
                     st.last_edit = Instant::now() - SETTLE;
                 }
@@ -388,7 +740,13 @@ fn columns(ui: &mut egui::Ui, st: &mut State) {
         egui::Grid::new("settings-columns").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
             for (i, (id, label)) in COLUMNS.iter().enumerate() {
                 let mut on = list.iter().any(|c| c == id);
-                if ui.checkbox(&mut on, *label).changed() {
+                let r = ui.checkbox(&mut on, *label);
+                let mut changed_here = r.changed();
+                if stop(ui, st, &r) && st.nav.activate {
+                    on = !on;
+                    changed_here = true;
+                }
+                if changed_here {
                     if on {
                         list.push(id.to_string());
                     } else {
@@ -419,22 +777,33 @@ fn icons(ui: &mut egui::Ui, st: &mut State) {
         let mut list: Vec<String> = st.draft.get("iconThemes").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
         let mut changed = false;
         let mut action: Option<(usize, i32)> = None;
+        let n = list.len();
         for (i, name) in list.iter().enumerate() {
-            ui.horizontal(|ui| {
+            let r = ui.horizontal(|ui| {
                 ui.label(name);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Every row has all three, grayed where they cannot act, so they line up.
-                    if mark(ui, Glyph::Cross, true, "Remove") {
+                    if mark(ui, Glyph::Cross, true, "Remove (Delete)") {
                         action = Some((i, 0));
                     }
-                    if mark(ui, Glyph::ChevronDown, i + 1 < list.len(), "Move down") {
+                    if mark(ui, Glyph::ChevronDown, i + 1 < n, "Move down (Ctrl+Down)") {
                         action = Some((i, 1));
                     }
-                    if mark(ui, Glyph::Up, i > 0, "Move up") {
+                    if mark(ui, Glyph::Up, i > 0, "Move up (Ctrl+Up)") {
                         action = Some((i, -1));
                     }
                 });
             });
+            if stop_at(ui, st, r.response.rect, false) {
+                if st.nav.delete || st.nav.backspace {
+                    action = Some((i, 0));
+                } else if st.nav.shift_item < 0 && i > 0 || st.nav.shift_item > 0 && i + 1 < n {
+                    action = Some((i, st.nav.shift_item));
+                    // The keyboard goes with the theme it moves.
+                    st.cursor = (st.cursor as i32 + st.nav.shift_item) as usize;
+                    st.scroll = true;
+                }
+            }
         }
         if let Some((i, step)) = action {
             match step {
@@ -448,9 +817,14 @@ fn icons(ui: &mut egui::Ui, st: &mut State) {
         if list.is_empty() {
             ui.label(egui::RichText::new("Vanta Round (Vanta Sharp when the theme's corners are square), then the desktop's").weak());
         }
-        egui::ComboBox::from_id_salt("settings-add-theme").selected_text("Add a theme...").show_ui(ui, |ui| {
-            for name in std::iter::once("desktop".to_string()).chain(st.themes.iter().cloned()) {
-                if !list.contains(&name) && crate::browser::selectable(ui, false, &name).clicked() {
+        // The ones not in the list, each a button, so the keyboard reaches them as it does the rest.
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Add").weak());
+        let offered: Vec<String> = std::iter::once("desktop".to_string()).chain(st.themes.iter().cloned()).filter(|t| !list.contains(t)).collect();
+        ui.horizontal_wrapped(|ui| {
+            for name in offered {
+                let b = ui.button(format!("+ {name}"));
+                if pressed(ui, st, &b) {
                     list.push(name);
                     changed = true;
                 }
@@ -500,17 +874,32 @@ fn actions(ui: &mut egui::Ui, st: &mut State) {
                 ui.label("Name");
                 ui.horizontal(|ui| {
                     let mut name = a.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                    if ui.add(egui::TextEdit::singleline(&mut name).desired_width(260.0)).changed() {
+                    let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(260.0));
+                    if std::mem::take(&mut st.to_new_action) && i + 1 == n {
+                        st.zone = Zone::Settings;
+                        st.cursor = st.next;
+                        st.scroll = true;
+                        st.keyboard = true;
+                    }
+                    let first = st.next;
+                    field(ui, st, &r);
+                    if r.changed() {
                         a["name"] = json!(name);
                         typed = true;
                     }
-                    if mark(ui, Glyph::Cross, true, "Remove") {
+                    // Ctrl+Up and Ctrl+Down on any of its fields move it.
+                    let step = st.nav.shift_item;
+                    if st.zone == Zone::Settings && (first..first + 4).contains(&st.cursor) && (step < 0 && i > 0 || step > 0 && i + 1 < n) {
+                        action = Some((i, step));
+                    }
+                    let r = mark_response(ui, Glyph::Cross, true, "Remove");
+                    if pressed(ui, st, &r) {
                         action = Some((i, 0));
                     }
-                    if mark(ui, Glyph::ChevronDown, i + 1 < n, "Move down") {
+                    if mark(ui, Glyph::ChevronDown, i + 1 < n, "Move down (Ctrl+Down)") {
                         action = Some((i, 1));
                     }
-                    if mark(ui, Glyph::Up, i > 0, "Move up") {
+                    if mark(ui, Glyph::Up, i > 0, "Move up (Ctrl+Up)") {
                         action = Some((i, -1));
                     }
                 });
@@ -522,17 +911,22 @@ fn actions(ui: &mut egui::Ui, st: &mut State) {
                     Some(Value::Array(argv)) => shell_line(argv),
                     _ => String::new(),
                 };
-                let buf = st.buffers.entry(key).or_insert(initial);
-                if ui.add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace)).changed() {
+                let mut buf = st.buffers.entry(key.clone()).or_insert(initial).clone();
+                let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                field(ui, st, &r);
+                if r.changed() {
                     a["command"] = json!(buf.clone());
                     typed = true;
                 }
+                st.buffers.insert(key, buf);
                 ui.end_row();
                 ui.label("On");
                 let key = format!("actions#on#{i}");
                 let initial = a.get("on").and_then(Value::as_array).map(|o| o.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                let buf = st.buffers.entry(key).or_insert(initial);
-                if ui.add(egui::TextEdit::singleline(buf).hint_text("anything").desired_width(260.0)).changed() {
+                let mut buf = st.buffers.entry(key.clone()).or_insert(initial).clone();
+                let r = ui.add(egui::TextEdit::singleline(&mut buf).hint_text("anything").desired_width(260.0));
+                field(ui, st, &r);
+                if r.changed() {
                     let on: Vec<String> = buf.split([',', ' ']).map(str::trim).filter(|w| !w.is_empty()).map(String::from).collect();
                     if on.is_empty() {
                         if let Some(o) = a.as_object_mut() {
@@ -543,6 +937,7 @@ fn actions(ui: &mut egui::Ui, st: &mut State) {
                     }
                     typed = true;
                 }
+                st.buffers.insert(key, buf);
                 ui.end_row();
             });
         });
@@ -562,16 +957,34 @@ fn actions(ui: &mut egui::Ui, st: &mut State) {
         // The fields are the rows' by place: made again from the list.
         st.buffers.retain(|k, _| !k.starts_with("actions#"));
         changed = true;
+        // The keyboard goes with the action it moves: three fields and a mark further.
+        if let Some(step) = action.map(|a| a.1).filter(|s| *s != 0) {
+            st.cursor = (st.cursor as i32 + step * 4).max(0) as usize;
+            st.scroll = true;
+        }
     }
     ui.add_space(8.0);
-    if ui.button("Add an action").clicked() {
+    let b = ui.button("Add an action");
+    if pressed(ui, st, &b) {
         list.push(json!({ "name": "New action", "command": "" }));
         changed = true;
+        st.to_new_action = true;
     }
     if changed || typed {
         st.draft.insert("actions".into(), Value::Array(list));
         st.last_edit = if typed { Instant::now() } else { Instant::now() - SETTLE };
     }
+}
+
+/// `mark`, giving its response, for one the keyboard can reach.
+fn mark_response(ui: &mut egui::Ui, glyph: Glyph, enabled: bool, tip: &str) -> egui::Response {
+    let text = ui.visuals().strong_text_color();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, 2.0, crate::glyph::hover_wash(ui));
+    }
+    crate::glyph::paint(ui.painter(), rect, glyph, if resp.hovered() { text } else { text.gamma_multiply(0.7) });
+    resp.on_hover_text(tip)
 }
 
 /// A small drawn mark as a button: the font may not have ✕ or the arrows.
@@ -670,12 +1083,16 @@ fn record(st: &mut State) {
 
 fn keys(ui: &mut egui::Ui, st: &mut State) {
     ui.label(egui::RichText::new("Keys").strong());
-    ui.label(egui::RichText::new("The palette's commands and your actions, with their keys. Click a key to change it, + to add one, ✕ to take it away; ↺ gives a command its own keys back. A key goes with Ctrl or Alt, or is F1 to F12, Delete or Insert.").weak());
+    ui.label(egui::RichText::new("The palette's commands and your actions, with their keys. Click a key to change it, + to add one, ✕ to take it away; ↺ gives a command its own keys back. A key goes with Ctrl or Alt, or is F1 to F12, Delete or Insert. With the keyboard: Left and Right choose a key or +, Enter sets it, Delete takes it away, Backspace gives the command its own keys back.").weak());
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut st.key_filter).hint_text("Find a command").desired_width(260.0));
+        let mut filter = std::mem::take(&mut st.key_filter);
+        let r = ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Find a command").desired_width(260.0));
+        st.key_filter = filter;
+        field(ui, st, &r);
         let set = own_keys(st);
-        if !set.is_empty() && ui.button("All back to their own").clicked() {
+        let all_back = (!set.is_empty()).then(|| ui.button("All back to their own"));
+        if all_back.is_some_and(|b| pressed(ui, st, &b)) {
             put_keys(st, &Default::default());
             st.recording = None;
             st.key_note = None;
@@ -708,34 +1125,76 @@ fn keys(ui: &mut egui::Ui, st: &mut State) {
             if *is_action {
                 name = name.italics();
             }
-            ui.label(name);
-            ui.horizontal(|ui| {
+            // The keyboard is on this command: which of its keys, or the + (`sub`).
+            let on = st.zone == Zone::Settings && st.cursor == st.next && st.recording.is_none();
+            let at = st.sub.min(keys.len());
+            let ring = st.keyboard && on;
+            let ring_color = st.ring;
+            let mut parts: Vec<egui::Rect> = Vec::new();
+            let mut clicked = false;
+            let name_r = ui.label(name);
+            let row = ui.horizontal(|ui| {
                 for (i, k) in keys.iter().enumerate() {
                     let waiting = st.recording.as_ref().is_some_and(|(l, at)| l == label && *at == Some(i));
                     let shown = if waiting { "Press a key...".to_string() } else { k.clone() };
-                    if ui.add(egui::Button::new(egui::RichText::new(shown).monospace()).selected(waiting)).on_hover_text("Click, then press the new key").clicked() {
+                    let b = ui.add(egui::Button::new(egui::RichText::new(shown).monospace()).selected(waiting)).on_hover_text("Click, then press the new key");
+                    parts.push(b.rect);
+                    if b.clicked() {
                         start = Some((label.clone(), Some(i)));
+                        clicked = true;
                     }
                     if mark(ui, Glyph::Cross, true, "Take this key away") {
                         let mut rest = keys.clone();
                         rest.remove(i);
                         change = Some((label.clone(), rest));
+                        clicked = true;
                     }
                 }
                 let adding = st.recording.as_ref().is_some_and(|(l, at)| l == label && at.is_none());
                 if adding {
-                    ui.add(egui::Button::new(egui::RichText::new("Press a key...").monospace()).selected(true));
-                } else if ui.small_button("+").on_hover_text("Add a key").clicked() {
-                    start = Some((label.clone(), None));
+                    let b = ui.add(egui::Button::new(egui::RichText::new("Press a key...").monospace()).selected(true));
+                    parts.push(b.rect);
+                } else {
+                    let b = ui.small_button("+").on_hover_text("Add a key");
+                    parts.push(b.rect);
+                    if b.clicked() {
+                        start = Some((label.clone(), None));
+                        clicked = true;
+                    }
                 }
                 if set.contains_key(label) && !*is_action && ui.small_button("↺").on_hover_text(if own.is_empty() { "No key, as it was".to_string() } else { format!("Back to {}", own.join(", ")) }).clicked() {
                     change = Some((label.clone(), own.clone()));
+                    clicked = true;
                 }
                 if keys.is_empty() && !adding {
                     ui.label(egui::RichText::new("none").color(weak));
                 }
             });
             ui.end_row();
+            let _ = stop_at(ui, st, name_r.rect.union(row.response.rect), clicked);
+            if ring {
+                if let Some(r) = parts.get(at) {
+                    ui.painter().rect_stroke(r.expand(2.0), 3.0, egui::Stroke::new(1.5, ring_color), egui::StrokeKind::Outside);
+                }
+            }
+            if on {
+                let nav = st.nav;
+                if nav.left && at > 0 {
+                    st.sub = at - 1;
+                    st.side_used = true;
+                } else if nav.right && at < keys.len() {
+                    st.sub = at + 1;
+                    st.side_used = true;
+                } else if nav.activate {
+                    start = Some((label.clone(), (at < keys.len()).then_some(at)));
+                } else if nav.delete && at < keys.len() {
+                    let mut rest = keys.clone();
+                    rest.remove(at);
+                    change = Some((label.clone(), rest));
+                } else if nav.backspace && set.contains_key(label) && !*is_action {
+                    change = Some((label.clone(), own.clone()));
+                }
+            }
         }
     });
     if st.recording.is_some() {
@@ -831,6 +1290,69 @@ mod tests {
         assert_eq!(shell_line(argv.as_array().unwrap()), "kitty --directory {dir} nvim .");
         let argv = json!(["echo", "it's {name} here", ""]);
         assert_eq!(shell_line(argv.as_array().unwrap()), r"echo 'it'\''s '{name}' here' ''");
+    }
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    /// The arrows go by where things are: in two columns Right goes across, Down goes down the
+    /// same column, and from the last of the right one down to the next line on the left.
+    #[test]
+    fn the_arrows_go_where_things_lie() {
+        use super::{nearest, Dir};
+        let r = |x: f32, y: f32, w: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, 20.0));
+        // Type | Extension, Created | Accessed, Usage bar, then a setting under them.
+        let rects = [r(0.0, 0.0, 60.0), r(260.0, 0.0, 90.0), r(0.0, 28.0, 80.0), r(260.0, 28.0, 90.0), r(0.0, 56.0, 100.0), r(0.0, 100.0, 150.0)];
+        assert_eq!(nearest(&rects, rects[0], Dir::Right), Some(1));
+        assert_eq!(nearest(&rects, rects[1], Dir::Left), Some(0));
+        assert_eq!(nearest(&rects, rects[0], Dir::Down), Some(2));
+        assert_eq!(nearest(&rects, rects[1], Dir::Down), Some(3));
+        assert_eq!(nearest(&rects, rects[3], Dir::Down), Some(4));
+        assert_eq!(nearest(&rects, rects[3], Dir::Up), Some(1));
+        assert_eq!(nearest(&rects, rects[4], Dir::Right), None);
+        assert_eq!(nearest(&rects, rects[0], Dir::Left), None);
+        assert_eq!(nearest(&rects, rects[0], Dir::Up), None);
+        assert_eq!(nearest(&rects, rects[5], Dir::Down), None);
+    }
+
+    fn press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// With the keyboard alone: Down to Columns, Right into it, Space turns the first column on
+    /// (once, not twice), Escape goes back to the sections and Escape again closes the panel.
+    #[test]
+    fn the_settings_are_reached_with_the_keyboard() {
+        let ctx = egui::Context::default();
+        let theme = crate::browser::Theme::from_config(&crate::config::Config::default());
+        let settings = crate::settings::Settings::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| super::show(ui.ctx(), &theme, &settings)).drop_without_applying_deltas();
+        };
+        let columns = || super::STATE.with(|s| s.borrow().as_ref().map(|st| st.draft.get("columns").cloned()).flatten());
+        let none = egui::Modifiers::NONE;
+        super::open(&ctx);
+        frame(vec![]);
+        let before = columns();
+        frame(vec![press(egui::Key::ArrowDown, none)]);
+        assert!(super::STATE.with(|s| s.borrow().as_ref().unwrap().section == super::Section::Columns));
+        frame(vec![press(egui::Key::ArrowRight, none)]);
+        frame(vec![]);
+        frame(vec![press(egui::Key::Space, none)]);
+        for _ in 0..4 {
+            frame(vec![]);
+        }
+        let after = columns();
+        let has_type = |v: &Option<serde_json::Value>| v.as_ref().and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|c| c == "type"));
+        assert_ne!(has_type(&before), has_type(&after), "Space turned Type over once: {before:?} -> {after:?}");
+        frame(vec![press(egui::Key::Escape, none)]);
+        assert!(super::is_open(&ctx));
+        assert!(super::STATE.with(|s| s.borrow().as_ref().unwrap().zone == super::Zone::Sections));
+        frame(vec![press(egui::Key::Escape, none)]);
+        frame(vec![]);
+        assert!(!super::is_open(&ctx));
     }
 }
 
