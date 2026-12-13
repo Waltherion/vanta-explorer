@@ -32,6 +32,9 @@ pub struct Properties {
     /// For a single regular file: its SHA-256, asked for with a button and worked out by
     /// coreutils' `sha256sum` on a thread of its own, so a big file does not hold the window up.
     checksum: Checksum,
+    /// The text on the clipboard, read once the checksum is worked out (None: not read yet),
+    /// to compare with a SHA-256 copied from where the file came from.
+    clip: Option<Option<String>>,
 }
 
 /// The checksum line's state.
@@ -42,6 +45,14 @@ enum Checksum {
     Ready,
     Working(std::sync::mpsc::Receiver<Result<String, String>>),
     Done(Result<String, String>),
+}
+
+/// Whether `clip` holds the same SHA-256 as `hex`: None when it holds no SHA-256 at all. Taken
+/// as `sha256sum` writes it too (digest, then the name), and in either case of letters.
+fn compare_digest(hex: &str, clip: Option<&str>) -> Option<bool> {
+    let first = clip?.split_whitespace().next()?;
+    let first = first.strip_prefix("sha256:").unwrap_or(first);
+    (first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit())).then(|| first.eq_ignore_ascii_case(hex))
 }
 
 /// SHA-256 of `path` as `sha256sum` prints it, the hex digest alone.
@@ -87,7 +98,7 @@ impl Properties {
         let editable = single.then(|| std::fs::symlink_metadata(&paths[0]).ok()).flatten().filter(owned_and_not_a_link).map(|m| (paths[0].clone(), m.is_dir()));
         let mode = editable.as_ref().and_then(|(p, _)| mode_of(p)).unwrap_or(0);
         let checksum = if single && std::fs::metadata(&paths[0]).is_ok_and(|m| m.is_file()) { Checksum::Ready } else { Checksum::None };
-        Self { paths, rows, folders: size, file_bytes, file_count, has_folders, mime, editable, seen: mode, shown: mode, checksum }
+        Self { paths, rows, folders: size, file_bytes, file_count, has_folders, mime, editable, seen: mode, shown: mode, checksum, clip: None }
     }
 
     /// Reads the permission bits again; when they changed on disk, the boxes and the lines
@@ -114,7 +125,17 @@ impl Properties {
     }
 
     /// Draws the window; false once it is closed.
-    pub fn show(&mut self, ctx: &egui::Context, accent: egui::Color32) -> (bool, Wants) {
+    /// The checksum is worked out and the clipboard not yet read for it.
+    pub fn wants_clipboard(&self) -> bool {
+        matches!(self.checksum, Checksum::Done(Ok(_))) && self.clip.is_none()
+    }
+
+    /// The clipboard's text, for `wants_clipboard`.
+    pub fn set_clipboard(&mut self, text: Option<String>) {
+        self.clip = Some(text);
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, accent: egui::Color32, error: egui::Color32) -> (bool, Wants) {
         let mut open = true;
         let mut close = false;
         let mut wants = Wants::Nothing;
@@ -196,6 +217,21 @@ impl Properties {
                                 ui.add(egui::Label::new(egui::RichText::new(hex).color(text).monospace().small()).selectable(true));
                                 if ui.small_button("Copy").clicked() {
                                     ui.ctx().copy_text(hex.clone());
+                                }
+                                match self.clip.as_ref().map(|c| compare_digest(hex, c.as_deref())) {
+                                    Some(Some(true)) => {
+                                        ui.label(egui::RichText::new("\u{2714} matches the copied checksum").color(accent));
+                                    }
+                                    Some(Some(false)) => {
+                                        ui.label(egui::RichText::new("\u{2718} does not match the copied checksum").color(error));
+                                    }
+                                    Some(None) => {
+                                        // Copied after the checksum was worked out: looked at again.
+                                        if ui.small_button("Compare").on_hover_text("Compare with a SHA-256 on the clipboard").clicked() {
+                                            self.clip = None;
+                                        }
+                                    }
+                                    None => {}
                                 }
                             }
                             Checksum::Done(Err(e)) => {
@@ -490,6 +526,18 @@ fn default_app(mime: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A copied SHA-256 is found in either case of letters and as sha256sum writes it.
+    #[test]
+    fn a_copied_checksum_is_compared() {
+        let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(super::compare_digest(hex, Some(hex)), Some(true));
+        assert_eq!(super::compare_digest(hex, Some(&format!("  {}  file.iso\n", hex.to_uppercase()))), Some(true));
+        assert_eq!(super::compare_digest(hex, Some(&format!("sha256:{hex}"))), Some(true));
+        assert_eq!(super::compare_digest(hex, Some(&hex.replace('b', "c"))), Some(false));
+        assert_eq!(super::compare_digest(hex, Some("hello")), None);
+        assert_eq!(super::compare_digest(hex, None), None);
+    }
     use super::*;
 
     #[test]

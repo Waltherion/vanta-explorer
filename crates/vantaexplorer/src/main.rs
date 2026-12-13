@@ -259,6 +259,7 @@ fn main() -> Result<()> {
             pending_conflict: None,
             pending_error: None,
             clipboard: None,
+            pastable: None,
             open_with: None,
             properties: None,
             batch_rename: None,
@@ -362,6 +363,8 @@ struct OpsState {
     pending_error: Option<(u64, String, String, std::sync::mpsc::Sender<fileops::ErrorAnswer>)>,
     drop_menu: Option<(Vec<std::path::PathBuf>, std::path::PathBuf, egui::Pos2)>,
     clipboard: Option<(Vec<std::path::PathBuf>, bool)>,
+    /// A picture or text on the clipboard (and no files): pasted as a new file.
+    pastable: Option<vanta_wl::dnd::Pastable>,
     open_with: Option<OpenWithState>,
     /// The Properties window, when one is open.
     properties: Option<props::Properties>,
@@ -1599,6 +1602,11 @@ fn draw(
         Some(d) => d.clipboard_has_files(),
         None => app_ops.clipboard.is_some(),
     };
+    app_ops.pastable = if clipboard_filled { None } else { gfx.dnd.as_mut().and_then(|d| d.clipboard_kind()) };
+    // Properties compares a worked-out SHA-256 with one copied, read once when it is done.
+    if let Some(p) = app_ops.properties.as_mut().filter(|p| p.wants_clipboard()) {
+        p.set_clipboard(gfx.dnd.as_mut().and_then(|d| d.clipboard()));
+    }
     // Files put on the clipboard this frame: their paths go with them as text, so the "copy
     // the paths" text the browser asks for alongside must not replace them.
     let mut files_on_clipboard = false;
@@ -1714,7 +1722,9 @@ fn draw(
                     Some(d) => d.clipboard_files(),
                     None => app_ops.clipboard.clone(),
                 };
-                if let Some((paths, cut)) = files {
+                if files.is_none() && app_ops.pastable.is_some() {
+                    paste_as_file(gfx, ws, app_ops, &dest);
+                } else if let Some((paths, cut)) = files {
                     app_ops.ops.submit(fileops::Request::new(if cut {
                             fileops::OpKind::Move
                         } else {
@@ -2326,6 +2336,7 @@ fn app_ui(
         thumbs,
         actions: actions_out,
         clipboard_filled: clipboard_filled_flag,
+        clipboard_pastable: app_ops.pastable.is_some(),
         cut: cut_paths,
         dir_size,
         // An open menu has the keyboard too: its arrows and Enter are not the list's. So does
@@ -2982,6 +2993,45 @@ fn inverse_request(rec: &fileops::UndoRecord) -> Option<fileops::Request> {
 /// Why links to `sources` cannot be made in `dest`, if they cannot: the trash holds only what
 /// was trashed, an archive is not changed from here, and a link to what is in an archive (or
 /// unpacked from one for the clipboard) would point at nothing that lasts.
+fn paste_as_file(gfx: &mut Gfx, ws: &mut panes::Workspace, app_ops: &mut OpsState, dest: &std::path::Path) {
+    let toast = |app_ops: &mut OpsState, msg: String| app_ops.toast = Some((msg, std::time::Instant::now()));
+    if ws.active_pane().tab_ref().admin || archive::split(dest).is_some() {
+        toast(app_ops, "A picture or text is pasted as a file only in a folder of your own".into());
+        return;
+    }
+    let Some(d) = gfx.dnd.as_mut() else { return };
+    let made = match app_ops.pastable {
+        Some(vanta_wl::dnd::Pastable::Image) => match d.clipboard_image() {
+            Some((bytes, ext)) => fileops::new_with_contents(dest, &format!("Pasted image.{ext}"), &bytes),
+            None => Err("the picture did not come through".into()),
+        },
+        Some(vanta_wl::dnd::Pastable::Text) => match d.clipboard() {
+            Some(text) => fileops::new_with_contents(dest, "Pasted text.txt", text.as_bytes()),
+            None => Err("the text did not come through".into()),
+        },
+        None => return,
+    };
+    let made = made.map_err(|e| format!("Could not paste: {e}"));
+    // Marked and put into rename where it shows; undone with Ctrl+Z like a new file.
+    let tab = ws.active_pane().tab();
+    let action = if tab.path() == dest {
+        browser::rename_created(tab, made)
+    } else {
+        match made {
+            Ok(p) => browser::Action::RecordCreated(p),
+            Err(e) => browser::Action::Toast(e),
+        }
+    };
+    match action {
+        browser::Action::RecordCreated(path) => {
+            app_ops.undo.push(fileops::UndoRecord { action: fileops::UndoAction::Copied(vec![path]), displaced: Vec::new(), emptied: Vec::new() });
+            app_ops.redo.clear();
+        }
+        browser::Action::Toast(e) => toast(app_ops, e),
+        _ => {}
+    }
+}
+
 fn link_refusal(sources: &[std::path::PathBuf], dest: &std::path::Path) -> Option<&'static str> {
     if fileops::in_trash(dest) {
         Some("Links cannot be made in the trash")
@@ -3418,7 +3468,7 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
         }
     }
     if let Some(mut p) = app_ops.properties.take() {
-        let (open, wants) = p.show(ctx, theme.accent_text);
+        let (open, wants) = p.show(ctx, theme.accent_text, theme.error);
         if open {
             app_ops.properties = Some(p);
         }

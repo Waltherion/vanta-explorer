@@ -460,10 +460,67 @@ impl Dnd {
         (!paths.is_empty()).then_some((paths, cut))
     }
 
+    /// What the clipboard holds when it is not files: a picture, else text. Says so from the
+    /// formats alone, without reading anything, so it is cheap enough for every frame.
+    pub fn clipboard_kind(&mut self) -> Option<Pastable> {
+        if self.state.clipboard_source.is_some() {
+            if self.state.clipboard_files.is_some() {
+                return None;
+            }
+            return self.state.clipboard_formats.iter().any(|(m, _)| m == TEXT_UTF8).then_some(Pastable::Text);
+        }
+        let (_, mimes) = self.foreign_clipboard()?;
+        if mimes.iter().any(|m| m == GNOME_FILES || m == URI_LIST) {
+            return None;
+        }
+        if image_format(&mimes).is_some() {
+            Some(Pastable::Image)
+        } else if CLIPBOARD_FORMATS.iter().any(|f| mimes.iter().any(|m| m == *f)) {
+            Some(Pastable::Text)
+        } else {
+            None
+        }
+    }
+
+    /// The picture on the clipboard, as its owner writes it, with the extension that format
+    /// takes. Waits up to two seconds, since a large picture takes a while to come through.
+    pub fn clipboard_image(&mut self) -> Option<(Vec<u8>, &'static str)> {
+        let (offer, mimes) = self.foreign_clipboard()?;
+        let (mime, ext) = image_format(&mimes)?;
+        let (mut reader, writer) = std::io::pipe().ok()?;
+        offer.receive(mime.to_string(), std::os::fd::AsFd::as_fd(&writer));
+        drop(writer);
+        let _ = self.conn.flush();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if reader.read_to_end(&mut bytes).is_ok() {
+                let _ = tx.send(bytes);
+            }
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2)).ok().filter(|b| !b.is_empty()).map(|b| (b, ext))
+    }
+
     /// True while a drop is waiting for its paths, so the loop should come back soon.
     pub fn waiting(&self) -> bool {
         self.state.incoming.as_ref().is_some_and(|i| i.reading.is_some())
     }
+}
+
+/// What the clipboard holds that can be pasted as a new file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pastable {
+    Image,
+    Text,
+}
+
+/// Picture formats a clipboard can hold, best first, with the extension each is saved with.
+const IMAGE_FORMATS: [(&str, &str); 6] =
+    [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp"), ("image/avif", "avif"), ("image/gif", "gif"), ("image/bmp", "bmp")];
+
+/// The best picture format among `mimes`, and its extension.
+fn image_format(mimes: &[String]) -> Option<(&'static str, &'static str)> {
+    IMAGE_FORMATS.iter().copied().find(|(f, _)| mimes.iter().any(|m| m == f))
 }
 
 /// The local files in a `text/uri-list` (RFC 2483): one URI per line, `#` lines are comments.

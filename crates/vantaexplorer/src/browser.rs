@@ -629,6 +629,8 @@ pub struct View<'a> {
     pub thumbs: &'a std::cell::RefCell<crate::thumbs::Thumbs>,
     pub actions: &'a std::cell::RefCell<Vec<Action>>,
     pub clipboard_filled: bool,
+    /// A picture or text, and no files, is on the clipboard: Paste makes a new file of it.
+    pub clipboard_pastable: bool,
     /// Files cut to the clipboard, drawn faded until they are pasted.
     pub cut: &'a std::collections::HashSet<std::path::PathBuf>,
     pub dir_size: &'a crate::dir_size::DirSize,
@@ -3347,7 +3349,7 @@ pub fn create_from_template(tab: &mut crate::panes::Tab, template: &std::path::P
 
 /// What was just made, marked and put into rename, with the record that lets Ctrl+Z trash it;
 /// or why it could not be made.
-fn rename_created(tab: &mut crate::panes::Tab, result: Result<PathBuf, String>) -> Action {
+pub fn rename_created(tab: &mut crate::panes::Tab, result: Result<PathBuf, String>) -> Action {
     match result {
         Ok(path) => {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -3624,6 +3626,7 @@ fn entry_context_menu(
         publish_paths(ui.ctx(), &paths);
         ui.close();
     }
+    copy_path_as_menu(ui, &paths);
     if ui.button("Cut").clicked() {
         publish_paths(ui.ctx(), &paths);
         push(Action::SetClipboard { paths: paths.clone(), cut: true });
@@ -3767,7 +3770,7 @@ fn folder_context_menu(ui: &mut egui::Ui, tab: &mut crate::panes::Tab, view: &Vi
             }
         });
     }
-    if ui.add_enabled(view.clipboard_filled, egui::Button::new("Paste")).clicked() {
+    if ui.add_enabled(view.clipboard_filled || view.clipboard_pastable, egui::Button::new("Paste")).clicked() {
         view.actions.borrow_mut().push(Action::Paste { dest: here.clone() });
         ui.close();
     }
@@ -3802,6 +3805,7 @@ fn folder_context_menu(ui: &mut egui::Ui, tab: &mut crate::panes::Tab, view: &Vi
         publish_paths(ui.ctx(), std::slice::from_ref(&here));
         ui.close();
     }
+    copy_path_as_menu(ui, std::slice::from_ref(&here));
     if ui
         .button("Open Terminal Here")
         .on_hover_text(format!("{} (F4)", view.settings.terminal_command().map_or_else(|| "no terminal".to_string(), |(t, _)| t)))
@@ -3888,6 +3892,76 @@ fn hdr_badge(p: &egui::Painter, picture: egui::Rect, theme: &Theme, alpha: f32) 
     let rect = egui::Rect::from_min_size(picture.max - size - egui::vec2(inset, inset), size);
     p.rect_filled(rect, h * 0.3, theme.accent.gamma_multiply(0.92 * alpha));
     p.galley(rect.center() - galley.size() * 0.5, galley, ink);
+}
+
+/// The other ways "Copy path as" writes a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathForm {
+    /// `~/` for the home folder.
+    Home,
+    /// `file:///…`, percent-encoded.
+    Uri,
+    /// From the git repository's top folder.
+    Git,
+    /// `[name](file:///…)`.
+    Markdown,
+    /// `[[name]]`, inside an Obsidian vault.
+    Wikilink,
+}
+
+/// The folder above `path` (or `path` itself) that holds `marker`.
+fn root_with(path: &std::path::Path, marker: &str) -> Option<PathBuf> {
+    path.ancestors().find(|a| a.join(marker).exists()).map(std::path::Path::to_path_buf)
+}
+
+/// `path` written as `form`, or None when it has no such form (not in a git repository or a
+/// vault, or not under the home folder).
+fn path_as(form: PathForm, path: &std::path::Path, home: Option<&std::path::Path>) -> Option<String> {
+    let name = || path.file_name().map(|n| n.to_string_lossy().into_owned());
+    match form {
+        PathForm::Home => {
+            let rest = path.strip_prefix(home?).ok()?;
+            Some(if rest.as_os_str().is_empty() { "~".into() } else { format!("~/{}", rest.to_string_lossy()) })
+        }
+        PathForm::Uri => vanta_wl::dnd::file_uri(path),
+        PathForm::Git => {
+            let root = root_with(path, ".git")?;
+            let rest = path.strip_prefix(&root).ok()?;
+            Some(if rest.as_os_str().is_empty() { ".".into() } else { rest.to_string_lossy().into_owned() })
+        }
+        PathForm::Markdown => Some(format!("[{}]({})", name()?.replace(['[', ']'], ""), vanta_wl::dnd::file_uri(path)?)),
+        PathForm::Wikilink => {
+            root_with(path, ".obsidian")?;
+            let name = name()?;
+            // A note is linked by its name alone; anything else with its extension.
+            Some(format!("[[{}]]", name.strip_suffix(".md").unwrap_or(&name)))
+        }
+    }
+}
+
+/// "Copy path as": the marked paths in another form, one a line. Only the forms every one of
+/// them has are offered.
+fn copy_path_as_menu(ui: &mut egui::Ui, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    submenu(ui, "Copy path as", |ui| {
+        for (form, label) in [
+            (PathForm::Home, "With ~"),
+            (PathForm::Uri, "file:// URI"),
+            (PathForm::Git, "From the git root"),
+            (PathForm::Markdown, "Markdown link"),
+            (PathForm::Wikilink, "Obsidian link"),
+        ] {
+            let Some(lines) = paths.iter().map(|p| path_as(form, p, home.as_deref())).collect::<Option<Vec<_>>>() else { continue };
+            let text = lines.join("\n");
+            if ui.button(label).on_hover_text(&text).clicked() {
+                ui.ctx().copy_text(text);
+                ui.close();
+            }
+        }
+    });
 }
 
 fn publish_paths(ctx: &egui::Context, paths: &[std::path::PathBuf]) {
@@ -4061,7 +4135,7 @@ fn handle_shortcuts(
         if view.clipboard_filled && !in_trash {
             push(Action::PasteLink { dest: tab.path().to_path_buf() });
         }
-    } else if (paste || (view.paste_key && !choosing)) && view.clipboard_filled && !in_trash {
+    } else if (paste || (view.paste_key && !choosing)) && (view.clipboard_filled || (view.clipboard_pastable && !choosing)) && !in_trash {
         push(Action::Paste { dest: tab.path().to_path_buf() });
     } else if del && !paths.is_empty() && !in_trash {
         push(Action::Submit(crate::fileops::Request::new(crate::fileops::OpKind::Trash, paths, None)));
@@ -4930,7 +5004,7 @@ fn show_rows_view(
                 }
 
                 // --- drag and drop ---
-                if view.chooser.is_none() && (resp.drag_started_by(egui::PointerButton::Primary) || resp.drag_started_by(egui::PointerButton::Secondary)) {
+                if resp.drag_started_by(egui::PointerButton::Primary) || resp.drag_started_by(egui::PointerButton::Secondary) {
                     let mut paths = Vec::new();
                     if !tab.selection.contains(&entry_name) {
                         tab.selection.clear();
@@ -5550,7 +5624,7 @@ fn show_grid(
                             rename_editor(ui, tab, edit_rect, view);
                         }
                         // --- drag and drop ---
-                        if view.chooser.is_none() && (resp.drag_started_by(egui::PointerButton::Primary) || resp.drag_started_by(egui::PointerButton::Secondary)) {
+                        if resp.drag_started_by(egui::PointerButton::Primary) || resp.drag_started_by(egui::PointerButton::Secondary) {
                             let mut paths = Vec::new();
                             if !tab.selection.contains(&entry_name) {
                                 tab.selection.clear();
@@ -6259,6 +6333,31 @@ mod tests {
             hidden: false,
             meta: crate::model::Meta { mode, ..Default::default() },
         }
+    }
+
+    /// Copy path as: each form, and none where the path has no such form.
+    #[test]
+    fn a_path_is_copied_in_each_form() {
+        use super::{path_as, PathForm};
+        let d = std::env::temp_dir().join(format!("vx-pathas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(d.join("repo/src")).unwrap();
+        std::fs::create_dir_all(d.join("vault/.obsidian")).unwrap();
+        let file = d.join("repo/src/my file.rs");
+        let note = d.join("vault/Some note.md");
+
+        assert_eq!(path_as(PathForm::Home, &file, Some(&d)).as_deref(), Some("~/repo/src/my file.rs"));
+        assert_eq!(path_as(PathForm::Home, &d, Some(&d)).as_deref(), Some("~"));
+        assert_eq!(path_as(PathForm::Home, &file, Some(std::path::Path::new("/nowhere"))), None);
+        assert!(path_as(PathForm::Uri, &file, None).unwrap().ends_with("/repo/src/my%20file.rs"));
+        assert_eq!(path_as(PathForm::Git, &file, None).as_deref(), Some("src/my file.rs"));
+        assert_eq!(path_as(PathForm::Git, &note, None), None);
+        assert!(path_as(PathForm::Markdown, &file, None).unwrap().starts_with("[my file.rs](file://"));
+        assert_eq!(path_as(PathForm::Wikilink, &note, None).as_deref(), Some("[[Some note]]"));
+        assert_eq!(path_as(PathForm::Wikilink, &d.join("vault/a.pdf"), None).as_deref(), Some("[[a.pdf]]"));
+        assert_eq!(path_as(PathForm::Wikilink, &file, None), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A script that may not run is offered to be made runnable; one that may, the other way;

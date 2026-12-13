@@ -174,7 +174,8 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   A folder that lands on one of the same name can be merged into it, and only what the
   merge added is undone. Copied and cut files go on the system clipboard the way Nautilus and Dolphin put them
   there, so they paste between Explorer windows and to and from those file managers. Cut
-  files are drawn faded until they are pasted.
+  files are drawn faded until they are pasted. A picture or text on the clipboard (and no
+  files) pastes as "Pasted image.png" or "Pasted text.txt", ready to rename.
 - **New file from a template**: with files in the Templates folder (`XDG_TEMPLATES_DIR`, else
   `~/Templates`), New File in the folder's menu and the palette offers each of them besides an
   empty file. The copy gets the template's name and permissions, and starts out being renamed.
@@ -200,7 +201,8 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   previewed, and copied or dragged out of, read-only. Extract here, extract to a folder, or
   compress a selection to tar.zst, tar.gz, zip or 7z, through libarchive. Extraction never
   overwrites, and undo trashes exactly what the archive added.
-- **Copy path** as text (`Ctrl+Alt+C`), and **Open with**, including "always open with".
+- **Copy path** as text (`Ctrl+Alt+C`), or as: with `~`, a `file://` URI, from the git root, a
+  Markdown link, or an Obsidian `[[link]]` inside a vault; and **Open with**, including "always open with".
 - **Show in folder** from browsers and other programs opens Vanta Explorer at the file, once its
   D-Bus entry is copied into place (`docs/install.md`).
 - **Open where the terminal is**: `vantaexplorer --here` asks Hyprland for the window in front
@@ -213,7 +215,8 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
 - **Properties** (Alt+Enter): type, size (folders counted as you watch), owner, permissions
   and what you may do with it, dates, the drive it is on, and the application that opens it.
   On something of your own, boxes for who may read, write and run it, and "Allow running as a
-  program" for a file; Ctrl+Z gives the old permissions back. A file's SHA-256, on request.
+  program" for a file; Ctrl+Z gives the old permissions back. A file's SHA-256, on request,
+  checked against one on the clipboard: a check mark when they match, a cross when they do not.
   A script or AppImage has Make executable in its right-click menu too.
 - **Command palette** (`Ctrl+Shift+P`): every command by name, with its key beside it. A few
   letters find it ("spl" for the splits), and what cannot run right now is grayed out.
@@ -330,6 +333,8 @@ Settings a command is one line, run by `sh -c`.
   is a folder being chosen: a marked folder, or the one you are in when nothing is marked.
 - **Saving** has a name field with the name up to its extension selected, takes the name of a
   file you mark, and asks before replacing one.
+- **Drag a file onto a folder** to move it there while you choose, as in the file manager
+  (Ctrl copies), or out of the window into another program.
 - It keeps its own window size and the folder each program last chose from, and never touches
   the file manager's session, recents or places. Setting it up is in `docs/install.md`.
 

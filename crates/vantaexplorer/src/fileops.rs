@@ -778,6 +778,32 @@ pub fn new_from_template(parent: &Path, template: &Path) -> Result<PathBuf, Stri
     Err("ran out of names".into())
 }
 
+/// A new file `name` in `parent` holding `bytes`, numbered when the name is taken. Made with
+/// `create_new`, so a file that appears meanwhile is never written over.
+pub fn new_with_contents(parent: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let name = std::ffi::OsStr::new(name);
+    let mut taken = std::collections::HashSet::new();
+    for _ in 0..100 {
+        let free = free_name(parent, name, &taken);
+        let path = parent.join(&free);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut out) => {
+                if let Err(e) = out.write_all(bytes) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.to_string());
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                taken.insert(free);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("ran out of names".into())
+}
+
 /// The home trash's `files` directory: what the sidebar's Trash entry opens.
 pub fn trash_files_dir() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
@@ -2176,6 +2202,21 @@ const IN_KERNEL_CHUNK: usize = 16 << 20;
 
 #[cfg(test)]
 mod tests {
+
+    /// A pasted picture or text is a new file, numbered beside one of the same name.
+    #[test]
+    fn pasted_contents_make_a_new_file() {
+        let d = std::env::temp_dir().join(format!("vx-pasted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let a = super::new_with_contents(&d, "Pasted text.txt", b"hello").unwrap();
+        let b = super::new_with_contents(&d, "Pasted text.txt", b"again").unwrap();
+        assert_eq!(a, d.join("Pasted text.txt"));
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&a).unwrap(), b"hello");
+        assert_eq!(std::fs::read(&b).unwrap(), b"again");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use super::*;
 
     #[test]
