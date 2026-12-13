@@ -120,6 +120,13 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   column sorts but Color. The ones read in the background (Items, Dimensions, Duration, Pages,
   Git) sort as their values come in, what is not read yet or has none at the end. Git puts
   conflicts first, then changes, untracked last.
+- **Show in groups** (right-click the folder or the column titles, or the palette): the list or
+  the grid in sections by the column it is sorted by, as in Dolphin and Finder. By Modified:
+  Today, Yesterday, Earlier this week, Last week, Earlier this month, the months of this year,
+  then the years; by Size: Empty to Huge, folders apart; by Name: first letters; by Type, Owner
+  and the like: their values. Folders come first within each group when `foldersFirst` is on.
+  A click on a title, or Left, Right and Enter on it, folds and unfolds the group. Off until it
+  is turned on, and remembered as the view is (`viewPer`); not in the tree.
 - **A tree** (Ctrl+3): the list with its folders opened in place, as in Finder's list view,
   Dolphin's Details view and Windows Explorer. A click on the triangle before a folder's name
   opens it and shows what it holds right under it, a step further in; Right and Left open and

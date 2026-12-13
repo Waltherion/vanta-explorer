@@ -28,6 +28,7 @@ mod editor;
 mod fileops;
 mod filter;
 mod glyph;
+mod groups;
 mod hdrmon;
 mod icons;
 mod keys;
@@ -226,7 +227,7 @@ fn main() -> Result<()> {
     // The chooser reads the folders' views and never writes them; what it remembers itself is
     // its fallback. A first start seeds the views with what the panes show, so nothing changes.
     let views = match &chooser {
-        Some(_) => views::Views::load(false, views::Look { zoom: chooser_prefs.zoom, tree: chooser_prefs.tree }, &[]),
+        Some(_) => views::Views::load(false, views::Look { zoom: chooser_prefs.zoom, tree: chooser_prefs.tree, groups: false }, &[]),
         None => {
             let seed: Vec<_> = ws.panes.iter().map(|p| (p.tab_ref().path().to_path_buf(), p.look())).collect();
             views::Views::load(true, views::Look::list(panes::DEFAULT_ZOOM), &seed)
@@ -1680,6 +1681,10 @@ fn draw(
                     ws.active_pane().open_tab(folder);
                 }
             }
+            browser::Action::ToggleGroups => {
+                let pane = ws.active_pane();
+                pane.groups = !pane.groups;
+            }
             browser::Action::DiskMap(folder) => {
                 let pane = ws.active_pane();
                 pane.tab().navigate(folder);
@@ -2489,6 +2494,7 @@ fn app_ui(
         let (preview_open, sidebar_shown) = (ws.preview_open, !ws.sidebar_hidden);
         let grid = ws.active_pane().zoom >= panes::GRID_THRESHOLD;
         let tree = ws.active_pane().is_tree();
+        let groups = ws.active_pane().groups;
         let map = ws.active_pane().map.is_some();
         let hidden = ws.active_pane().show_hidden;
         let closed: Vec<std::path::PathBuf> = ws.active_pane().closed_tabs.iter().rev().filter(|p| p.is_dir()).cloned().collect();
@@ -2551,6 +2557,7 @@ fn app_ui(
             grid,
             tree,
             map,
+            groups,
             sorts,
             sort: tab.listing.sort,
             sections: sidebar.targets().into_iter().map(|t| {
@@ -2792,6 +2799,11 @@ fn app_ui(
 
 /// The right-click menu's actions picked in the palette, on what is marked in the pane you are in.
 fn palette_menu(m: palette::Menu, ws: &mut panes::Workspace, actions: &std::cell::RefCell<Vec<browser::Action>>) {
+    if m == palette::Menu::Groups {
+        let pane = ws.active_pane();
+        pane.groups = !pane.groups;
+        return;
+    }
     let tab = ws.active_pane().tab();
     let paths = browser::selected_paths(tab);
     let action = match m {
@@ -2811,6 +2823,7 @@ fn palette_menu(m: palette::Menu, ws: &mut panes::Workspace, actions: &std::cell
             tab.reload();
             return;
         }
+        palette::Menu::Groups => return,
         palette::Menu::OpenAdmin => {
             let marked_folder = (paths.len() == 1 && paths[0].is_dir()).then(|| paths[0].clone());
             browser::Action::OpenAdmin(marked_folder.unwrap_or_else(|| tab.path().to_path_buf()))

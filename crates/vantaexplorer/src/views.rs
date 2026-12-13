@@ -23,11 +23,13 @@ const SAVE_AFTER: Duration = Duration::from_secs(1);
 pub struct Look {
     pub zoom: f32,
     pub tree: bool,
+    /// Shown in groups (`groups`).
+    pub groups: bool,
 }
 
 impl Look {
     pub fn list(zoom: f32) -> Self {
-        Look { zoom, tree: false }
+        Look { zoom, tree: false, groups: false }
     }
 }
 
@@ -37,6 +39,9 @@ pub struct FolderView {
     /// The list is a tree. Written only when it is, so a file from before the tree reads the same.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tree: bool,
+    /// Shown in groups. Written only when it is.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub groups: bool,
     /// Subfolders without a view of their own take this one.
     #[serde(default)]
     pub subfolders: bool,
@@ -44,7 +49,7 @@ pub struct FolderView {
 
 impl FolderView {
     pub fn look(&self) -> Look {
-        Look { zoom: self.zoom, tree: self.tree }
+        Look { zoom: self.zoom, tree: self.tree, groups: self.groups }
     }
 }
 
@@ -59,6 +64,9 @@ struct File {
     /// The default is a tree.
     #[serde(default, skip_serializing_if = "is_false")]
     default_tree: bool,
+    /// The default is shown in groups.
+    #[serde(default, skip_serializing_if = "is_false")]
+    default_groups: bool,
     #[serde(default)]
     folders: BTreeMap<PathBuf, FolderView>,
 }
@@ -153,7 +161,7 @@ impl Views {
             .ancestors()
             .skip(1)
             .find_map(|a| self.file.folders.get(a).filter(|v| v.subfolders).map(FolderView::look))
-            .or(self.file.default.map(|zoom| Look { zoom, tree: self.file.default_tree }))
+            .or(self.file.default.map(|zoom| Look { zoom, tree: self.file.default_tree, groups: self.file.default_groups }))
     }
 
     /// The view a folder is shown in.
@@ -177,7 +185,7 @@ impl Views {
         }
         let zoom = look.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let subfolders = self.own(folder).is_some_and(|v| v.subfolders);
-        self.file.folders.insert(folder.to_path_buf(), FolderView { zoom, tree: look.tree, subfolders });
+        self.file.folders.insert(folder.to_path_buf(), FolderView { zoom, tree: look.tree, groups: look.groups, subfolders });
         self.touch(Some(folder.to_path_buf()));
         // Other open panes on this folder or inheriting subfolders pick up the change.
         self.generation += 1;
@@ -189,7 +197,7 @@ impl Views {
             return;
         }
         let look = self.effective(folder);
-        self.file.folders.insert(folder.to_path_buf(), FolderView { zoom: look.zoom, tree: look.tree, subfolders: on });
+        self.file.folders.insert(folder.to_path_buf(), FolderView { zoom: look.zoom, tree: look.tree, groups: look.groups, subfolders: on });
         self.touch(Some(folder.to_path_buf()));
         self.generation += 1;
     }
@@ -201,6 +209,7 @@ impl Views {
         }
         self.file.default = Some(look.zoom.clamp(MIN_ZOOM, MAX_ZOOM));
         self.file.default_tree = look.tree;
+        self.file.default_groups = look.groups;
         self.touch(None);
         self.generation += 1;
     }
@@ -272,7 +281,11 @@ impl Views {
         let mut on_disk = read(&path).unwrap_or_default();
         for key in std::mem::take(&mut self.touched) {
             match key {
-                None => on_disk.default = self.file.default,
+                None => {
+                    on_disk.default = self.file.default;
+                    on_disk.default_tree = self.file.default_tree;
+                    on_disk.default_groups = self.file.default_groups;
+                }
                 Some(folder) => match self.file.folders.get(&folder) {
                     Some(v) => {
                         on_disk.folders.insert(folder, *v);
@@ -425,7 +438,7 @@ mod tests {
         assert!(!pane.tree);
         pane.tree = true;
         v.sync(&mut pane, true);
-        assert_eq!(v.own(Path::new("/a")).map(|f| f.look()), Some(Look { zoom: DEFAULT_ZOOM, tree: true }), "Ctrl+3 is recorded for the folder");
+        assert_eq!(v.own(Path::new("/a")).map(|f| f.look()), Some(Look { zoom: DEFAULT_ZOOM, tree: true, groups: false }), "Ctrl+3 is recorded for the folder");
         pane.tab().navigate(PathBuf::from("/b"));
         v.sync(&mut pane, true);
         assert!(!pane.tree, "another folder has its own view");

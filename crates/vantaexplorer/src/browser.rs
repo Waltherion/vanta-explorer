@@ -63,6 +63,8 @@ pub enum Action {
     OpenInNewTab(PathBuf),
     /// This folder as the disk map, in the active pane.
     DiskMap(PathBuf),
+    /// Show in Groups on or off in the active pane.
+    ToggleGroups,
 }
 #[derive(Clone, Default)]
 pub struct DragPayload { 
@@ -1967,6 +1969,19 @@ fn show_pane(
 
 /// The titles' right-click menu: a tick for each column that can be shown. What is ticked is
 /// kept (`colstate::set_shown`) until the `columns` setting is changed.
+/// "Show in groups" in a menu: `(on, can)` as the pane has it.
+fn groups_toggle(ui: &mut egui::Ui, (on, can): (bool, bool), view: &View) {
+    let mut checked = on;
+    let r = ui
+        .add_enabled(can, egui::Checkbox::new(&mut checked, "Show in groups"))
+        .on_hover_text("In sections by the column the list is sorted by")
+        .on_disabled_hover_text("Not in the tree");
+    if r.changed() {
+        view.actions.borrow_mut().push(Action::ToggleGroups);
+        ui.close();
+    }
+}
+
 fn column_menu(ui: &mut egui::Ui, settings: &crate::settings::Settings) {
     let setting = &settings.columns;
     let mut shown = crate::colstate::shown(setting);
@@ -3131,6 +3146,39 @@ fn keyboard_nav(
     Some((next, mode))
 }
 
+/// Where the group title the keyboard is on stands in `rows`: only while nothing is marked, so
+/// a click on an entry or a marking from anywhere leaves the title.
+fn group_title_at(tab: &crate::panes::Tab, rows: &[usize], groups: &[crate::groups::Group]) -> Option<usize> {
+    let label = tab.group_cursor.as_ref().filter(|_| tab.selection.is_empty() && tab.focus_cursor.is_none())?;
+    rows.iter().position(|&r| crate::groups::header(r).is_some_and(|g| groups.get(g).is_some_and(|g| g.label == *label)))
+}
+
+/// A group's title across the list or the grid: a triangle, the title and how many are in it,
+/// and a line to the end. A click folds or unfolds it.
+fn group_title(ui: &mut egui::Ui, size: egui::Vec2, g: &crate::groups::Group, focused: bool, theme: &Theme) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let p = ui.painter();
+    // In the grid the row is a cell high: the title sits at its foot, over the group.
+    let line_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+    let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - line_h.min(rect.height())), rect.max);
+    if resp.hovered() {
+        p.rect_filled(band, 2.0, theme.accent.gamma_multiply(0.12));
+    }
+    if focused {
+        p.rect_stroke(band.shrink(0.5), 2.0, egui::Stroke::new(1.5, theme.accent), egui::StrokeKind::Inside);
+    }
+    let tri = egui::Rect::from_center_size(egui::pos2(band.left() + 12.0, band.center().y), egui::vec2(14.0, 14.0));
+    crate::glyph::paint(p, tri, if g.folded { crate::glyph::Glyph::ChevronRight } else { crate::glyph::Glyph::ChevronDown }, theme.accent_text);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let title = p.text(egui::pos2(tri.right() + 6.0, band.center().y), egui::Align2::LEFT_CENTER, &g.label, font.clone(), theme.accent_text);
+    let count = p.text(egui::pos2(title.right() + 8.0, band.center().y), egui::Align2::LEFT_CENTER, g.count.to_string(), font, theme.text.gamma_multiply(0.5));
+    let y = band.center().y;
+    if count.right() + 12.0 < band.right() - 6.0 {
+        p.line_segment([egui::pos2(count.right() + 12.0, y), egui::pos2(band.right() - 6.0, y)], egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.3)));
+    }
+    resp.on_hover_text(if g.folded { "Click to unfold" } else { "Click to fold" })
+}
+
 /// Where the keyboard is in the visible order: the independent focus frame when active, else
 /// the moving end of a Shift range for the current anchor, else the anchor.
 fn keyboard_position(tab: &crate::panes::Tab, visible: &[usize]) -> Option<usize> {
@@ -3791,6 +3839,9 @@ fn folder_context_menu(ui: &mut egui::Ui, tab: &mut crate::panes::Tab, view: &Vi
         });
     }
     ui.separator();
+    if view.chooser.is_none() {
+        groups_toggle(ui, tab.groups_menu, view);
+    }
     folder_view_menu(ui, &here, view);
     add_to_sidebar_menu(ui, &here, view);
     if ui.button("Disk map").on_hover_text("What takes the room here (Ctrl+4)").clicked() {
@@ -4094,8 +4145,9 @@ fn handle_shortcuts(
         i.modifiers.shift,
         i.modifiers.ctrl,
     ));
-    if !visible.is_empty() && (home || end) {
-        let vi = if home { 0 } else { visible.len() - 1 };
+    // The first or last entry: past group titles and empty places in the grid.
+    let edge = if home { visible.iter().position(|&i| !crate::groups::is_slot(i)) } else { visible.iter().rposition(|&i| !crate::groups::is_slot(i)) };
+    if let Some(vi) = edge.filter(|_| home || end) {
         match (ctrl, shift) {
             (true, true) => extend_range_to(tab, visible, vi),
             (true, false) => focus_index(tab, visible, vi),
@@ -4340,7 +4392,9 @@ fn mark_first(tab: &mut crate::panes::Tab, visible: &[usize], view: &View) {
     tab.mark_first = false;
     let saving = view.chooser.is_some_and(|c| c.request.mode == crate::chooser::Mode::Save);
     if tab.pending_reveal.is_none() && tab.selection.is_empty() && !saving {
-        select_index(tab, visible, 0);
+        if let Some(first) = visible.iter().position(|&i| !crate::groups::is_slot(i)) {
+            select_index(tab, visible, first);
+        }
     }
 }
 
@@ -4415,7 +4469,10 @@ fn show_rows_view(
     // A column dragged or double-clicked this frame: which (None: Name), and to what width
     // (None: back to automatic, or fitted with manual widths).
     let mut width_change: Option<(Option<crate::columns::Column>, Option<f32>)> = None;
+    let groups_on = pane.grouped();
+    let groups_menu = (pane.groups, !pane.is_tree());
     let tab = pane.tab();
+    tab.groups_menu = groups_menu;
     let mut interacted = false;
     // The tree: the folders opening and closing turn their triangles and fold (`tree_motion`),
     // then the rows are laid out for what is open now (`Tab::tree_sync`).
@@ -4513,11 +4570,16 @@ fn show_rows_view(
             titles.push((rect, c.title(), key, align, Some(c)));
         }
         // Right-click on the titles, or beside them: which columns to show.
-        ui.interact(ui.clip_rect(), ui.id().with(("hdr-bg", pane_idx)), egui::Sense::click()).context_menu(|ui| column_menu(ui, settings));
+        let titles_menu = |ui: &mut egui::Ui| {
+            column_menu(ui, settings);
+            ui.separator();
+            groups_toggle(ui, groups_menu, view);
+        };
+        ui.interact(ui.clip_rect(), ui.id().with(("hdr-bg", pane_idx)), egui::Sense::click()).context_menu(titles_menu);
         for (rect, label, key, align, column) in titles {
             let sense = if column.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() };
             let resp = ui.interact(rect, ui.id().with(("hdr", pane_idx, label)), sense);
-            resp.context_menu(|ui| column_menu(ui, settings));
+            resp.context_menu(titles_menu);
             if resp.hovered() && moving.is_none() && key.is_some() {
                 ui.painter().rect_filled(rect, 2.0, theme.accent.gamma_multiply(0.18));
             }
@@ -4652,6 +4714,16 @@ fn show_rows_view(
     let filter = tab.typeahead.to_lowercase();
     let kind = tab.kind;
     let (visible, depths) = shown_rows(tab, show_hidden, &filter, kind, view.chooser);
+    // Show in Groups: the titles among the rows (`groups`).
+    let arranged = if groups_on && !tree_on {
+        crate::groups::arrange(&tab.listing.entries, &visible, tab.listing.sort, crate::model::folders_first(), &crate::groups::folded(ui.ctx(), &tab.listing.path), 1)
+    } else {
+        None
+    };
+    let (visible, groups) = match arranged {
+        Some(g) => (g.rows, g.groups),
+        None => (visible, Vec::new()),
+    };
 
     let mut open_dir: Option<PathBuf> = None;
     let mut open_file: Option<PathBuf> = None;
@@ -4676,16 +4748,51 @@ fn show_rows_view(
     }
     mark_first(tab, &visible, view);
     let folder_menu_key = is_active && menu_key(ui, tab, &visible, view);
-    let current_vi = keyboard_position(tab, &visible);
+    // A group's title the keyboard is on, while nothing is marked.
+    let title_vi = group_title_at(tab, &visible, &groups);
+    let current_vi = title_vi.or_else(|| keyboard_position(tab, &visible));
     let page = (ui.available_height() / row_h).floor().max(1.0) as usize;
     if let Some((vi, mode)) = keyboard_nav(ui, is_active && !view.modal_open, visible.len(), current_vi, 1, page) {
-        match mode {
-            NavMode::Range => select_range_to(tab, &visible, vi),
-            NavMode::ExtendRange => extend_range_to(tab, &visible, vi),
-            NavMode::Focus => focus_index(tab, &visible, vi),
-            NavMode::Select => select_index(tab, &visible, vi),
+        // Past the titles, except that a plain arrow stops on one to fold it.
+        let vi = if groups.is_empty() { Some(vi) } else { crate::groups::land(&visible, 1, current_vi, vi, mode == NavMode::Select) };
+        if let Some(vi) = vi {
+            match (crate::groups::header(visible[vi]), mode) {
+                (Some(g), _) => {
+                    tab.selection.clear();
+                    tab.select_anchor = None;
+                    tab.select_cursor = None;
+                    tab.focus_cursor = None;
+                    tab.group_cursor = Some(groups[g].label.clone());
+                    tab.scroll_to = Some(vi);
+                }
+                (None, NavMode::Range) => select_range_to(tab, &visible, vi),
+                (None, NavMode::ExtendRange) => extend_range_to(tab, &visible, vi),
+                (None, NavMode::Focus) => focus_index(tab, &visible, vi),
+                (None, NavMode::Select) => select_index(tab, &visible, vi),
+            }
         }
         interacted = true;
+    }
+    // On a title: Left folds the group, Right unfolds it, Enter turns it over.
+    let title_vi = group_title_at(tab, &visible, &groups);
+    if let Some(g) = title_vi.and_then(|vi| crate::groups::header(visible[vi])) {
+        if is_active && !ui.ctx().text_edit_focused() && !view.modal_open {
+            let fold = ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                    Some(Some(true))
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                    Some(Some(false))
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                    Some(None)
+                } else {
+                    None
+                }
+            });
+            if let Some(fold) = fold {
+                crate::groups::set_folded(ui.ctx(), &tab.listing.path, &groups[g].label, fold);
+                interacted = true;
+            }
+        }
     }
     // In the list Left and Right walk the tree, as in yazi: Right into the marked folder, Left
     // up to the parent with the folder left marked. A file is never opened by an arrow, only by
@@ -4827,6 +4934,19 @@ fn show_rows_view(
             let extra = motion.as_ref().map_or(0, ListMotion::extra_rows);
             for vi in range.start..(range.end + extra).min(visible.len()) {
                 let ei = visible[vi];
+                if let Some(g) = crate::groups::header(ei) {
+                    let focused = is_active && title_vi == Some(vi);
+                    if group_title(ui, egui::vec2(row_w, row_h), &groups[g], focused, theme).clicked() {
+                        crate::groups::set_folded(ui.ctx(), &tab.listing.path, &groups[g].label, None);
+                        tab.group_cursor = Some(groups[g].label.clone());
+                        tab.selection.clear();
+                        tab.select_anchor = None;
+                        tab.select_cursor = None;
+                        tab.focus_cursor = None;
+                        interacted = true;
+                    }
+                    continue;
+                }
                 // A menu action or rename commit earlier THIS frame may have reloaded the
                 // tab, emptying `entries` while `visible` still holds stale indices, and
                 // indexing them would panic (reproduced: New Folder crashed the app here).
@@ -5328,7 +5448,10 @@ fn show_grid(
     let show_hidden = pane.show_hidden;
     let zoom = pane.zoom;
     let tab_idx = pane.active_tab;
+    let groups_on = pane.grouped();
+    let groups_menu = (pane.groups, true);
     let tab = pane.tab();
+    tab.groups_menu = groups_menu;
     let mut interacted = false;
 
     if tab.listing.state == ListingState::Error {
@@ -5353,6 +5476,16 @@ fn show_grid(
     let cell_w = zoom + pad * 2.0;
     let cell_h = zoom + label_h + pad;
     let cols = ((ui.available_width() / cell_w).floor() as usize).max(1);
+    // Show in Groups: each title on a row of its own, each group's last row filled out.
+    let arranged = if groups_on {
+        crate::groups::arrange(&tab.listing.entries, &visible, tab.listing.sort, crate::model::folders_first(), &crate::groups::folded(ui.ctx(), &tab.listing.path), cols)
+    } else {
+        None
+    };
+    let (visible, groups) = match arranged {
+        Some(g) => (g.rows, g.groups),
+        None => (visible, Vec::new()),
+    };
     let rows = visible.len().div_ceil(cols);
 
     let mut open_dir = None;
@@ -5381,11 +5514,15 @@ fn show_grid(
     let current_vi = keyboard_position(tab, &visible);
     let page = (ui.available_height() / cell_h).floor().max(1.0) as usize;
     if let Some((vi, mode)) = keyboard_nav(ui, is_active && !view.modal_open, visible.len(), current_vi, cols, page) {
-        match mode {
-            NavMode::Range => select_range_to(tab, &visible, vi),
-            NavMode::ExtendRange => extend_range_to(tab, &visible, vi),
-            NavMode::Focus => focus_index(tab, &visible, vi),
-            NavMode::Select => select_index(tab, &visible, vi),
+        // Past the titles and the empty places that fill out a group's last row.
+        let vi = if groups.is_empty() { Some(vi) } else { crate::groups::land(&visible, cols, current_vi, vi, false) };
+        if let Some(vi) = vi {
+            match mode {
+                NavMode::Range => select_range_to(tab, &visible, vi),
+                NavMode::ExtendRange => extend_range_to(tab, &visible, vi),
+                NavMode::Focus => focus_index(tab, &visible, vi),
+                NavMode::Select => select_index(tab, &visible, vi),
+            }
         }
         interacted = true;
     }
@@ -5443,6 +5580,19 @@ fn show_grid(
                 ui.horizontal(|ui| {
                     for col in 0..cols {
                         let Some(&ei) = visible.get(row * cols + col) else { break };
+                        // A group's title across the row; the empty places after it and at the
+                        // end of a group's last row are nothing.
+                        if let Some(g) = crate::groups::header(ei) {
+                            let w = cols as f32 * cell_w + (cols - 1) as f32 * ui.spacing().item_spacing.x;
+                            if group_title(ui, egui::vec2(w, cell_h), &groups[g], false, theme).clicked() {
+                                crate::groups::set_folded(ui.ctx(), &tab.listing.path, &groups[g].label, None);
+                                interacted = true;
+                            }
+                            break;
+                        }
+                        if ei == crate::groups::BLANK {
+                            break;
+                        }
                         // Same stale-index guard as the list view (see there).
                         let Some(entry) = tab.listing.entries.get(ei) else { break };
                         let selected = tab.selection.contains(&entry.name);

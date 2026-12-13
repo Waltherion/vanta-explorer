@@ -107,6 +107,8 @@ pub enum Menu {
     OpenAdmin,
     /// The search bar, searching inside the files of this folder and its subfolders.
     SearchContents,
+    /// Show in Groups, on or off.
+    Groups,
 }
 
 /// A setting a command turns on and off, shown with a check mark when it is on.
@@ -122,6 +124,8 @@ pub enum Check {
     Map,
     /// The HDR preview shown as SDR.
     Sdr,
+    /// Shown in groups.
+    Groups,
 }
 
 /// The formats "Compress to" offers, as the menu does.
@@ -131,6 +135,8 @@ pub const COMPRESS_FORMATS: &[&str] = &["tar.zst", "tar.gz", "zip", "7z"];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum When {
     Always,
+    /// Not the tree or the disk map (Show in groups).
+    NotTree,
     /// Something is marked.
     Marked,
     /// Exactly one thing is marked.
@@ -252,6 +258,7 @@ pub const COMMANDS: &[Command] = &[
     toggle("Grid view", "Ctrl+2", key(Key::Num2, CTRL), Check::Grid),
     toggle("Tree view", "Ctrl+3", key(Key::Num3, CTRL), Check::Tree),
     toggle("Disk map", "Ctrl+4", key(Key::Num4, CTRL), Check::Map),
+    Command { label: "Show in groups", keys: "", fire: Fire::Menu(Menu::Groups), when: When::NotTree, check: Check::Groups },
     cmd("Bigger", "Ctrl+Plus", key(Key::Plus, CTRL), When::Always),
     cmd("Smaller", "Ctrl+Minus", key(Key::Minus, CTRL), When::Always),
     cmd("Default size", "Ctrl+0", key(Key::Num0, CTRL), When::Always),
@@ -302,6 +309,8 @@ pub struct State {
     pub tree: bool,
     /// The disk map is showing instead of the list, tree or grid.
     pub map: bool,
+    /// Shown in groups (`groups`).
+    pub groups: bool,
     /// What the list can be sorted by, with each one's title, and how it is sorted now.
     pub sorts: Vec<(&'static str, crate::model::SortKey)>,
     pub sort: crate::model::SortSpec,
@@ -396,6 +405,7 @@ impl State {
     fn why_not(&self, w: When) -> &'static str {
         match w {
             When::Always => "",
+            When::NotTree => "not in the tree",
             When::Marked => "mark something first",
             When::One => "mark one thing first",
             When::Clipboard => "nothing to paste",
@@ -459,6 +469,7 @@ impl State {
             When::CustomWidths => self.custom_widths,
             When::FolderView => self.per_folder_view && !self.in_trash,
             When::HdrPreview => self.hdr_preview,
+            When::NotTree => !self.tree && !self.map,
             When::Unmounted => !self.volumes.is_empty(),
         }
     }
@@ -474,6 +485,7 @@ impl State {
             Check::Tree => Some(self.tree && !self.map),
             Check::Map => Some(self.map),
             Check::Sdr => Some(self.sdr_preview),
+            Check::Groups => Some(self.groups),
         }
     }
 }
@@ -1157,6 +1169,7 @@ mod tests {
             grid: false,
             tree: false,
             map: false,
+            groups: false,
             sorts: Vec::new(),
             sort: crate::model::SortSpec::default(),
             sections: Vec::new(),

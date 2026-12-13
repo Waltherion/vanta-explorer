@@ -48,6 +48,10 @@ pub struct Tab {
     /// from: once the anchor changes, it no longer counts.
     pub select_cursor: Option<(String, String)>,
     /// The entry under the keyboard focus frame when moved independently of the selection.
+    /// Show in Groups: the title of the group the keyboard is on, while nothing is marked.
+    pub group_cursor: Option<String>,
+    /// For the menus: whether the pane shows groups, and whether it can (not in the tree).
+    pub groups_menu: (bool, bool),
     pub focus_cursor: Option<String>,
     pub generation: u64,
     /// A reload's rows as they arrive, shown only once all of them are in and sorted. Swapping
@@ -149,6 +153,8 @@ impl Tab {
             select_anchor: None,
             select_cursor: None,
             focus_cursor: None,
+            group_cursor: None,
+            groups_menu: (false, true),
             generation: 0,
             incoming: Vec::new(),
             swap_whole: false,
@@ -536,6 +542,8 @@ pub struct Pane {
     /// The list shows its folders' contents in place (the tree view, Ctrl+3). Only for the
     /// list: a zoom into the grid shows the grid, and zooming back out the tree again.
     pub tree: bool,
+    /// Show in Groups (`groups`): sections by the column sorted by. Not in the tree.
+    pub groups: bool,
 }
 
 impl Pane {
@@ -554,6 +562,7 @@ impl Pane {
             closing_tab: None,
             map: None,
             tree: false,
+            groups: false,
         }
     }
 
@@ -640,12 +649,18 @@ impl Pane {
 
     /// How this pane shows its folder, as the folder views remember it.
     pub fn look(&self) -> crate::views::Look {
-        crate::views::Look { zoom: self.zoom, tree: self.tree }
+        crate::views::Look { zoom: self.zoom, tree: self.tree, groups: self.groups }
+    }
+
+    /// Shown in groups now: asked for, and not a tree.
+    pub fn grouped(&self) -> bool {
+        self.groups && !self.is_tree()
     }
 
     pub fn set_look(&mut self, look: crate::views::Look) {
         self.zoom = look.zoom;
         self.tree = look.tree;
+        self.groups = look.groups;
     }
 }
 
@@ -1061,6 +1076,9 @@ struct SessionPane {
     /// The list was a tree; which folders were open in it is not kept.
     #[serde(default)]
     tree: bool,
+    /// Shown in groups (`groups`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    groups: bool,
 }
 
 pub const DEFAULT_SIDEBAR_W: f32 = 220.0;
@@ -1148,6 +1166,7 @@ pub fn save(ws: &Workspace, wait: bool) {
                 zoom: p.zoom,
                 map: p.map.is_some(),
                 tree: p.tree,
+                groups: p.groups,
             })
             .collect(),
         tree: clone_tree(&ws.tree),
@@ -1275,6 +1294,7 @@ pub fn load(fallback: PathBuf) -> Workspace {
                     closing_tab: None,
                     map: sp.map.then(crate::diskmap::Map::new),
                     tree: sp.tree,
+                    groups: sp.groups,
                 }
             })
             .collect();
