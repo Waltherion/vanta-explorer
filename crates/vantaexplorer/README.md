@@ -316,7 +316,9 @@ Settings a command is one line, run by `sh -c`.
 - **Right-click a drive** to unmount it (one you mounted, not one in `/etc/fstab` or the system's
   own), safely remove a removable one, or hide it. Hidden drives are remembered by the
   filesystem's UUID, and "Show hidden drives" in the section's menu lists them again so one can
-  be shown again. Before unmounting, Explorer moves its own tabs on the drive to the home folder
+  be shown again. Move up and Move down put the drives in the order you like; the order is
+  kept the same way, so a drive keeps its place whether it is mounted or not, and one that is
+  new turns up after the drive it comes after by default. Before unmounting, Explorer moves its own tabs on the drive to the home folder
   and lets go of what it was reading there; if something else still holds the drive, it says
   what: "Held by fish (in /run/media/you/Stick/Photos), mpv". The palette's "Mount drive..."
   lists the drives that are not mounted, too.

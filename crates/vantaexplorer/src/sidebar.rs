@@ -614,7 +614,7 @@ impl Sidebar {
                             // A drive's menu: mount it, what takes its room, unmount it, a
                             // removable one's eject button for the keys, and hide it.
                             if entry {
-                                let menu = drive_menu(row, self.persist);
+                                let menu = drive_menu(row, self.persist, ri, n);
                                 if menu.any() {
                                     let mut picked = None;
                                     crate::browser::context_popup(&resp, crate::browser::right_click_opens(&resp), key_at, |ui| {
@@ -634,6 +634,11 @@ impl Sidebar {
                                             if let Some(d) = &row.drive {
                                                 self.hidden_drives.unhide(&d.keys);
                                             }
+                                        }
+                                        Some(DriveAction::MoveUp) | Some(DriveAction::MoveDown) => {
+                                            let to = if picked == Some(DriveAction::MoveUp) { ri.wrapping_sub(1) } else { ri + 1 };
+                                            let shown: Vec<Vec<String>> = rows.iter().map(order_keys).collect();
+                                            self.hidden_drives.swap(&shown, ri, to);
                                         }
                                         None => {}
                                     }
@@ -875,7 +880,10 @@ impl Sidebar {
                 }),
             });
         }
-        rows
+        // In the order the user put them in ("Move up", "Move down").
+        let shown: Vec<Vec<String>> = rows.iter().map(order_keys).collect();
+        let mut slots: Vec<Option<Row>> = rows.into_iter().map(Some).collect();
+        self.hidden_drives.arrange(&shown).into_iter().filter_map(|i| slots[i].take()).collect()
     }
 
     /// Special Folders as shown: in the order the file keeps, the folders xdg-user-dirs names
@@ -961,6 +969,15 @@ fn remove_entry(sec: &mut Section, path: &Path, from_desktop: bool) -> bool {
     sec.paths.len() != before
 }
 
+/// What a drive is known by in the order of Mounted Disks: its UUIDs, or for a system mount,
+/// which has none, where it is mounted.
+fn order_keys(row: &Row) -> Vec<String> {
+    match row.drive.as_ref() {
+        Some(d) if !d.keys.is_empty() => d.keys.clone(),
+        _ => vec![format!("mount:{}", row.path.display())],
+    }
+}
+
 /// What a drive's right-click menu can do.
 #[derive(Clone, Copy, PartialEq)]
 enum DriveAction {
@@ -970,6 +987,8 @@ enum DriveAction {
     Eject,
     Hide,
     Unhide,
+    MoveUp,
+    MoveDown,
 }
 
 /// The items a drive's menu has, worked out from its row before the menu is drawn.
@@ -981,13 +1000,19 @@ struct DriveMenu {
     eject: bool,
     hide: bool,
     unhide: bool,
+    /// "Move up" and "Move down" are offered (not in the chooser, not for a lone drive)...
+    moves: bool,
+    /// ...and there is a drive above it, below it.
+    up: bool,
+    down: bool,
     /// An action on it is running: the rest wait.
     busy: bool,
 }
 
 /// What `row`'s menu offers. `persist`: this is the file manager, not the chooser, which shows
 /// the places but changes nothing about them.
-fn drive_menu(row: &Row, persist: bool) -> DriveMenu {
+/// `ri` of `n`: where it is in the section.
+fn drive_menu(row: &Row, persist: bool, ri: usize, n: usize) -> DriveMenu {
     let d = row.drive.as_ref();
     let volume = row.volume();
     DriveMenu {
@@ -997,13 +1022,16 @@ fn drive_menu(row: &Row, persist: bool) -> DriveMenu {
         eject: row.eject.is_some(),
         hide: persist && d.is_some_and(|d| !d.keys.is_empty() && !d.hidden),
         unhide: persist && d.is_some_and(|d| d.hidden),
+        moves: persist && n > 1,
+        up: ri > 0,
+        down: ri + 1 < n,
         busy: d.is_some_and(|d| d.busy),
     }
 }
 
 impl DriveMenu {
     fn any(&self) -> bool {
-        self.mount.is_some() || self.disk_map || self.unmount || self.eject || self.hide || self.unhide
+        self.mount.is_some() || self.disk_map || self.unmount || self.eject || self.hide || self.unhide || self.moves
     }
 
     /// Draws the items, in groups with a line between them. Returns the one picked.
@@ -1022,8 +1050,10 @@ impl DriveMenu {
                 if !shown {
                     continue;
                 }
-                let waits = self.busy && action != DriveAction::DiskMap && action != DriveAction::Hide && action != DriveAction::Unhide;
-                let mut r = ui.add_enabled(!waits, egui::Button::new(label));
+                let waits = self.busy && matches!(action, DriveAction::Mount | DriveAction::Unmount | DriveAction::Eject);
+                // At the top or the bottom there is nowhere to move it.
+                let stuck = (action == DriveAction::MoveUp && !self.up) || (action == DriveAction::MoveDown && !self.down);
+                let mut r = ui.add_enabled(!waits && !stuck, egui::Button::new(label));
                 if !hover.is_empty() {
                     r = r.on_hover_text(hover);
                 }
@@ -1042,6 +1072,7 @@ impl DriveMenu {
                 (self.eject, "Safely remove", "Unmount it and power it off, so it can be pulled out", DriveAction::Eject),
             ],
         );
+        group(ui, &[(self.moves, "Move up", "", DriveAction::MoveUp), (self.moves, "Move down", "", DriveAction::MoveDown)]);
         group(
             ui,
             &[

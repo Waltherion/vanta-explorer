@@ -6,6 +6,9 @@
 //! State, not configuration: `~/.local/state/vantaexplorer/hidden-drives.json`, beside the
 //! session and the folder views. Several windows share it: each writes the whole set when it
 //! changes it, and reads the file again when another window has written it.
+//!
+//! The same file keeps the order the drives were put in with "Move up" and "Move down", by the
+//! same keys, so a drive keeps its place whether it is mounted or not and wherever it turns up.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -20,6 +23,33 @@ const CHECK: Duration = Duration::from_secs(2);
 struct File {
     #[serde(default)]
     hidden: BTreeSet<String>,
+    /// The drives as the user arranged them, each by its first key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    order: Vec<String>,
+}
+
+/// Where a drive known by any of `keys` stands in `order`.
+fn place(order: &[String], keys: &[String]) -> Option<usize> {
+    keys.iter().filter_map(|k| order.iter().position(|o| o == k)).min()
+}
+
+/// `order` with every drive of `shown` in it: one never moved goes right after the drive it
+/// comes after in `shown`, or first.
+fn merged(order: &[String], shown: &[Vec<String>]) -> Vec<String> {
+    let mut full = order.to_vec();
+    let mut prev: Option<usize> = None;
+    for keys in shown {
+        match place(&full, keys) {
+            Some(p) => prev = Some(p),
+            None => {
+                let Some(k) = keys.first() else { continue };
+                let at = prev.map_or(0, |p| p + 1);
+                full.insert(at, k.clone());
+                prev = Some(at);
+            }
+        }
+    }
+    full
 }
 
 pub struct Hidden {
@@ -111,6 +141,27 @@ impl Hidden {
     pub fn is_empty(&self) -> bool {
         self.file.hidden.is_empty()
     }
+
+    /// The drives of `shown` (their keys, in the order they come by default) in the order the
+    /// user put them in: indices into `shown`.
+    pub fn arrange(&self, shown: &[Vec<String>]) -> Vec<usize> {
+        let full = merged(&self.file.order, shown);
+        let mut idx: Vec<usize> = (0..shown.len()).collect();
+        idx.sort_by_key(|&i| place(&full, &shown[i]).unwrap_or(usize::MAX));
+        idx
+    }
+
+    /// Swaps drive `from` of `shown` (as the sidebar lists them) with drive `to`, and keeps it.
+    pub fn swap(&mut self, shown: &[Vec<String>], from: usize, to: usize) {
+        let (Some(a), Some(b)) = (shown.get(from), shown.get(to)) else { return };
+        let mut full = merged(&self.file.order, shown);
+        let (Some(pa), Some(pb)) = (place(&full, a), place(&full, b)) else { return };
+        full.swap(pa, pb);
+        if full != self.file.order {
+            self.file.order = full;
+            self.save();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +201,32 @@ mod tests {
         // A broken file is an empty set, not a crash.
         std::fs::write(&path, "{ not json").unwrap();
         assert!(Hidden::at(Some(path)).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moved_drives_keep_their_place() {
+        let dir = std::env::temp_dir().join(format!("vx-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("hidden-drives.json");
+        let shown = vec![keys(&["root"]), keys(&["a", "a-part"]), keys(&["b"])];
+        let mut h = Hidden::at(Some(path.clone()));
+        assert_eq!(h.arrange(&shown), [0, 1, 2]);
+        // b up past a.
+        h.swap(&shown, 2, 1);
+        assert_eq!(h.arrange(&shown), [0, 2, 1]);
+        // Kept, and found by any of a drive's keys, as Hide finds it.
+        let again = Hidden::at(Some(path.clone()));
+        let other = vec![keys(&["root"]), keys(&["other", "a"]), keys(&["b"]), keys(&["new"])];
+        // A drive never moved follows the one it comes after by default.
+        assert_eq!(again.arrange(&other), [0, 2, 3, 1]);
+        let first_new = vec![keys(&["new"]), keys(&["root"]), keys(&["a"]), keys(&["b"])];
+        assert_eq!(again.arrange(&first_new), [0, 1, 3, 2]);
+        // Hiding still works beside the order.
+        let mut h = again;
+        h.hide(&keys(&["b"]));
+        assert!(Hidden::at(Some(path.clone())).contains(&keys(&["b"])));
+        assert_eq!(Hidden::at(Some(path)).arrange(&shown), [0, 2, 1]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
