@@ -206,7 +206,7 @@ pub struct MediaInfo {
     pub size: Option<(u32, u32)>,
     /// The length in seconds.
     pub secs: Option<f64>,
-    /// A video's frames per second.
+    /// A video's frames per second; None for a still picture.
     pub fps: Option<f64>,
 }
 

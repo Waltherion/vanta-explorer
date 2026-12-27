@@ -21,8 +21,8 @@ static INIT: Once = Once::new();
 
 /// A media file's picture size (its best video stream) and length, read from its header
 /// without decoding a frame: for a file manager's columns. Audio files have a length and no
-/// size; a picture file ffmpeg can read has a size and no length. A video has its frames per
-/// second too.
+/// size; a picture file ffmpeg can read has a size and no length. A video, and an
+/// animated AVIF, has its frames per second too.
 pub fn media_info(path: &Path) -> Option<super::MediaInfo> {
     INIT.call_once(|| {
         ffmpeg::init().ok();
@@ -36,9 +36,14 @@ pub fn media_info(path: &Path) -> Option<super::MediaInfo> {
         let (w, h) = unsafe { ((*p.as_ptr()).width, (*p.as_ptr()).height) };
         (w > 0 && h > 0).then_some((w as u32, h as u32))
     });
+    // ffmpeg gives a still picture a rate too, one it makes up (25 for a JPEG XL, 1 for an AVIF),
+    // and an animated JPEG XL the unit its times are in. An animated AVIF has a still beside the
+    // pictures that move, which may be the one picked above.
+    let made_up = matches!(ictx.format().name(), "image2" | "jpegxl_anim") || ictx.format().name().ends_with("_pipe");
+    let moving = stream.into_iter().chain(ictx.streams().filter(|s| s.parameters().medium() == ffmpeg::media::Type::Video)).find(|s| !made_up && s.frames() != 1);
     // The average rate, as ffprobe's avg_frame_rate; a stream that leaves it out has the base
     // rate (r_frame_rate). A still picture in a video container (cover art) has neither.
-    let fps = stream.as_ref().and_then(|s| {
+    let fps = moving.and_then(|s| {
         [s.avg_frame_rate(), s.rate()].into_iter().find_map(|r| {
             let fps = f64::from(r.numerator()) / f64::from(r.denominator());
             (r.denominator() > 0 && fps.is_finite() && fps > 0.0 && fps < 1000.0).then_some(fps)

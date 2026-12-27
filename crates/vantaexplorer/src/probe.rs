@@ -295,6 +295,30 @@ pub fn end_frame() {
 mod tests {
     use super::*;
 
+    /// A still picture has no frame rate, whatever ffmpeg says of it; what moves has. The latter
+    /// is made by ffmpeg, and left out where that is not installed.
+    #[test]
+    fn only_what_moves_has_a_frame_rate() {
+        let dir = std::env::temp_dir().join(format!("vx-fps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("still.png");
+        image::RgbImage::from_fn(64, 36, |x, y| image::Rgb([x as u8 * 3, y as u8 * 7, 90])).save(&png).unwrap();
+        for ext in ["jxl", "avif", "webp", "png"] {
+            let still = dir.join(format!("new.{ext}"));
+            crate::convert::write(&png, &still, &crate::convert::Choice { ext: ext.into(), quality: 90, longest: None }).unwrap();
+            assert!(matches!(read(&still, Kind::Media), Value::Media(Some((64, 36)), None, None)), "{ext}");
+        }
+        for (name, codec) in [("film.mkv", "ffv1"), ("moves.avif", "libaom-av1 -cpu-used 8")] {
+            let args = format!("-v error -y -f lavfi -i testsrc2=s=64x36:d=0.5:r=10 -c:v {codec} {name}");
+            let made = std::process::Command::new("ffmpeg").current_dir(&dir).args(args.split_whitespace()).status();
+            if made.is_ok_and(|s| s.success()) {
+                let Value::Media(Some((64, 36)), _, fps) = read(&dir.join(name), Kind::Media) else { panic!("{name} is not read") };
+                assert_eq!(fps, Some(10.0), "{name}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_folder_adds_up_what_is_in_it_and_below() {
         let tmp = std::env::temp_dir().join(format!("vx-tree-{}", std::process::id()));
