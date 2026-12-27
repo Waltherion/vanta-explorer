@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::glyph::Glyph;
 use crate::settings::Settings;
+use crate::stops::{nearest, Dir};
 
 const OPEN: &str = "settings-open";
 /// Typing is written once it pauses this long.
@@ -61,6 +62,7 @@ const COLUMNS: &[(&str, &str)] = &[
     ("pages", "Pages (PDF)"),
     ("git", "Git state"),
     ("usage", "Usage bar"),
+    ("comment", "Comment"),
 ];
 
 struct State {
@@ -175,40 +177,6 @@ fn read_nav(ctx: &egui::Context) -> Nav {
             },
         }
     })
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Dir {
-    Up,
-    Down,
-    Left,
-    Right,
-}
-
-/// The place an arrow goes to from `from`: the nearest that lies that way. Up and Down take
-/// the next line first and, on it, the one most nearly above or below; Left and Right only
-/// what shares the line.
-fn nearest(rects: &[egui::Rect], from: egui::Rect, dir: Dir) -> Option<usize> {
-    // How far apart two ranges are, 0 when they overlap.
-    let gap = |a: egui::Rangef, b: egui::Rangef| (b.min - a.max).max(a.min - b.max).max(0.0);
-    let c = from.center();
-    rects
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| **r != from)
-        .filter_map(|(i, r)| {
-            let rc = r.center();
-            let score = match dir {
-                Dir::Down if rc.y > from.bottom() - 2.0 && r.top() > c.y => (r.top() - from.bottom()).max(0.0) + 0.3 * gap(from.x_range(), r.x_range()),
-                Dir::Up if rc.y < from.top() + 2.0 && r.bottom() < c.y => (from.top() - r.bottom()).max(0.0) + 0.3 * gap(from.x_range(), r.x_range()),
-                Dir::Right if rc.x > c.x && r.y_range().contains(c.y) || rc.x > c.x && from.y_range().contains(rc.y) => (r.left() - from.right()).max(0.0) + (rc.y - c.y).abs(),
-                Dir::Left if rc.x < c.x && r.y_range().contains(c.y) || rc.x < c.x && from.y_range().contains(rc.y) => (from.left() - r.right()).max(0.0) + (rc.y - c.y).abs(),
-                _ => return None,
-            };
-            Some((i, score))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(i, _)| i)
 }
 
 /// The section `step` away from `now`, not past either end.
@@ -650,12 +618,18 @@ fn checkbox(ui: &mut egui::Ui, st: &mut State, key: &str, title: &str, about: &s
 
 /// One of a few, as radio buttons; Left and Right choose with the keyboard, Space goes round.
 fn choice(ui: &mut egui::Ui, st: &mut State, key: &str, options: &[(&str, &str)]) {
-    let now = st.draft.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let options: Vec<(Value, String)> = options.iter().map(|(v, l)| (json!(v), l.to_string())).collect();
+    choice_of(ui, st, key, &options);
+}
+
+/// `choice` among values of any kind.
+fn choice_of(ui: &mut egui::Ui, st: &mut State, key: &str, options: &[(Value, String)]) {
+    let now = st.draft.get(key).cloned().unwrap_or(Value::Null);
     let mut picked = None;
     let r = ui.horizontal_wrapped(|ui| {
         for (value, label) in options {
-            if ui.radio(now == *value, *label).clicked() {
-                picked = Some(*value);
+            if ui.radio(now == *value, label).clicked() {
+                picked = Some(value.clone());
             }
         }
     });
@@ -676,11 +650,11 @@ fn choice(ui: &mut egui::Ui, st: &mut State, key: &str, options: &[(&str, &str)]
             st.side_used = true;
         }
         if let Some(to) = to {
-            picked = Some(options[to].0);
+            picked = Some(options[to].0.clone());
         }
     }
     if let Some(value) = picked {
-        st.draft.insert(key.into(), json!(value));
+        st.draft.insert(key.into(), value);
         st.last_edit = Instant::now() - SETTLE;
     }
 }
@@ -840,6 +814,17 @@ fn icons(ui: &mut egui::Ui, st: &mut State) {
 
 fn files(ui: &mut egui::Ui, st: &mut State) {
     checkbox(ui, st, "keepDates", "A copy keeps the original's date", "As cp -a, Dolphin and Nautilus do. Off: a copy is dated when it was made.");
+    row(ui, st, "trashMaxAge", "The trash empties itself", "What has been in it longer is deleted for good, on every drive, without asking.", |ui, st| {
+        let mut options: Vec<(Value, String)> = vec![(json!(0), "Never".into())];
+        options.extend([7, 30, 90, 180].map(|d| (json!(d), format!("After {d} days"))));
+        // A number of days written in the file is one of the choices too.
+        let now = st.draft.get("trashMaxAge").and_then(Value::as_u64).unwrap_or(0);
+        if !options.iter().any(|(v, _)| v.as_u64() == Some(now)) {
+            options.push((json!(now), format!("After {now} days")));
+            options.sort_by_key(|(v, _)| v.as_u64());
+        }
+        choice_of(ui, st, "trashMaxAge", &options);
+    });
     let found = vanta_config::terminal::program().unwrap_or_else(|| "none found".into());
     row(ui, st, "terminal", "Terminal", "For Open Terminal Here (F4). Empty: found by itself.", |ui, st| {
         text_field(ui, st, "terminal", &found);
@@ -1296,26 +1281,6 @@ mod tests {
 
 #[cfg(test)]
 mod keyboard_tests {
-    /// The arrows go by where things are: in two columns Right goes across, Down goes down the
-    /// same column, and from the last of the right one down to the next line on the left.
-    #[test]
-    fn the_arrows_go_where_things_lie() {
-        use super::{nearest, Dir};
-        let r = |x: f32, y: f32, w: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, 20.0));
-        // Type | Extension, Created | Accessed, Usage bar, then a setting under them.
-        let rects = [r(0.0, 0.0, 60.0), r(260.0, 0.0, 90.0), r(0.0, 28.0, 80.0), r(260.0, 28.0, 90.0), r(0.0, 56.0, 100.0), r(0.0, 100.0, 150.0)];
-        assert_eq!(nearest(&rects, rects[0], Dir::Right), Some(1));
-        assert_eq!(nearest(&rects, rects[1], Dir::Left), Some(0));
-        assert_eq!(nearest(&rects, rects[0], Dir::Down), Some(2));
-        assert_eq!(nearest(&rects, rects[1], Dir::Down), Some(3));
-        assert_eq!(nearest(&rects, rects[3], Dir::Down), Some(4));
-        assert_eq!(nearest(&rects, rects[3], Dir::Up), Some(1));
-        assert_eq!(nearest(&rects, rects[4], Dir::Right), None);
-        assert_eq!(nearest(&rects, rects[0], Dir::Left), None);
-        assert_eq!(nearest(&rects, rects[0], Dir::Up), None);
-        assert_eq!(nearest(&rects, rects[5], Dir::Down), None);
-    }
-
     fn press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
     }

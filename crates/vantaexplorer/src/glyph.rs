@@ -25,6 +25,16 @@ pub enum Glyph {
     Lock,
     /// A cogwheel: the settings.
     Gear,
+    /// The views, in the order of Ctrl+1 to Ctrl+4: lines, four squares, lines stepping in, and
+    /// a ring around a dot.
+    ListView,
+    GridView,
+    TreeView,
+    MapView,
+    /// A label with a hole for its string: a tag.
+    Tag,
+    /// A magnifying glass: a saved search.
+    Search,
 }
 
 pub fn paint(p: &egui::Painter, rect: egui::Rect, glyph: Glyph, col: egui::Color32) {
@@ -153,6 +163,37 @@ pub fn paint(p: &egui::Painter, rect: egui::Rect, glyph: Glyph, col: egui::Color
                 ]));
             }
         }
+        Glyph::ListView | Glyph::TreeView => {
+            let (w, thin) = (r * 1.9, egui::Stroke::new(1.5, col));
+            for i in 0..3 {
+                let y = c.y + (i as f32 - 1.0) * r * 0.8;
+                let step = if glyph == Glyph::TreeView { i as f32 * r * 0.5 } else { 0.0 };
+                p.line_segment([egui::pos2(c.x - w * 0.5 + step, y), egui::pos2(c.x + w * 0.5, y)], thin);
+            }
+        }
+        Glyph::GridView => {
+            let (side, off) = (r * 0.78, r * 0.55);
+            for (dx, dy) in [(-off, -off), (off, -off), (-off, off), (off, off)] {
+                p.rect_filled(egui::Rect::from_center_size(egui::pos2(c.x + dx, c.y + dy), egui::vec2(side, side)), 1.0, col);
+            }
+        }
+        Glyph::MapView => {
+            p.circle_stroke(c, r * 0.95, egui::Stroke::new(1.5, col));
+            p.circle_filled(c, r * 0.38, col);
+        }
+        Glyph::Tag => {
+            // Pointed at the left, where the hole is.
+            let (w, h) = (r * 1.25, r * 0.85);
+            let pts = [(-w, 0.0), (-w * 0.35, -h), (w, -h), (w, h), (-w * 0.35, h)].map(|(x, y)| egui::pos2(c.x + x, c.y + y));
+            p.add(egui::Shape::closed_line(pts.to_vec(), egui::Stroke::new(1.3, col)));
+            p.circle_filled(egui::pos2(c.x - w * 0.35, c.y), r * 0.2, col);
+        }
+        Glyph::Search => {
+            let o = egui::pos2(c.x - r * 0.25, c.y - r * 0.25);
+            let thin = egui::Stroke::new(1.3, col);
+            p.circle_stroke(o, r * 0.85, thin);
+            p.line_segment([o + egui::vec2(0.6, 0.6) * r, o + egui::vec2(1.4, 1.4) * r], egui::Stroke::new(1.8, col));
+        }
         Glyph::SplitH => {
             // Two panes side by side.
             let h = r * 1.6;
@@ -214,6 +255,18 @@ pub fn hover_wash(ui: &egui::Ui) -> egui::Color32 {
     } else {
         ui.visuals().text_color().gamma_multiply(0.1)
     }
+}
+
+/// `button` for one of a few, marked while it is the one: the accent over a faint wash of it.
+pub fn choice(ui: &mut egui::Ui, glyph: Glyph, on: bool, tip: &str, normal: egui::Color32, accent: egui::Color32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 18.0), egui::Sense::click());
+    if on {
+        ui.painter().rect_filled(rect, 2.0, accent.gamma_multiply(0.22));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 2.0, hover_wash(ui));
+    }
+    paint(ui.painter(), rect, glyph, if on || resp.hovered() { accent } else { normal });
+    resp.on_hover_text(tip).clicked()
 }
 
 /// A compact icon-only button. `tint` supplies the theme's normal/hover colors.

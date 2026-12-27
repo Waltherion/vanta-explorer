@@ -89,6 +89,7 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("In the palette", "Select matching (*.jpg), Select the same type, Invert selection, New file from a template, Mount drive"),
             ("Click a dimmed drive", "Mount it and open it (an encrypted one asks for its passphrase); right-click a drive to unmount, safely remove, move or hide it"),
             ("Dialogs", "Left, Right or Tab choose a button, Enter picks, Escape cancels"),
+            ("In Properties", "Tab or the arrows go along its fields, buttons and boxes; Space or Enter presses one, Escape closes"),
             ("F4", "Terminal in this folder"),
             ("Ctrl+,", "Settings"),
             ("F1", "This window"),

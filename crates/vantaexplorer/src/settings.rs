@@ -19,6 +19,9 @@ pub struct Settings {
     /// A copy keeps the original's modification time (as `cp -a`, Dolphin and Nautilus do);
     /// false: a copy is dated when it was made.
     pub keep_dates: bool,
+    /// Days after which what is in the trash is deleted for good (`trash_age`); 0: never.
+    #[serde(deserialize_with = "days")]
+    pub trash_max_age: u32,
     /// Folders sort before files, whatever the column; false: in among them.
     pub folders_first: bool,
     /// Document pages shown dark on a dark theme.
@@ -108,6 +111,17 @@ fn custom_actions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::a
             }
         })
         .collect())
+}
+
+/// A number of days. Anything else is 0, which deletes nothing.
+fn days<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or_else(|| {
+        if !v.is_null() {
+            log::warn!("settings: trashMaxAge {v} is not a number of days; off");
+        }
+        0
+    }))
 }
 
 /// How wide the list's columns are (`columnWidths`).
@@ -211,6 +225,7 @@ impl Default for Settings {
             terminal_args: Vec::new(),
             icon_themes: Vec::new(),
             keep_dates: true,
+            trash_max_age: 0,
             folders_first: true,
             dark_pages: DarkPages::Off,
             view_per: ViewPer::Folder,

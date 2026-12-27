@@ -145,6 +145,12 @@ pub fn take_done() -> Vec<String> {
 }
 
 /// Runs the commands one after the other on a thread; `wake` asks for a frame when done.
+/// Has the status bar say `line`, from any thread.
+pub fn say(line: String) {
+    log::info!("{line}");
+    DONE.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+}
+
 pub fn run(name: String, commands: Vec<(Vec<String>, PathBuf)>, wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         let mut failure = None;
@@ -166,8 +172,7 @@ pub fn run(name: String, commands: Vec<(Vec<String>, PathBuf)>, wake: impl Fn() 
             }
         }
         let line = failure.unwrap_or_else(|| format!("{name}: done"));
-        log::info!("{line}");
-        DONE.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+        say(line);
         wake();
     });
 }

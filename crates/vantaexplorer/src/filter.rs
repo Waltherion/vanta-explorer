@@ -121,12 +121,20 @@ impl Query {
     /// Whether `e` meets the conditions (the words are matched elsewhere). A folder has no
     /// extension, and its size is not known here, so those leave folders out.
     pub fn passes(&self, e: &Entry) -> bool {
-        if !self.ext.is_empty() {
-            let file = e.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if e.is_dir || !self.ext.iter().any(|x| file.ends_with(&format!(".{x}"))) {
-                return false;
-            }
+        self.passes_name(&e.path.file_name().unwrap_or_default().to_string_lossy(), e.is_dir) && self.passes_facts(e)
+    }
+
+    /// The conditions the name alone answers.
+    pub fn passes_name(&self, file: &str, is_dir: bool) -> bool {
+        if self.ext.is_empty() {
+            return true;
         }
+        let file = file.to_lowercase();
+        !is_dir && self.ext.iter().any(|x| file.strip_suffix(x.as_str()).is_some_and(|stem| stem.ends_with('.')))
+    }
+
+    /// The conditions that take the file's size and date.
+    pub fn passes_facts(&self, e: &Entry) -> bool {
         if let Some((cmp, limit)) = self.size {
             if e.is_dir || e.size.cmp(&limit) != cmp {
                 return false;

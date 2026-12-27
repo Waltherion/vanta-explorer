@@ -49,6 +49,79 @@ pub fn media_info(path: &Path) -> Option<super::MediaInfo> {
     (size.is_some() || secs.is_some()).then_some(super::MediaInfo { size, secs, fps })
 }
 
+/// Every stream a person chooses between, and the chapters (`super::tracks`).
+pub fn tracks(path: &Path) -> Option<super::Tracks> {
+    use ffmpeg::ffi::{av_channel_layout_describe, av_packet_side_data_get, avcodec_profile_name, AVColorPrimaries, AVColorTransferCharacteristic, AVPacketSideDataType};
+    use ffmpeg::format::stream::Disposition;
+    use ffmpeg::media::Type;
+    INIT.call_once(|| {
+        ffmpeg::init().ok();
+        ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Error);
+    });
+    let ictx = ffmpeg::format::input(&path).ok()?;
+    let mut out = super::Tracks::default();
+    for s in ictx.streams() {
+        let p = s.parameters();
+        let kind = p.medium();
+        let marks = s.disposition();
+        if !matches!(kind, Type::Video | Type::Audio | Type::Subtitle) || marks.contains(Disposition::ATTACHED_PIC) {
+            continue;
+        }
+        let said = s.metadata();
+        let tag = |key: &str| said.get(key).unwrap_or("").trim().to_string();
+        let mut t = super::Track {
+            codec: p.id().name().to_string(),
+            language: tag("language"),
+            title: tag("title"),
+            default: marks.contains(Disposition::DEFAULT),
+            forced: marks.contains(Disposition::FORCED),
+            hearing_impaired: marks.contains(Disposition::HEARING_IMPAIRED),
+            commentary: marks.contains(Disposition::COMMENT),
+            ..Default::default()
+        };
+        // SAFETY: the parameters and their side data belong to the stream, alive as long as
+        // `ictx`; the names are static strings, the layout is written into a buffer of its size.
+        unsafe {
+            let par = &*p.as_ptr();
+            let name = avcodec_profile_name(par.codec_id, par.profile);
+            if !name.is_null() {
+                t.profile = std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned();
+            }
+            if kind == Type::Audio {
+                t.channels = par.ch_layout.nb_channels.max(0) as u32;
+                let mut buf = [0u8; 64];
+                if av_channel_layout_describe(&par.ch_layout, buf.as_mut_ptr().cast(), buf.len()) > 0 {
+                    t.layout = std::ffi::CStr::from_bytes_until_nul(&buf).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+                }
+            }
+            if kind == Type::Video {
+                t.size = (par.width > 0 && par.height > 0).then_some((par.width as u32, par.height as u32));
+                // AVDOVIDecoderConfigurationRecord, all of it bytes: version (2), profile,
+                // level, three flags, compatibility.
+                let sd = av_packet_side_data_get(par.coded_side_data, par.nb_coded_side_data, AVPacketSideDataType::AV_PKT_DATA_DOVI_CONF);
+                let dovi = (!sd.is_null() && !(*sd).data.is_null() && (*sd).size >= 8).then(|| std::slice::from_raw_parts((*sd).data, 8));
+                t.hdr = match (dovi, par.color_trc) {
+                    (Some(d), _) => Some(super::HdrFormat::DolbyVision { profile: d[2], compatible: d[7] }),
+                    (None, AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084) if par.color_primaries == AVColorPrimaries::AVCOL_PRI_BT2020 => Some(super::HdrFormat::Hdr10),
+                    (None, AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084) => Some(super::HdrFormat::Pq),
+                    (None, AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67) => Some(super::HdrFormat::Hlg),
+                    _ => None,
+                };
+            }
+        }
+        match kind {
+            Type::Video => out.video.push(t),
+            Type::Audio => out.audio.push(t),
+            _ => out.subtitles.push(t),
+        }
+    }
+    out.chapters = ictx
+        .chapters()
+        .map(|c| super::Chapter { title: c.metadata().get("title").unwrap_or("").trim().to_string(), start: c.start() as f64 * f64::from(c.time_base()) })
+        .collect();
+    Some(out)
+}
+
 /// The best video stream's color, as ffprobe gives it (`color_transfer`, `color_primaries`), and
 /// its light levels when the container carries them (MaxCLL, the mastering display's peak). Read
 /// from the stream's parameters, which opening the file fills in from the first frames; the

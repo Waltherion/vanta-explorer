@@ -3,7 +3,8 @@
 //!
 //! - `folder`: the folder its active tab shows, for "Move tab to..." to name it by;
 //! - `tab <x> <y> <path>`: opens `path` in a new tab where a tab dropped at x, y (window
-//!   coordinates) would go, or with `-` for x and y at the end of the active pane.
+//!   coordinates) would go, or with `-` for x and y at the end of the active pane;
+//! - `do <json>`: an `Order` from `vantaexplorer ctl` (`ctl`).
 //!
 //! A tab dragged out of a window and let go over another Explorer window goes there. Which
 //! window that is comes from Hyprland: where the cursor is, and the windows on the workspaces
@@ -13,10 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use vanta_config::ctl;
 
 /// How long a question to Hyprland may take, asked while a tab is dragged.
 const HYPR_LIMIT: Duration = Duration::from_millis(40);
+/// The same, asked where nobody waits for a frame.
+const HYPR_ANSWER: Duration = Duration::from_secs(1);
 /// How long the list of other windows is good for.
 const OTHERS_FOR: Duration = Duration::from_secs(1);
 
@@ -39,6 +43,19 @@ pub enum Asked {
     Folder,
     /// A tab to open, dropped at this point of the window (None: at the end of the active pane).
     Tab { at: Option<(f32, f32)>, path: PathBuf },
+    Do(Order),
+}
+
+/// What `vantaexplorer ctl` has a window do. All paths are whole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Order {
+    /// Show a file or folder in its own folder, marked.
+    Reveal(PathBuf),
+    /// Go to a folder, in the tab shown or a new one.
+    Open { path: PathBuf, tab: bool },
+    /// Mark these in the folder shown.
+    Select(Vec<PathBuf>),
 }
 
 impl Listener {
@@ -64,6 +81,9 @@ impl Listener {
 fn parse(line: &str) -> Option<Asked> {
     if line == "folder" {
         return Some(Asked::Folder);
+    }
+    if let Some(order) = line.strip_prefix("do ") {
+        return serde_json::from_str(order).ok().map(Asked::Do);
     }
     let mut parts = line.splitn(4, ' ');
     if parts.next()? != "tab" {
@@ -91,9 +111,78 @@ pub fn send_tab(pid: u32, at: Option<(f32, f32)>, path: &Path) -> bool {
     let Some(line) = tab_line(at, path) else { return false };
     let ok = ctl::send(&name(pid), &line).is_ok_and(|r| r == "ok");
     if ok {
-        let _ = vanta_config::hypr::request(&format!("dispatch focuswindow pid:{pid}"), HYPR_LIMIT);
+        // On a thread: this one draws.
+        let _ = std::thread::Builder::new().name("vx-focus".into()).spawn(move || bring_forward(pid));
     }
     ok
+}
+
+/// Gives the window of process `pid` the keys, on whatever workspace it is.
+fn bring_forward(pid: u32) {
+    let Some(clients) = vanta_config::hypr::request_json("j/clients", HYPR_ANSWER) else { return };
+    let ours = |c: &&serde_json::Value| c["pid"].as_i64() == Some(pid.into());
+    let Some(address) = clients.as_array().and_then(|all| all.iter().find(ours)).and_then(|c| c["address"].as_str()) else { return };
+    let _ = vanta_config::dispatch::run("vantaexplorer", &vanta_config::dispatch::Dispatch::FocusWindow(address.into()));
+}
+
+/// Has the window of process `pid` carry `order` out, and brings it forward when it goes
+/// somewhere else. None: it did not answer.
+pub fn order(pid: u32, order: &Order) -> Option<Result<(), String>> {
+    let line = match serde_json::to_string(order) {
+        Ok(json) => format!("do {json}"),
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    let reply = ctl::send(&name(pid), &line).ok().filter(|r| !r.is_empty())?;
+    if reply != "ok" {
+        return Some(Err(reply.trim_start_matches("error: ").to_string()));
+    }
+    if !matches!(order, Order::Select(_)) {
+        bring_forward(pid);
+    }
+    Some(Ok(()))
+}
+
+/// Every process that may have an Explorer window open, the one used last first. File choosers
+/// can be among them; they do not answer.
+pub fn by_use() -> Vec<u32> {
+    let clients = vanta_config::hypr::request_json("j/clients", HYPR_ANSWER).unwrap_or_default();
+    let mut all = used_last_first(&clients);
+    // Without Hyprland's word for it, whoever has a socket.
+    for pid in sockets() {
+        if !all.contains(&pid) {
+            all.push(pid);
+        }
+    }
+    all
+}
+
+fn used_last_first(clients: &serde_json::Value) -> Vec<u32> {
+    let mut found: Vec<(i64, u32)> = clients
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["class"].as_str() == Some("vantaexplorer"))
+        .filter_map(|c| Some((c["focusHistoryID"].as_i64().unwrap_or(i64::MAX), u32::try_from(c["pid"].as_i64()?).ok()?)))
+        .collect();
+    found.sort_unstable();
+    found.into_iter().map(|(_, pid)| pid).collect()
+}
+
+/// The processes with a window socket. What a window that was killed left is cleared away.
+fn sockets() -> Vec<u32> {
+    let Ok(rd) = std::fs::read_dir(vanta_config::paths::runtime_dir()) else { return Vec::new() };
+    let pid_of = |file: &std::ffi::OsStr| file.to_str()?.strip_prefix("vantaexplorer-")?.strip_suffix(".sock")?.parse::<u32>().ok();
+    rd.flatten()
+        .filter_map(|e| Some((pid_of(&e.file_name())?, e.path())))
+        .filter(|(pid, path)| {
+            let alive = Path::new("/proc").join(pid.to_string()).exists();
+            if !alive {
+                let _ = std::fs::remove_file(path);
+            }
+            alive
+        })
+        .map(|(pid, _)| pid)
+        .collect()
 }
 
 /// The other Explorer windows that answer, with the folder each shows, as last found. Found
@@ -119,15 +208,10 @@ pub fn others(ctx: &egui::Context) -> Vec<(u32, PathBuf)> {
 
 fn find_others() -> Vec<(u32, PathBuf)> {
     let me = std::process::id();
-    let Ok(rd) = std::fs::read_dir(vanta_config::paths::runtime_dir()) else { return Vec::new() };
-    let mut out: Vec<(u32, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let file = e.file_name();
-            let pid: u32 = file.to_str()?.strip_prefix("vantaexplorer-")?.strip_suffix(".sock")?.parse().ok()?;
-            if pid == me {
-                return None;
-            }
+    let mut out: Vec<(u32, PathBuf)> = sockets()
+        .into_iter()
+        .filter(|pid| *pid != me)
+        .filter_map(|pid| {
             let folder = ctl::send(&name(pid), "folder").ok().filter(|f| !f.is_empty() && !f.starts_with("error"))?;
             Some((pid, PathBuf::from(folder)))
         })
@@ -188,6 +272,22 @@ mod tests {
         assert!(matches!(parse(&tab_line(None, Path::new("/a")).unwrap()), Some(Asked::Tab { at: None, .. })));
         assert!(matches!(parse("folder"), Some(Asked::Folder)));
         assert!(parse("nonsense").is_none());
+        let order = Order::Select(vec!["/a/two\nlines".into(), "/æ \"b\"".into()]);
+        let line = format!("do {}", serde_json::to_string(&order).unwrap());
+        assert!(!line.contains('\n'), "a request is one line");
+        assert!(matches!(parse(&line), Some(Asked::Do(o)) if o == order));
+        assert!(parse("do {\"dance\":1}").is_none());
+    }
+
+    #[test]
+    fn the_window_used_last_is_asked_first() {
+        let clients = json!([
+            { "class": "vantaexplorer", "pid": 10, "focusHistoryID": 4 },
+            { "class": "kitty", "pid": 11, "focusHistoryID": 0 },
+            { "class": "vantaexplorer", "pid": 12, "focusHistoryID": 2 },
+        ]);
+        assert_eq!(used_last_first(&clients), [12, 10]);
+        assert!(used_last_first(&serde_json::Value::Null).is_empty());
     }
 
     #[test]

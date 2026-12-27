@@ -112,8 +112,8 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   one to a width of its own for that folder, double-click its edge to make it automatic
   again, drag a title to move its column. Type is there by default; Created,
   Accessed, Permissions, Owner, Group, Link target, Items, Dimensions, Duration, Color, Pages,
-  Git state and a Usage bar can be added (`columns`), and with `folderSizes` the Size column adds
-  up what is in each folder. Right-click a title to tick columns on and off; every second row is
+  Git state, a Usage bar and the Comment can be added (`columns`), and with `folderSizes` the Size column adds
+  up what is in each folder (last time's number, with a `~`, until it has). Right-click a title to tick columns on and off; every second row is
   lightly tinted (`alternatingRows: false` turns it off). Wider than the pane, the list scrolls sideways (Shift and the
   wheel). In the trash, where each item came from and when it was trashed. A click on a
   title sorts by it, dates newest first and sizes biggest first; again, the other way. Every
@@ -136,6 +136,8 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   folders and keeps the folders on the way to it, and what is marked can be anywhere, copied,
   moved, renamed or trashed together. Open folders are read in the background and follow
   changes on disk. Which ones are open is kept for the tab, so Back finds a folder as you left it.
+- **Buttons for the views** at the right of the path: list, grid, tree and disk map, the one in
+  use marked. A pane too narrow for them keeps the room for its path.
 - **A disk map** (Ctrl+4) shows what takes the room: the folder as rings, each folder as wide
   as its share and its subfolders in the ring outside it. The idea comes from KDE's
   [Filelight](https://apps.kde.org/filelight/). Click a folder to go into it and the middle to
@@ -160,6 +162,9 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   after its name, and that line marked in the preview. No index; it reads as it goes, on several
   threads, and leaves out other filesystems mounted inside, hidden folders, build output and
   caches, and files that are binary or over 8 MB.
+- **Save search** beside the search field keeps the folder, the words and the conditions under
+  Saved Searches in the sidebar; a click there runs it again. Right-click one to move or remove
+  it. Its name can be changed in `explorer-sidebar.jsonc` (`name`).
 - The filter and the search take conditions among the words: `ext:pdf` (or `ext:jpg,png`),
   `size:>10m` and `mod:<7d` (changed in the last seven days; `>` for longer ago), with sizes in
   b, k, m, g or t and ages in h, d, w, mo or y. `invoice ext:pdf mod:<30d` finds this month's
@@ -178,6 +183,7 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
 - Copy, cut, paste, trash, rename and new folder, with progress, cancel and conflict prompts.
   Copies and moves queue per drive they write to (another drive runs beside them, quick work
   never waits), and show their speed and time left, with Pause and Resume.
+  Small files go several at a time between solid-state drives.
   A folder that lands on one of the same name can be merged into it, and only what the
   merge added is undone. Copied and cut files go on the system clipboard the way Nautilus and Dolphin put them
   there, so they paste between Explorer windows and to and from those file managers. Cut
@@ -208,6 +214,12 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   previewed, and copied or dragged out of, read-only. Extract here, extract to a folder, or
   compress a selection to tar.zst, tar.gz, zip or 7z, through libarchive. Extraction never
   overwrites, and undo trashes exactly what the archive added.
+- **Convert to...** (right-click or the palette) writes the marked pictures again as AVIF,
+  JPEG XL, PNG, JPEG or WebP, at a quality, and no larger than a longest side when one is given.
+  The new files go beside the originals, which are left alone, with what the camera wrote, the
+  tags and the comment; `Ctrl+Z` takes them away again. An HDR picture stays HDR in AVIF, JPEG XL
+  and PNG, and is tone mapped for JPEG and WebP. The dialog works with the arrows and Enter, and
+  remembers what was chosen last.
 - **Copy path** as text (`Ctrl+Alt+C`), or as: with `~`, a `file://` URI, from the git root, a
   Markdown link, or an Obsidian `[[link]]` inside a vault; and **Open with**, including "always open with".
 - **Show in folder** from browsers and other programs opens Vanta Explorer at the file, once its
@@ -219,12 +231,35 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   ```lua
   hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("vantaexplorer --here"))
   ```
+- **With Vanta Viewer and Vanta Paper installed**, a picture has Open in Vanta Viewer (several
+  open as a set) and a picture or video has Set as wallpaper, in the right-click menu, the
+  preview and the palette. The file that is the wallpaper now has a small screen on its icon.
+- **From scripts and other programs**: `vantaexplorer ctl` speaks to the window used last and
+  brings it forward.
+  `ctl reveal <path>` shows a file or folder in its own folder, marked (in the tab that has the
+  folder already, otherwise in a new one); `ctl open <folder>` goes to a folder, with `--tab` in
+  a new tab; `ctl select <path>...` marks these in the folder shown. The first two start Explorer
+  when no window is open. It exits with 0 when done and says why on stderr when not.
 - **Properties** (Alt+Enter): type, size (folders counted as you watch), owner, permissions
   and what you may do with it, dates, the drive it is on, and the application that opens it.
   On something of your own, boxes for who may read, write and run it, and "Allow running as a
   program" for a file; Ctrl+Z gives the old permissions back. A file's SHA-256, on request,
   checked against one on the clipboard: a check mark when they match, a cross when they do not.
-  A script or AppImage has Make executable in its right-click menu too.
+  A **video** has its tracks listed: the picture with its HDR format (HDR10, HLG, Dolby Vision
+  and which profile), the audio and the subtitles with language, codec, channels and title, which
+  are the default, forced or for the hard of hearing, and the chapters.
+  A script or AppImage has Make executable in its right-click menu too. A **comment** can be
+  written there, kept with the file where Dolphin keeps it (`user.xdg.comment`), shown in the
+  preview and in the Comment column; Enter saves it, Shift+Enter is a new line. A drive that
+  keeps no such attributes (FAT, most network mounts) says so. With the keyboard: Tab or the
+  arrows go to the comment and along the buttons and boxes, Space or Enter presses the one with
+  the ring, Page Down scrolls, and Escape closes.
+- **Tags**, the ones Dolphin uses too (`user.xdg.tags`): Tags... in the right-click menu, in
+  Properties and in the palette puts them on what is marked, one file or many. The sidebar then
+  has a Tags section, where each tag is a place listing everything that carries it, whatever
+  folder it is in. Right-click a tag there (or F10) to take it off every file; Ctrl+Z puts it back. There
+  is no index of the whole disk: Explorer knows the tags it has set and those on files it has
+  shown. Copies, and files moved to another drive, keep their tags and comment.
 - **Command palette** (`Ctrl+Shift+P`): every command by name, with its key beside it. A few
   letters find it ("spl" for the splits), and what cannot run right now is grayed out.
   Start with `/`, `~` or `$` to go to a folder instead: the one typed, its subfolders as you type
@@ -313,6 +348,11 @@ Settings a command is one line, run by `sh -c`.
   open to try again. Nothing is remembered.
 - **An NTFS drive Windows left in use** (hibernated, or shut down with Fast Startup) is not
   simply refused: a dialog says why and offers to mount it read-only.
+- **Disk images**: a double-click on an `.iso` or `.img` (or Mount in its menu, or "Mount disk
+  image" in the palette) mounts it read-only and opens it, and it is listed here with a button to
+  unmount it. An image with partitions, as for a Raspberry Pi, has each of them mounted and the
+  largest opened. udisks asks for the administrator's password on most systems; when it is not
+  given, an `.iso` opens as an archive instead, which "Open in new tab" always does.
 - **Right-click a drive** to unmount it (one you mounted, not one in `/etc/fstab` or the system's
   own), safely remove a removable one, or hide it. Hidden drives are remembered by the
   filesystem's UUID, and "Show hidden drives" in the section's menu lists them again so one can
@@ -327,7 +367,8 @@ Settings a command is one line, run by `sh -c`.
   opened, here and in other programs (`recently-used.xbel`, which Vanta Explorer also writes
   to), and what came into Downloads the last 30 days, newest first with the folder each file
   is in. The Trash holds what was trashed on
-  every drive (each has a trash of its own) in one place.
+  every drive (each has a trash of its own) in one place. It can empty itself of what has been
+  in it longer than a week, a month or so (`trashMaxAge`, Files in Settings); off by default.
 - **Right-click to arrange it**: move a section or an entry up or down, rename or remove a
   section of your own, and remove any entry, special folders included. Right-click a folder in
   the file view and choose **Add to sidebar** to put it in Special Folders or one of your own

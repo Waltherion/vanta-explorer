@@ -85,6 +85,11 @@ pub const DEFAULT_LOCAL: &str = r##"// Vanta Explorer, this machine only: kept w
   // made. A move always keeps the date.
   // "keepDates": true,
 
+  // Days after which what is in the trash is deleted for good, on every drive: looked at when a
+  // window opens and every hour after that. Nothing asks first and nothing brings it back.
+  // 0: only you empty the trash.
+  // "trashMaxAge": 0,
+
   // Folders before files, whichever column the list is sorted by. false: folders sort in
   // among the files, by name, size or date like everything else.
   // "foldersFirst": true,
@@ -120,15 +125,17 @@ pub const DEFAULT_LOCAL: &str = r##"// Vanta Explorer, this machine only: kept w
   // "items" (in a folder), "dimensions" (images and video), "duration" (video and audio),
   // "color" (images and video: PQ, HLG, Linear, SDR or Gain map, the primaries, and the peak in
   // nits when the file says it; HDR in the accent), "pages" (PDF), "git" (the file's state in
-  // its repository). "usage": a bar for each entry's share of the folder, with folderSizes below. Right-click a title to tick columns on and
-  // off, kept until this setting is changed. Drag a title to move its column; when the
+  // its repository). "usage": a bar for each entry's share of the folder, with folderSizes
+  // below. "comment": the comment written in Properties, or in Dolphin (`user.xdg.comment`).
+  // Right-click a title to tick columns on and off, kept until this setting is changed. Drag a title to move its column; when the
   // columns are wider than the pane, the list scrolls sideways (Shift and the wheel). The trash
   // shows where each item came from and when it was trashed by itself. [] for Name, Size and
   // Modified alone.
   // "columns": ["type"],
 
   // Folders' sizes in the Size column, everything inside them added up in the background, so
-  // sorting by size puts the biggest folders first. A big folder takes a while the first time.
+  // sorting by size puts the biggest folders first. Until a folder has been added up, what it
+  // held last time is shown with a ~ before it.
   // "folderSizes": false,
 
   // Column widths. "auto": each column as narrow as what the folder shows in it lets it be,

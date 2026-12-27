@@ -10,7 +10,7 @@ libc = "0.2"
 vanta-config = { path = "../vanta-config" }
 vanta-gpu = { path = "../vanta-gpu" }
 vanta-ui = { path = "../vanta-ui" }
-vanta-hdr = { path = "../vanta-hdr" }
+vanta-hdr = { path = "../vanta-hdr", features = ["webp"] }
 anyhow = "1"
 ash = "0.38.0"
 winit = "0.30.13"

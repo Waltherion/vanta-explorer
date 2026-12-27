@@ -27,6 +27,8 @@ pub enum Kind {
     Git,
     /// Everything inside a folder added up.
     Tree,
+    /// Its comment and tags (`xdg`), stamped with `xdg::stamp`.
+    Attrs,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +42,7 @@ pub enum Value {
     /// changed files is "modified".
     Git(Arc<HashMap<String, &'static str>>),
     Bytes(u64),
+    Attrs(Arc<crate::xdg::Attrs>),
     /// Nothing to show: not that kind of file, unreadable, or a folder another drive is
     /// mounted on (not added up, it could be a network drive).
     Nothing,
@@ -134,6 +137,11 @@ fn read(path: &Path, kind: Kind) -> Value {
             pages.map_or(Value::Nothing, |n| Value::Pages(n.max(0) as u32))
         }
         Kind::Git => git_states(path).map_or(Value::Nothing, |m| Value::Git(Arc::new(m))),
+        Kind::Attrs => {
+            let attrs = crate::xdg::read(path);
+            crate::tags::saw(path, &attrs.tags);
+            Value::Attrs(Arc::new(attrs))
+        }
         Kind::Tree => tree_bytes(path).map_or(Value::Nothing, Value::Bytes),
     }
 }
@@ -193,23 +201,9 @@ fn tree_bytes(dir: &Path) -> Option<u64> {
     if parent_dev.is_some_and(|d| d != top.dev()) {
         return None;
     }
-    let dev = top.dev();
-    let mut total = 0u64;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for de in rd.flatten() {
-            let Ok(m) = de.metadata() else { continue };
-            if m.is_dir() {
-                if m.dev() == dev {
-                    stack.push(de.path());
-                }
-            } else if m.is_file() {
-                total += m.len();
-            }
-        }
-    }
-    Some(total)
+    let total = *crate::dir_size::add_up(&[dir.to_path_buf()], &std::sync::atomic::AtomicBool::new(false), |_| {})?.first()?;
+    crate::dir_size::remember(dir, total);
+    Some(total.bytes)
 }
 
 /// What `kind` is for `path` with `stamp` (`Key`), if it is known. Otherwise it is asked for,

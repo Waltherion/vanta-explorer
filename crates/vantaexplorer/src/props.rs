@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::dir_size::DirSize;
+use crate::stops::Stops;
 
 /// One open Properties window.
 pub struct Properties {
@@ -35,6 +36,57 @@ pub struct Properties {
     /// The text on the clipboard, read once the checksum is worked out (None: not read yet),
     /// to compare with a SHA-256 copied from where the file came from.
     clip: Option<Option<String>>,
+    /// The one item's comment, when there is one or it may be given one.
+    comment: Option<Note>,
+    /// Whether tags may be put on them.
+    taggable: bool,
+    /// For a single video: its sound, subtitles and chapters.
+    tracks: crate::tracks::Tracks,
+    /// Where the keyboard can be among its buttons, boxes and the comment.
+    stops: Stops,
+    /// The comment had the focus when it was last drawn. Asked for then, since egui takes the
+    /// focus away on Escape before anybody hears of the key.
+    writing: bool,
+}
+
+/// The comment being written.
+struct Note {
+    path: PathBuf,
+    /// On disk as last read: read again every frame, so an undo while the window is open shows.
+    seen: String,
+    /// In the field.
+    text: String,
+    /// The last one asked to be written, so it is not asked for twice before it is.
+    sent: Option<String>,
+    writable: bool,
+}
+
+impl Note {
+    fn new(path: &Path) -> Option<Self> {
+        let seen = crate::xdg::get(path, crate::xdg::Attr::Comment).unwrap_or_default();
+        let writable = crate::xdg::writable(path);
+        (writable || !seen.is_empty()).then(|| Note { path: path.into(), text: seen.clone(), seen, sent: None, writable })
+    }
+
+    fn reread(&mut self) {
+        let now = crate::xdg::get(&self.path, crate::xdg::Attr::Comment).unwrap_or_default();
+        if now != self.seen {
+            self.seen = now.clone();
+            self.text = now;
+            self.sent = None;
+        }
+    }
+
+    /// What is written and not saved yet, taken to be saved.
+    fn take(&mut self) -> Option<crate::xdg::Change> {
+        if self.text == *self.sent.as_ref().unwrap_or(&self.seen) {
+            return None;
+        }
+        let text = self.text.trim_end().to_string();
+        self.text = text.clone();
+        self.sent = Some(text.clone());
+        Some(crate::xdg::Change { path: self.path.clone(), attr: crate::xdg::Attr::Comment, value: (!text.is_empty()).then_some(text) })
+    }
 }
 
 /// The checksum line's state.
@@ -71,6 +123,10 @@ pub enum Wants {
     OpenWith(PathBuf),
     /// A box was ticked: give the item these permission bits.
     SetMode(PathBuf, u32),
+    /// The comment was changed.
+    SetAttr(crate::xdg::Change),
+    /// "Edit..." beside the tags: the window for them.
+    Tags(Vec<PathBuf>),
 }
 
 impl Properties {
@@ -98,7 +154,10 @@ impl Properties {
         let editable = single.then(|| std::fs::symlink_metadata(&paths[0]).ok()).flatten().filter(owned_and_not_a_link).map(|m| (paths[0].clone(), m.is_dir()));
         let mode = editable.as_ref().and_then(|(p, _)| mode_of(p)).unwrap_or(0);
         let checksum = if single && std::fs::metadata(&paths[0]).is_ok_and(|m| m.is_file()) { Checksum::Ready } else { Checksum::None };
-        Self { paths, rows, folders: size, file_bytes, file_count, has_folders, mime, editable, seen: mode, shown: mode, checksum, clip: None }
+        let comment = single.then(|| Note::new(&paths[0])).flatten();
+        let tracks = if single { crate::tracks::Tracks::of(&paths[0]) } else { crate::tracks::Tracks::None };
+        let taggable = paths.iter().all(|p| crate::xdg::writable(p));
+        Self { comment, taggable, tracks, paths, rows, folders: size, file_bytes, file_count, has_folders, mime, editable, seen: mode, shown: mode, checksum, clip: None, stops: Stops::default(), writing: false }
     }
 
     /// Reads the permission bits again; when they changed on disk, the boxes and the lines
@@ -146,6 +205,17 @@ impl Properties {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.reread_mode();
+        // Enter and Escape belong to the field while it is written in: they save it or put it
+        // back, and close the window only after that.
+        let typing = self.writing;
+        self.stops.keys(ctx, typing && self.comment.as_ref().is_some_and(|n| n.text.contains('\n')));
+        // What there is no room for is gone through a page at a time.
+        let page = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) as i32 - i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) as i32);
+        if !typing {
+            if let Some(n) = &mut self.comment {
+                n.reread();
+            }
+        }
         if let Checksum::Working(rx) = &self.checksum {
             match rx.try_recv() {
                 Ok(r) => self.checksum = Checksum::Done(r),
@@ -166,7 +236,13 @@ impl Properties {
             .show(ctx, |ui| {
                 let text = ui.visuals().strong_text_color();
                 let label = ui.visuals().weak_text_color();
-                egui::Grid::new("properties-grid").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                // A film with many tracks can be taller than the window: the facts scroll then.
+                let room = (ctx.content_rect().height() - 110.0).max(120.0);
+                egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                    if page != 0 {
+                        ui.scroll_with_delta(egui::vec2(0.0, -page as f32 * room * 0.9));
+                    }
+                    egui::Grid::new("properties-grid").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
                     let row = |ui: &mut egui::Ui, k: &str, v: &str| {
                         ui.label(egui::RichText::new(k).color(label));
                         ui.add(egui::Label::new(egui::RichText::new(v).color(text)).wrap().selectable(true));
@@ -186,12 +262,57 @@ impl Properties {
                         size.push_str(", counting...");
                     }
                     row(ui, "Size", &size);
+                    if let Some(note) = &mut self.comment {
+                        ui.label(egui::RichText::new("Comment").color(label));
+                        if note.writable {
+                            // Enter saves; Shift+Enter is a new line.
+                            let field = egui::TextEdit::multiline(&mut note.text)
+                                .id(egui::Id::new("properties-comment"))
+                                .hint_text("None")
+                                .desired_rows(1)
+                                .desired_width(360.0)
+                                .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter));
+                            let r = ui.add(field);
+                            let r = self.stops.add(r, ui, accent);
+                            if r.has_focus() && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Enter)) {
+                                r.surrender_focus();
+                            }
+                            if typing && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                note.text = note.sent.clone().unwrap_or_else(|| note.seen.clone());
+                                r.surrender_focus();
+                            } else if !r.has_focus() {
+                                if let Some(change) = note.take() {
+                                    wants = Wants::SetAttr(change);
+                                }
+                            }
+                            self.writing = r.has_focus();
+                        } else {
+                            ui.add(egui::Label::new(egui::RichText::new(&note.text).color(text)).wrap().selectable(true));
+                        }
+                        ui.end_row();
+                    }
+                    let tags = match self.paths.as_slice() {
+                        [one] => crate::xdg::read(one).tags.join(", "),
+                        _ => String::new(),
+                    };
+                    if self.taggable || !tags.is_empty() {
+                        ui.label(egui::RichText::new("Tags").color(label));
+                        ui.horizontal(|ui| {
+                            if !tags.is_empty() {
+                                ui.label(egui::RichText::new(&tags).color(text));
+                            }
+                            if self.taggable && self.stops.add(ui.small_button("Edit..."), ui, accent).clicked() {
+                                wants = Wants::Tags(self.paths.clone());
+                            }
+                        });
+                        ui.end_row();
+                    }
                     if let Some(mime) = &self.mime {
                         ui.label(egui::RichText::new("Opens with").color(label));
                         ui.horizontal(|ui| {
                             let app = default_app(mime).unwrap_or_else(|| "nothing set".into());
                             ui.label(egui::RichText::new(app).color(text));
-                            if ui.small_button("Change...").on_hover_text("Choose the application, for every file of this type").clicked() {
+                            if self.stops.add(ui.small_button("Change...").on_hover_text("Choose the application, for every file of this type"), ui, accent).clicked() {
                                 wants = Wants::OpenWith(self.paths[0].clone());
                             }
                         });
@@ -201,7 +322,7 @@ impl Properties {
                         ui.label(egui::RichText::new("SHA-256").color(label));
                         ui.horizontal(|ui| match &self.checksum {
                             Checksum::Ready => {
-                                if ui.small_button("Calculate").on_hover_text("Work out the file's SHA-256 checksum").clicked() {
+                                if self.stops.add(ui.small_button("Calculate").on_hover_text("Work out the file's SHA-256 checksum"), ui, accent).clicked() {
                                     let (tx, rx) = std::sync::mpsc::channel();
                                     let path = self.paths[0].clone();
                                     std::thread::spawn(move || {
@@ -215,7 +336,7 @@ impl Properties {
                             }
                             Checksum::Done(Ok(hex)) => {
                                 ui.add(egui::Label::new(egui::RichText::new(hex).color(text).monospace().small()).selectable(true));
-                                if ui.small_button("Copy").clicked() {
+                                if self.stops.add(ui.small_button("Copy"), ui, accent).clicked() {
                                     ui.ctx().copy_text(hex.clone());
                                 }
                                 match self.clip.as_ref().map(|c| compare_digest(hex, c.as_deref())) {
@@ -227,7 +348,7 @@ impl Properties {
                                     }
                                     Some(None) => {
                                         // Copied after the checksum was worked out: looked at again.
-                                        if ui.small_button("Compare").on_hover_text("Compare with a SHA-256 on the clipboard").clicked() {
+                                        if self.stops.add(ui.small_button("Compare").on_hover_text("Compare with a SHA-256 on the clipboard"), ui, accent).clicked() {
                                             self.clip = None;
                                         }
                                     }
@@ -241,24 +362,34 @@ impl Properties {
                         });
                         ui.end_row();
                     }
+                    self.tracks.show(ui, &mut self.stops, label, text, accent);
                     if let Some((path, is_dir)) = self.editable.clone() {
-                        if let Some(mode) = permission_boxes(ui, label, self.shown, is_dir) {
+                        if let Some(mode) = permission_boxes(ui, &mut self.stops, label, accent, self.shown, is_dir) {
                             self.shown = mode;
                             wants = Wants::SetMode(path, mode);
                         }
                     }
+                    });
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    // Alt+Enter opened it; Enter alone, or Escape, closes it.
-                    let keys = ui.input(|i| i.key_pressed(egui::Key::Escape) || (i.key_pressed(egui::Key::Enter) && !i.modifiers.alt));
-                    if ui.button(egui::RichText::new("Close").color(accent)).clicked() || keys {
+                    // Alt+Enter opened it; Enter alone, or Escape, closes it. On one of its buttons
+                    // or boxes, Enter is that one's.
+                    let on_one = self.stops.any(ui.ctx());
+                    let keys = !typing && ui.input(|i| i.key_pressed(egui::Key::Escape) || (i.key_pressed(egui::Key::Enter) && !i.modifiers.alt && !on_one));
+                    if self.stops.add(ui.button(egui::RichText::new("Close").color(accent)), ui, accent).clicked() || keys {
                         close = true;
                     }
                 });
             });
-        if matches!(wants, Wants::OpenWith(_)) {
+        if matches!(wants, Wants::OpenWith(_) | Wants::Tags(_)) {
             close = true;
+        }
+        // Closed with the mouse while the field was still being written in.
+        if (close || !open) && matches!(wants, Wants::Nothing) {
+            if let Some(change) = self.comment.as_mut().and_then(Note::take) {
+                wants = Wants::SetAttr(change);
+            }
         }
         (open && !close, wants)
     }
@@ -384,7 +515,7 @@ pub fn runnable(mode: u32, on: bool) -> u32 {
 
 /// The boxes for who may read, write and run (for a folder: open) it, and for a file the one
 /// that makes it a program, as rows of the properties grid. Returns the bits a box changed.
-fn permission_boxes(ui: &mut egui::Ui, label: egui::Color32, mode: u32, is_dir: bool) -> Option<u32> {
+fn permission_boxes(ui: &mut egui::Ui, stops: &mut Stops, label: egui::Color32, ring: egui::Color32, mode: u32, is_dir: bool) -> Option<u32> {
     let mut changed = None;
     ui.label(egui::RichText::new("Who may").color(label));
     egui::Grid::new("permission-boxes").num_columns(4).spacing([12.0, 2.0]).show(ui, |ui| {
@@ -397,7 +528,7 @@ fn permission_boxes(ui: &mut egui::Ui, label: egui::Color32, mode: u32, is_dir: 
             ui.label(egui::RichText::new(who).color(label));
             for what in [4, 2, 1] {
                 let mut on = mode & (what << shift) != 0;
-                if ui.checkbox(&mut on, "").changed() {
+                if stops.add(ui.checkbox(&mut on, ""), ui, ring).changed() {
                     changed = Some(with_bit(mode, shift, what, on));
                 }
             }
@@ -408,7 +539,7 @@ fn permission_boxes(ui: &mut egui::Ui, label: egui::Color32, mode: u32, is_dir: 
     if !is_dir {
         ui.label("");
         let mut on = mode & 0o100 != 0;
-        if ui.checkbox(&mut on, "Allow running as a program").on_hover_text("Lets it be started like an application").changed() {
+        if stops.add(ui.checkbox(&mut on, "Allow running as a program").on_hover_text("Lets it be started like an application"), ui, ring).changed() {
             changed = Some(runnable(mode, on));
         }
         ui.end_row();
@@ -526,6 +657,107 @@ fn default_app(mime: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The window without a pointer: into the comment and out again, along its buttons and boxes,
+    /// and closed.
+    #[test]
+    fn the_window_works_with_the_keys() {
+        use super::{Properties, Wants};
+        use crate::xdg::Attr;
+        use egui::{Event, Key, Modifiers};
+        let d = std::env::temp_dir().join(format!("vx-props-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("notes.txt");
+        std::fs::write(&file, "x").unwrap();
+        if !crate::xdg::writable(&file) {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut p = Properties::new(vec![file.clone()], "%Y");
+        let frame = |p: &mut Properties, events: Vec<Event>| {
+            let (mut open, mut wants) = (true, Wants::Nothing);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                // What is behind it: Tab is not to go there.
+                let _ = ui.button("behind");
+                (open, wants) = p.show(ui.ctx(), egui::Color32::WHITE, egui::Color32::RED);
+            });
+            (open, wants)
+        };
+        let press = |key: Key, modifiers: Modifiers| vec![Event::ModifiersChanged(modifiers), Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        let key = |k: Key| press(k, Modifiers::NONE);
+        let text = |t: &str| vec![Event::Text(t.into())];
+        frame(&mut p, vec![]);
+
+        // Down goes to the first there is, the comment, and what is typed lands in it.
+        frame(&mut p, key(Key::ArrowDown));
+        frame(&mut p, text("hello"));
+        // Escape there gives back what it was, and does not close the window.
+        let (open, wants) = frame(&mut p, key(Key::Escape));
+        assert!(open && matches!(wants, Wants::Nothing));
+        assert_eq!(p.comment.as_ref().unwrap().text, "");
+        // Enter saves it.
+        frame(&mut p, press(Key::Tab, Modifiers::SHIFT));
+        frame(&mut p, key(Key::Tab));
+        assert!(p.writing, "back in the comment");
+        frame(&mut p, text("hello"));
+        let (open, wants) = frame(&mut p, key(Key::Enter));
+        assert!(open);
+        let Wants::SetAttr(c) = wants else { panic!("the comment was not saved") };
+        assert!(c.attr == Attr::Comment && c.value.as_deref() == Some("hello"));
+        crate::xdg::set(&c).unwrap();
+        frame(&mut p, vec![]);
+
+        // On from there, past Tags, to a box: Space ticks it.
+        let mut boxes = 0;
+        for _ in 0..14 {
+            frame(&mut p, key(Key::Tab));
+            if let (true, Wants::SetMode(at, mode)) = frame(&mut p, key(Key::Space)) {
+                assert_eq!(at, file);
+                assert_ne!(mode, super::mode_of(&file).unwrap());
+                boxes += 1;
+                break;
+            }
+            // "Edit..." and "Change..." close the window for one of their own; here it stays.
+        }
+        assert_eq!(boxes, 1, "a permission box was reached");
+        // Enter on a box is the box's.
+        assert!(matches!(frame(&mut p, key(Key::Enter)), (true, Wants::SetMode(..))));
+
+        // Up from the boxes to "Edit...": Enter there asks for the tags' window.
+        let mut asked = false;
+        for _ in 0..12 {
+            frame(&mut p, key(Key::ArrowUp));
+            if p.writing {
+                break;
+            }
+            asked = matches!(frame(&mut p, key(Key::Enter)), (false, Wants::Tags(_)));
+            if asked {
+                break;
+            }
+        }
+        assert!(asked, "Edit... was reached with the arrows");
+
+        // As it opens, Enter closes it, and so does Escape.
+        for k in [Key::Enter, Key::Escape] {
+            let mut p = Properties::new(vec![file.clone()], "%Y");
+            frame(&mut p, vec![]);
+            assert!(!frame(&mut p, key(k)).0);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_comment_is_saved_once() {
+        let mut n = super::Note { path: "/x/a".into(), seen: "old \n".into(), text: "old \n".into(), sent: None, writable: true };
+        assert_eq!(n.take(), None, "looked at, not changed");
+        n.text = "new\n".into();
+        assert_eq!(n.take().unwrap().value.as_deref(), Some("new"));
+        assert_eq!(n.take(), None, "asked for already");
+        n.text = String::new();
+        assert_eq!(n.take().unwrap().value, None, "emptied: taken away");
+    }
 
     /// A copied SHA-256 is found in either case of letters and as sha256sum writes it.
     #[test]

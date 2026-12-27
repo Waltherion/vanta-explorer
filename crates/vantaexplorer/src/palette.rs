@@ -109,6 +109,16 @@ pub enum Menu {
     SearchContents,
     /// Show in Groups, on or off.
     Groups,
+    Tags,
+    SaveSearch,
+    /// The pictures marked, in another format.
+    Convert,
+    /// The disk image marked, as a drive.
+    MountImage,
+    /// What is marked, in Vanta Viewer.
+    View,
+    /// The one marked, on every screen through Vanta Paper.
+    Wallpaper,
 }
 
 /// A setting a command turns on and off, shown with a check mark when it is on.
@@ -173,6 +183,18 @@ pub enum When {
     HdrPreview,
     /// There is a drive that is not mounted.
     Unmounted,
+    /// Something is marked that tags can be put on.
+    Taggable,
+    /// Pictures are marked, and nothing else.
+    Pictures,
+    /// A disk image is marked.
+    Image,
+    /// Pictures Vanta Viewer opens are marked.
+    Viewable,
+    /// One picture or video Vanta Paper can put up is marked.
+    Wallpaper,
+    /// The subfolders are being searched for something.
+    Searching,
 }
 
 pub struct Command {
@@ -237,6 +259,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("Delete for good", "Shift+Delete", key(Key::Delete, SHIFT), When::Marked),
     cmd("Open with...", "", Fire::Step(Step::OpenWith), When::Files),
     cmd("Compress to...", "", Fire::Step(Step::CompressTo), When::Marked),
+    cmd("Convert to...", "", Fire::Menu(Menu::Convert), When::Pictures),
+    cmd("Mount disk image", "", Fire::Menu(Menu::MountImage), When::Image),
     cmd("Extract here", "", Fire::Menu(Menu::ExtractHere), When::Archive),
     cmd("Extract to a new folder", "", Fire::Menu(Menu::ExtractToFolder), When::Archive),
     cmd("New file", "", Fire::Menu(Menu::NewFile), When::Always),
@@ -248,6 +272,10 @@ pub const COMMANDS: &[Command] = &[
     cmd("Mount drive...", "", Fire::Step(Step::MountDrive), When::Unmounted),
     cmd("Undo", "Ctrl+Z", key(Key::Z, CTRL), When::Undo),
     cmd("Redo", "Ctrl+Y", key(Key::Y, CTRL), When::Redo),
+    cmd("Tags...", "", Fire::Menu(Menu::Tags), When::Taggable),
+    cmd("Open in Vanta Viewer", "", Fire::Menu(Menu::View), When::Viewable),
+    cmd("Set as wallpaper", "", Fire::Menu(Menu::Wallpaper), When::Wallpaper),
+    cmd("Save search", "", Fire::Menu(Menu::SaveSearch), When::Searching),
     cmd("Properties", "Alt+Enter", key(Key::Enter, ALT), When::Always),
     cmd("Menu", "F10", key(Key::F10, NONE), When::Always),
     cmd("Edit the text file in the preview", "Ctrl+E", key(Key::E, CTRL), When::One),
@@ -337,6 +365,18 @@ pub struct State {
     pub sdr_preview: bool,
     /// The drives that are not mounted, as the sidebar lists them (hidden ones left out).
     pub volumes: Vec<crate::mounting::Volume>,
+    /// Files or folders are marked that tags can be put on.
+    pub taggable: bool,
+    /// Pictures are marked, and nothing else.
+    pub pictures: bool,
+    /// One disk image is marked.
+    pub image: bool,
+    /// Pictures are marked, and Vanta Viewer is there to open them.
+    pub viewable: bool,
+    /// One picture or video is marked, and Vanta Paper is there to put it up.
+    pub wallpaper: bool,
+    /// The search shown can be saved.
+    pub searching: bool,
     /// Keys of one's own (`keys`), shown in place of the commands' own.
     pub keys: std::collections::BTreeMap<String, Vec<String>>,
     /// The actions of one's own, and whether each is for what is marked (or for the folder).
@@ -438,6 +478,12 @@ impl State {
             When::CustomWidths => "already automatic",
             When::HdrPreview => "preview an HDR picture or video first",
             When::Unmounted => "every drive is mounted",
+            When::Taggable => "mark files outside the trash first",
+            When::Pictures => "mark pictures first",
+            When::Image => "mark an .iso or .img first",
+            When::Viewable => "mark pictures first",
+            When::Wallpaper => "mark one picture or video first",
+            When::Searching => "search the subfolders for something first",
             When::FolderView => {
                 if self.in_trash {
                     "not in the trash"
@@ -471,6 +517,12 @@ impl State {
             When::HdrPreview => self.hdr_preview,
             When::NotTree => !self.tree && !self.map,
             When::Unmounted => !self.volumes.is_empty(),
+            When::Taggable => self.taggable,
+            When::Pictures => self.pictures,
+            When::Image => self.image,
+            When::Viewable => self.viewable,
+            When::Wallpaper => self.wallpaper,
+            When::Searching => self.searching,
         }
     }
 
@@ -1185,6 +1237,12 @@ mod tests {
             hdr_preview: false,
             sdr_preview: false,
             volumes: Vec::new(),
+            taggable: false,
+            pictures: false,
+            image: false,
+            viewable: false,
+            wallpaper: false,
+            searching: false,
             keys: Default::default(),
             actions: Vec::new(),
         }
@@ -1347,6 +1405,34 @@ mod tests {
         assert!(matches!(run_by_key(&mut Palette::default(), "Shrink".into(), &st), Some(Pick::Action(a)) if a == "Shrink"));
         assert!(matches!(run_by_key(&mut Palette::default(), "Compare".into(), &st), Some(Pick::Refused(_))));
         assert!(run_by_key(&mut Palette::default(), "Gone since".into(), &st).is_none());
+    }
+
+    /// What was added with a button, a menu entry or a dialog has a command too, which can run
+    /// where it makes sense, and says why where it does not.
+    #[test]
+    fn what_has_a_button_has_a_command() {
+        type Marked = fn(&mut State);
+        let cases: [(&str, Marked); 6] = [
+            ("Tags...", |s| s.taggable = true),
+            ("Save search", |s| s.searching = true),
+            ("Open in Vanta Viewer", |s| s.viewable = true),
+            ("Set as wallpaper", |s| s.wallpaper = true),
+            ("Mount disk image", |s| s.image = true),
+            ("Convert to...", |s| s.pictures = true),
+        ];
+        for (label, with) in cases {
+            let c = COMMANDS.iter().find(|c| c.label == label).unwrap_or_else(|| panic!("no command {label}"));
+            assert!(!state().allows(c.when), "{label} with nothing marked");
+            assert!(!state().why_not(c.when).is_empty(), "{label} says why not");
+            let mut s = state();
+            with(&mut s);
+            assert!(s.allows(c.when), "{label}");
+            assert!(matches!(c.fire, Fire::Menu(_)));
+        }
+        // The four buttons in the path row, each with the key its tooltip names.
+        for (label, key) in [("List view", "Ctrl+1"), ("Grid view", "Ctrl+2"), ("Tree view", "Ctrl+3"), ("Disk map", "Ctrl+4")] {
+            assert!(COMMANDS.iter().any(|c| c.label == label && c.keys == key && state().allows(c.when)), "{label}");
+        }
     }
 
     #[test]

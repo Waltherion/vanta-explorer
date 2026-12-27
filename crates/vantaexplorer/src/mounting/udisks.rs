@@ -21,26 +21,26 @@ use std::time::Duration;
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-const UDISKS: &str = "org.freedesktop.UDisks2";
-const ROOT: &str = "/org/freedesktop/UDisks2";
-const BLOCK: &str = "org.freedesktop.UDisks2.Block";
-const FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
+pub(super) const UDISKS: &str = "org.freedesktop.UDisks2";
+pub(super) const ROOT: &str = "/org/freedesktop/UDisks2";
+pub(super) const BLOCK: &str = "org.freedesktop.UDisks2.Block";
+pub(super) const FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
 const ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
-const PARTITION: &str = "org.freedesktop.UDisks2.Partition";
+pub(super) const PARTITION: &str = "org.freedesktop.UDisks2.Partition";
 const DRIVE: &str = "org.freedesktop.UDisks2.Drive";
 
 /// Reading the tree: udisks answers at once or not at all.
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 /// An action: long enough for the password prompt polkit shows for an internal drive, and for
 /// udisks to flush a slow stick before it lets go of it.
-const ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(super) const ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How long a burst of signals is let settle before the tree is read again.
 const SETTLE: Duration = Duration::from_millis(250);
 /// Read again this often even without a signal, in case one was missed.
 const AGAIN: Duration = Duration::from_secs(30);
 
-type Props = HashMap<String, OwnedValue>;
-type Objects = HashMap<OwnedObjectPath, HashMap<String, Props>>;
+pub(super) type Props = HashMap<String, OwnedValue>;
+pub(super) type Objects = HashMap<OwnedObjectPath, HashMap<String, Props>>;
 
 /// A mounted device as udisks knows it, for unmounting and ejecting what the mount scan lists.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,11 +121,11 @@ pub fn watch(tx: Sender<Snapshot>) {
 
 /// A connection of its own to the system bus. Each action gets a fresh one, so a slow polkit
 /// prompt holds up nothing else.
-fn system(timeout: Duration) -> Option<Connection> {
+pub(super) fn system(timeout: Duration) -> Option<Connection> {
     zbus::blocking::connection::Builder::system().ok()?.method_timeout(timeout).build().ok()
 }
 
-fn proxy<'a>(conn: &Connection, object: &str, iface: &'a str) -> Result<Proxy<'a>, Failure> {
+pub(super) fn proxy<'a>(conn: &Connection, object: &str, iface: &'a str) -> Result<Proxy<'a>, Failure> {
     Proxy::new(conn, UDISKS, object.to_string(), iface).map_err(|e| Failure::from_zbus(&e))
 }
 
@@ -185,10 +185,7 @@ fn parse(objs: &Objects) -> (Vec<Block>, Vec<Drive>) {
             hint_name: text(b, "HintName"),
             drive: object_path(b, "Drive"),
             crypto_backing: object_path(b, "CryptoBackingDevice"),
-            mount_points: ifaces.get(FILESYSTEM).map(|f| match f.get("MountPoints").map(|v| &**v) {
-                Some(Value::Array(a)) => a.inner().iter().map(|p| PathBuf::from(bytes_text(Some(p)))).collect(),
-                _ => Vec::new(),
-            }),
+            mount_points: ifaces.get(FILESYSTEM).map(|f| paths(f.get("MountPoints").map(|v| &**v))),
             cleartext: ifaces.get(ENCRYPTED).map(|e| object_path(e, "CleartextDevice")),
             partition: ifaces.get(PARTITION).map(|p| Partition { kind: text(p, "Type"), uuid: text(p, "UUID") }),
         });
@@ -223,14 +220,14 @@ fn flag(p: &Props, key: &str) -> bool {
     matches!(p.get(key).map(|v| &**v), Some(Value::Bool(true)))
 }
 
-fn text(p: &Props, key: &str) -> String {
+pub(super) fn text(p: &Props, key: &str) -> String {
     match p.get(key).map(|v| &**v) {
         Some(Value::Str(s)) => s.as_str().to_string(),
         _ => String::new(),
     }
 }
 
-fn number(p: &Props, key: &str) -> i64 {
+pub(super) fn number(p: &Props, key: &str) -> i64 {
     match p.get(key).map(|v| &**v) {
         Some(Value::U64(n)) => *n as i64,
         Some(Value::I64(n)) => *n,
@@ -240,7 +237,7 @@ fn number(p: &Props, key: &str) -> i64 {
     }
 }
 
-fn object_path(p: &Props, key: &str) -> String {
+pub(super) fn object_path(p: &Props, key: &str) -> String {
     match p.get(key).map(|v| &**v) {
         Some(Value::ObjectPath(o)) => o.as_str().to_string(),
         _ => "/".to_string(),
@@ -248,10 +245,18 @@ fn object_path(p: &Props, key: &str) -> String {
 }
 
 /// A byte string property ("ay", NUL-terminated) as text: device names and mount points.
-fn bytes_text(v: Option<&Value>) -> String {
+pub(super) fn bytes_text(v: Option<&Value>) -> String {
     let Some(Value::Array(a)) = v else { return String::new() };
     let raw: Vec<u8> = a.inner().iter().filter_map(|x| if let Value::U8(b) = x { Some(*b) } else { None }).take_while(|b| *b != 0).collect();
     String::from_utf8_lossy(&raw).into_owned()
+}
+
+/// A list of byte strings ("aay"): where a filesystem is mounted.
+pub(super) fn paths(v: Option<&Value>) -> Vec<PathBuf> {
+    match v {
+        Some(Value::Array(a)) => a.inner().iter().map(|p| PathBuf::from(bytes_text(Some(p)))).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// What went wrong with an action, sorted into what the caller does differently for.
@@ -277,7 +282,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn from_zbus(e: &zbus::Error) -> Self {
+    pub(super) fn from_zbus(e: &zbus::Error) -> Self {
         match e {
             zbus::Error::MethodError(name, detail, _) => classify(name.as_str(), detail.as_deref().unwrap_or("")),
             other => Failure { kind: Kind::Other, message: other.to_string() },
@@ -317,7 +322,7 @@ pub fn clean(message: &str) -> String {
     if let Some(rest) = m.strip_prefix("GDBus.Error:") {
         m = rest.split_once(": ").map_or(rest, |(_, r)| r);
     }
-    for verb in ["Error mounting ", "Error unmounting ", "Error unlocking ", "Error locking ", "Error powering off ", "Error ejecting "] {
+    for verb in ["Error mounting ", "Error unmounting ", "Error unlocking ", "Error locking ", "Error powering off ", "Error ejecting ", "Error setting up loop device for "] {
         if let Some(rest) = m.strip_prefix(verb) {
             // The device, and for a mount " at <mountpoint>", up to the colon that ends them.
             if let Some((_, reason)) = rest.split_once(": ") {
@@ -356,7 +361,7 @@ pub fn windows_left_it_in_use(fstype: &str, message: &str) -> bool {
 /// The options every action passes: polkit may ask the user (it is asked to, for an internal
 /// drive, since udisks needs an administrator for those). `ro` adds the mount option that
 /// mounts read-only.
-fn options(ro: bool) -> HashMap<&'static str, Value<'static>> {
+pub(super) fn options(ro: bool) -> HashMap<&'static str, Value<'static>> {
     let mut o: HashMap<&'static str, Value<'static>> = HashMap::from([("auth.no_user_interaction", Value::Bool(false))]);
     if ro {
         o.insert("options", Value::from("ro"));
@@ -427,7 +432,7 @@ pub fn power_off(k: &Known) -> Result<(), Failure> {
     drive.call::<_, _, ()>(method, &(options(false),)).map_err(|e| Failure::from_zbus(&e))
 }
 
-fn no_bus() -> Failure {
+pub(super) fn no_bus() -> Failure {
     Failure { kind: Kind::Other, message: "No connection to udisks on the system bus".into() }
 }
 

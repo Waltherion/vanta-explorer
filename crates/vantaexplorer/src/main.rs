@@ -13,7 +13,9 @@ mod batchrename;
 mod browser;
 mod colstate;
 mod contents;
+mod convert;
 mod columns;
+mod ctl;
 mod probe;
 mod chooser;
 mod config;
@@ -21,7 +23,9 @@ mod dir_size;
 mod diskmap;
 mod help;
 mod here;
+mod order;
 mod palette;
+mod paper;
 mod docs;
 mod drives;
 mod editor;
@@ -44,11 +48,17 @@ mod settings;
 mod settings_file;
 mod settings_ui;
 mod sidebar;
+mod stops;
 mod text;
 mod thumbs;
+mod trash_age;
+mod tags;
+mod tracks;
+mod trashing;
 mod tree;
 mod views;
 mod windows;
+mod xdg;
 mod vk;
 mod watch;
 
@@ -105,6 +115,11 @@ fn main() -> Result<()> {
     if std::env::args().skip(1).any(|a| a == "-h" || a == "--help") {
         println!("{}", usage());
         return Ok(());
+    }
+
+    // `vantaexplorer ctl <command>`: say it to a window that is open, and leave.
+    if std::env::args().nth(1).as_deref() == Some("ctl") {
+        std::process::exit(ctl::run(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
 
     let probe = std::env::args().any(|a| a == "--probe");
@@ -237,6 +252,9 @@ fn main() -> Result<()> {
     docs::set_text_color(theme.text);
     let icons = icons::IconCache::new(prefs.icon_themes.clone(), cfg.square, theme.folder);
     fileops::set_keep_dates(prefs.keep_dates);
+    if chooser.is_none() && !probe {
+        trash_age::set(prefs.trash_max_age);
+    }
     model::set_folders_first(prefs.folders_first);
     columns::update_fill(prefs.folder_sizes, &prefs.columns);
     office::set_number_locale(&prefs.number_locale);
@@ -263,6 +281,8 @@ fn main() -> Result<()> {
             pastable: None,
             open_with: None,
             properties: None,
+            tags: None,
+            convert: None,
             batch_rename: None,
             renamed: None,
             palette: None,
@@ -315,7 +335,7 @@ fn main() -> Result<()> {
     // left that does not start with `--` is the path.
     if let Some(arg) = &start_folder {
         let target = std::fs::canonicalize(arg).unwrap_or_else(|_| std::path::PathBuf::from(arg));
-        let (dir, reveal) = if target.is_dir() {
+        let (dir, reveal) = if target.is_dir() || tags::is_gathered(&target) {
             (Some(target), None)
         } else if target.is_file() {
             (
@@ -369,6 +389,10 @@ struct OpsState {
     open_with: Option<OpenWithState>,
     /// The Properties window, when one is open.
     properties: Option<props::Properties>,
+    /// The window for tags.
+    tags: Option<tags::Window>,
+    /// "Convert to...": the format and size for the pictures marked.
+    convert: Option<convert::Window>,
     /// Renaming several at once (F2 with more than one selected).
     batch_rename: Option<batchrename::State>,
     /// The names a batch rename gave, to select once the folder shows them.
@@ -883,6 +907,8 @@ impl ApplicationHandler for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // A column dragged just before closing is kept.
         colstate::save();
+        tags::flush();
+        dir_size::flush();
         log::debug!("exiting: releasing GPU objects before the Wayland connection closes");
         self.state = None;
     }
@@ -907,7 +933,7 @@ impl ApplicationHandler for App {
         // is left alone and retried later: reloading mid-stream would only restart the same scan.
         self.watch
             .sync(self.ws.panes.iter().flat_map(|p| p.tabs[p.active_tab].shown_folders()));
-        for dir in self.watch.poll() {
+        for (dir, changed) in self.watch.poll() {
             let mut deferred = false;
             for pane in &mut self.ws.panes {
                 let tab = &mut pane.tabs[pane.active_tab];
@@ -917,8 +943,8 @@ impl ApplicationHandler for App {
                 if tab.busy(&dir) {
                     deferred = true;
                 } else {
-                    log::debug!("live reload: {}", dir.display());
-                    tab.refresh(&dir);
+                    log::debug!("live reload: {} ({changed:?})", dir.display());
+                    tab.refresh_changed(&dir, &changed);
                     if let Some(map) = pane.map.as_ref().filter(|_| tab.path() == dir) {
                         map.refresh(&dir);
                     }
@@ -926,7 +952,7 @@ impl ApplicationHandler for App {
                 }
             }
             if deferred {
-                self.watch.defer(dir);
+                self.watch.defer(dir, changed);
             }
         }
         dirty |= self.ws.poll();
@@ -939,6 +965,13 @@ impl ApplicationHandler for App {
                     let to = at.and_then(|(x, y)| browser::tab_target(&gfx.egui_ctx, &self.ws, egui::pos2(x, y))).map(|(to, _)| to);
                     self.ws.receive_tab(path, to);
                     req.reply("ok");
+                    dirty = true;
+                }
+                Some(windows::Asked::Do(order)) => {
+                    let done = self.ws.carry_out(order);
+                    self.sidebar.focus(false);
+                    self.ops_state.preview_focused = false;
+                    req.reply(done.map_or_else(|why| format!("error: {why}"), |()| "ok".into()));
                     dirty = true;
                 }
                 None => req.reply("error: unknown request"),
@@ -977,6 +1010,9 @@ impl ApplicationHandler for App {
             // A different icon theme means everything drawn from the old one is stale.
             self.icons.set_themes(s.icon_themes.clone(), self.cfg.square);
             fileops::set_keep_dates(s.keep_dates);
+            if self.chooser.is_none() {
+                trash_age::set(s.trash_max_age);
+            }
             if office::set_number_locale(&s.number_locale) {
                 // A sheet on screen is read again with the new separators.
                 self.ops_state.refresh_preview = true;
@@ -1616,6 +1652,7 @@ fn draw(
         Some(d) => d.cut_files().into_iter().collect(),
         None => app_ops.clipboard.iter().filter(|c| c.1).flat_map(|c| c.0.clone()).collect(),
     };
+    paper::refresh(|| gfx.window.available_monitors().filter_map(|m| m.name()).collect());
     let mut output = gfx.egui_ctx.run_ui(raw_input, |root| {
         app_ui(
             root,
@@ -1780,6 +1817,35 @@ fn draw(
             }
             browser::Action::Properties(paths) => {
                 app_ops.properties = Some(props::Properties::new(paths, &settings.date_format));
+            }
+            browser::Action::Tags(paths) => {
+                app_ops.tags = Some(tags::Window::new(paths));
+            }
+            browser::Action::MountImage(path) => {
+                // Without udisks to mount it, what can be read as an archive still is.
+                if !drives.service() {
+                    open_unmounted(&path, ws, app_ops, "udisks is not running");
+                } else if app_ops.unmount_next.is_some() || !drives.start(mounting::Job::Image(path.clone())) {
+                    app_ops.toast = Some(("Another drive is still being mounted or unmounted".into(), std::time::Instant::now()));
+                } else {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    app_ops.toast = Some((format!("Mounting {name}..."), std::time::Instant::now()));
+                }
+            }
+            browser::Action::View(paths) => {
+                if let Err(why) = paper::view(&paths) {
+                    app_ops.toast = Some((why, std::time::Instant::now()));
+                }
+            }
+            browser::Action::Wallpaper(path) => {
+                let ctx = gfx.egui_ctx.clone();
+                paper::put_up(path, move || ctx.request_repaint());
+            }
+            browser::Action::Convert(paths) => app_ops.convert = Some(convert::Window::new(paths)),
+            browser::Action::SaveSearch => {
+                let search = sidebar::SavedSearch::of(ws.active_pane().tab_ref());
+                let (query, new) = (search.query.clone(), sidebar.save_search(search));
+                app_ops.toast = Some((if new { format!("Search for {query} saved in the sidebar") } else { "That search is saved already".into() }, std::time::Instant::now()));
             }
             browser::Action::BatchRename(entries) => {
                 app_ops.batch_rename = Some(batchrename::State::new(entries));
@@ -2023,6 +2089,8 @@ fn app_ui(
         || app_ops.pending_error.is_some()
         || app_ops.open_with.is_some()
         || app_ops.properties.is_some()
+        || app_ops.tags.is_some()
+        || app_ops.convert.is_some()
         || app_ops.batch_rename.is_some()
         || app_ops.editor_prompt.is_some()
         || app_ops.mount_dialog.is_some()
@@ -2255,6 +2323,17 @@ fn app_ui(
         let pane = ws.active_pane();
         pane.tab().navigate(folder);
         pane.map.get_or_insert_with(diskmap::Map::new);
+    }
+    if let Some(search) = sidebar.take_search_request() {
+        let pane = ws.active_pane();
+        pane.map = None;
+        search.run(pane.tab());
+    }
+    if let Some(tag) = sidebar.take_untag_request() {
+        let attrs = tags::without(&tag);
+        if !attrs.is_empty() {
+            app_ops.ops.submit(fileops::Request { kind: fileops::OpKind::SetAttr, attrs, ..Default::default() });
+        }
     }
     if sidebar.take_empty_trash_request() {
         // The same question the trash view's own Empty Trash asks.
@@ -2575,6 +2654,12 @@ fn app_ui(
             view_subfolders: view_own.is_some_and(|v| v.subfolders),
             hdr_preview: preview.is_hdr && matches!(preview.shown, preview::Shown::Hdr),
             sdr_preview: preview.show_sdr.get(),
+            taggable: !marked.is_empty() && !in_trash && !tab.admin && archive::split(tab.path()).is_none(),
+            pictures: !in_trash && !tab.admin && archive::split(tab.path()).is_none() && marked.iter().all(|(_, dir)| !dir) && convert::convertible(marked.iter().map(|(p, _)| p.as_path())),
+            image: matches!(marked.as_slice(), [(p, false)] if browser::image_here(p, tab)),
+            viewable: !in_trash && archive::split(tab.path()).is_none() && marked.iter().all(|(_, dir)| !dir) && paper::viewable(marked.iter().map(|(p, _)| p.as_path())),
+            wallpaper: !in_trash && archive::split(tab.path()).is_none() && matches!(marked.as_slice(), [(p, false)] if paper::can_be_wallpaper(p)),
+            searching: browser::can_save_search(tab),
             volumes: drives.volumes().filter(|v| !sidebar.is_hidden(&v.keys)).cloned().collect(),
             keys: settings.keys.clone(),
             actions: {
@@ -2824,6 +2909,18 @@ fn palette_menu(m: palette::Menu, ws: &mut panes::Workspace, actions: &std::cell
             return;
         }
         palette::Menu::Groups => return,
+        palette::Menu::Tags => browser::Action::Tags(paths),
+        palette::Menu::SaveSearch => browser::Action::SaveSearch,
+        palette::Menu::Convert => browser::Action::Convert(paths),
+        palette::Menu::View => browser::Action::View(paths),
+        palette::Menu::MountImage => match paths.into_iter().next() {
+            Some(p) => browser::Action::MountImage(p),
+            None => return,
+        },
+        palette::Menu::Wallpaper => match paths.into_iter().next() {
+            Some(p) => browser::Action::Wallpaper(p),
+            None => return,
+        },
         palette::Menu::OpenAdmin => {
             let marked_folder = (paths.len() == 1 && paths[0].is_dir()).then(|| paths[0].clone());
             browser::Action::OpenAdmin(marked_folder.unwrap_or_else(|| tab.path().to_path_buf()))
@@ -2949,15 +3046,9 @@ fn status_bar(
         }
     });
     if toggle_view {
-        use crate::panes::{DEFAULT_ZOOM, GRID_THRESHOLD};
+        use crate::panes::{DEFAULT_ZOOM, GRID_DEFAULT};
         let p = ws.active_pane();
-        // Jump to a comfortable grid size rather than the threshold itself, which would be a
-        // grid of postage stamps.
-        p.zoom = if p.is_grid() {
-            DEFAULT_ZOOM
-        } else {
-            GRID_THRESHOLD * 2.4
-        };
+        p.zoom = if p.is_grid() { DEFAULT_ZOOM } else { GRID_DEFAULT };
     }
     toggled
 }
@@ -2997,6 +3088,11 @@ fn inverse_request(rec: &fileops::UndoRecord) -> Option<fileops::Request> {
         UndoAction::Mode(before) if !before.is_empty() => Some(Request {
             kind: OpKind::SetMode,
             modes: before.clone(),
+            ..Default::default()
+        }),
+        UndoAction::Attrs(before) if !before.is_empty() => Some(Request {
+            kind: OpKind::SetAttr,
+            attrs: before.clone(),
             ..Default::default()
         }),
         _ => None,
@@ -3067,6 +3163,10 @@ fn describe(rec: &fileops::UndoRecord) -> String {
         UndoAction::Restored(r) => format!("restore of {} item(s)", r.len()),
         UndoAction::Renamed { .. } => "rename".to_string(),
         UndoAction::Mode(_) => "permission change".to_string(),
+        UndoAction::Attrs(c) => match c.first().map(|c| c.attr) {
+            Some(xdg::Attr::Tags) => format!("tags of {} item(s)", c.len()),
+            _ => format!("comment on {} item(s)", c.len()),
+        },
     }
 }
 
@@ -3148,6 +3248,11 @@ fn reload_affected(ws: &mut panes::Workspace, affected: &[std::path::PathBuf]) {
         }
         // The tab's own folder, or a folder open in its tree, each read once.
         for tab in &mut pane.tabs {
+            // Under a tag are files from anywhere.
+            if tags::of_place(tab.path()).is_some() {
+                tab.reload();
+                continue;
+            }
             let mut seen = std::collections::HashSet::new();
             for d in affected.iter().filter(|d| seen.insert(*d)) {
                 tab.refresh(d);
@@ -3419,6 +3524,19 @@ fn mount_dialog(ctx: &egui::Context, app_ops: &mut OpsState, drives: &mut drives
     }
 }
 
+/// A disk image that could not be mounted, or was not to be: an .iso can be read as an archive,
+/// and opens as one; for another, why is said.
+fn open_unmounted(image: &std::path::Path, ws: &mut panes::Workspace, app_ops: &mut OpsState, why: &str) {
+    let name = image.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let said = if archive::opens_as_folder(image) {
+        ws.active_pane().tab().navigate(image.to_path_buf());
+        format!("{name} is open as an archive, not mounted: {why}")
+    } else {
+        format!("Could not mount {name}: {why}")
+    };
+    app_ops.toast = Some((said, std::time::Instant::now()));
+}
+
 /// A mount, unlock or unmount has ended: open what was mounted in the active tab, keep the
 /// passphrase dialog up after a wrong passphrase, offer read-only for a drive Windows left in
 /// use, and say the rest in the status bar.
@@ -3459,6 +3577,7 @@ fn mount_done(done: mounting::Done, ws: &mut panes::Workspace, app_ops: &mut Ops
             };
             app_ops.toast = Some((msg, now));
         }
+        Done::ImageFailed { image, failure } => open_unmounted(&image, ws, app_ops, &failure.message),
         Done::UnmountFailed { name, message } => {
             app_ops.toast = Some((format!("Could not unmount {name}: {message}"), now));
         }
@@ -3495,7 +3614,29 @@ fn ops_windows(ctx: &egui::Context, app_ops: &mut OpsState, theme: &browser::The
             props::Wants::SetMode(path, mode) => {
                 app_ops.ops.submit(fileops::Request { kind: fileops::OpKind::SetMode, modes: vec![(path, mode)], ..Default::default() });
             }
+            props::Wants::Tags(paths) => app_ops.tags = Some(tags::Window::new(paths)),
+            props::Wants::SetAttr(change) => {
+                app_ops.ops.submit(fileops::Request { kind: fileops::OpKind::SetAttr, attrs: vec![change], ..Default::default() });
+            }
             props::Wants::Nothing => {}
+        }
+    }
+    if let Some(mut w) = app_ops.tags.take() {
+        match w.show(ctx, theme) {
+            tags::Outcome::Open => app_ops.tags = Some(w),
+            tags::Outcome::Save(attrs) if !attrs.is_empty() => {
+                app_ops.ops.submit(fileops::Request { kind: fileops::OpKind::SetAttr, attrs, ..Default::default() });
+            }
+            tags::Outcome::Save(_) | tags::Outcome::Cancel => {}
+        }
+    }
+    if let Some(mut w) = app_ops.convert.take() {
+        match w.show(ctx, theme) {
+            convert::Outcome::Open => app_ops.convert = Some(w),
+            convert::Outcome::Cancel => {}
+            convert::Outcome::Convert(sources, how) => {
+                app_ops.ops.submit(fileops::Request { kind: fileops::OpKind::Convert, sources, convert: Some(how), ..Default::default() });
+            }
         }
     }
     if let Some((sources, dest, pos)) = app_ops.drop_menu.clone() {
@@ -3945,12 +4086,21 @@ usage: vantaexplorer                  open the last session's tabs
        vantaexplorer <file>           open its folder with the file marked
        vantaexplorer --here           open the folder the shell in the active terminal is in
                                       (the home folder when the window in front is no terminal)
+       vantaexplorer ctl <command>    tell the window used last what to show (below)
        vantaexplorer --choose         be a file chooser: a request as JSON on standard input
        vantaexplorer --help
 
 To open Explorer where your terminal is, bind --here to a key in hyprland.lua:
 
   hl.bind(mainMod .. \" + SHIFT + E\", hl.dsp.exec_cmd(\"vantaexplorer --here\"))
+
+From scripts, keys and other programs:
+
+  vantaexplorer ctl reveal <path>          show a file or folder in its own folder, marked
+  vantaexplorer ctl open [--tab] <folder>  go to a folder, with --tab in a new tab
+  vantaexplorer ctl select <path>...       mark these in the folder shown
+
+The first two start Explorer when no window is open.
 
 For diagnosis, without a window:
   --probe              Vulkan surface formats and which one was chosen

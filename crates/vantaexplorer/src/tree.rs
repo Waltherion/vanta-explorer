@@ -183,6 +183,11 @@ impl Tree {
         self.kids.get(folder).is_some_and(|k| k.rx.is_some())
     }
 
+    /// What was read of `folder`, when it is one of the tree's.
+    pub fn listing(&self, folder: &Path) -> Option<&Listing> {
+        self.kids.get(folder).map(|k| &k.listing)
+    }
+
     /// The folders' listings, for what is filled in after they are read (folder sizes). Call
     /// `touch` after changing them.
     pub fn listings_mut(&mut self) -> impl Iterator<Item = &mut Listing> {
@@ -371,6 +376,7 @@ impl Tree {
     /// folder read again is in (its change is to be shown).
     pub fn poll(&mut self) -> (bool, bool) {
         let mut done = Vec::new();
+        let mut again = Vec::new();
         for (path, kid) in &mut self.kids {
             let Some(rx) = &kid.rx else { continue };
             while let Ok(msg) = rx.try_recv() {
@@ -384,12 +390,23 @@ impl Tree {
                         done.push((path.clone(), Err(e)));
                         break;
                     }
+                    LoadMsg::Again(g, read) if g == kid.generation => {
+                        kid.rx = None;
+                        kid.reloading = false;
+                        again.push((path.clone(), kid.listing.take_again(Some(&kid.prefix), read).is_some()));
+                        break;
+                    }
                     _ => {}
                 }
             }
         }
-        let any = !done.is_empty();
+        let any = !done.is_empty() || !again.is_empty();
         let mut reloaded = false;
+        for (path, came_or_went) in again {
+            reloaded |= came_or_went;
+            self.dirty = true;
+            self.expand_step(&path);
+        }
         for (path, result) in done {
             reloaded |= self.landed(&path, result);
         }

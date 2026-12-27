@@ -39,6 +39,18 @@ pub enum Action {
     OpenTerminal(PathBuf),
     /// Run an action of one's own (`actions`): its name and the commands made for the items.
     Custom(String, Vec<(Vec<String>, PathBuf)>),
+    /// The window putting tags on these files (`tags::Window`).
+    Tags(Vec<PathBuf>),
+    /// Keep the search of the active pane in the sidebar.
+    SaveSearch,
+    /// The dialog for writing these pictures in another format.
+    Convert(Vec<PathBuf>),
+    /// Mount this disk image as a drive, and open it.
+    MountImage(PathBuf),
+    /// These pictures in Vanta Viewer.
+    View(Vec<PathBuf>),
+    /// This picture or video on every screen, through Vanta Paper.
+    Wallpaper(PathBuf),
     /// Ask before deleting permanently. Routed through the action queue rather than
     /// submitted straight to the worker because permanent deletion is the ONE operation
     /// undo cannot reverse (see `OpKind::undoable`).
@@ -542,6 +554,16 @@ pub fn choice_marking(ui: &egui::Ui, glider: Glider, id: &str, theme: &Theme, en
         ui.painter().rect_stroke(r.expand(1.0), 4.0, accent, egui::StrokeKind::Outside);
     }
 }
+
+/// The toolbar's buttons for the views, in the order of Ctrl+1 to Ctrl+4.
+const VIEW_BUTTONS: [(crate::panes::ViewKind, Glyph, &str); 4] = [
+    (crate::panes::ViewKind::List, Glyph::ListView, "List (Ctrl+1)"),
+    (crate::panes::ViewKind::Grid, Glyph::GridView, "Grid (Ctrl+2)"),
+    (crate::panes::ViewKind::Tree, Glyph::TreeView, "Tree (Ctrl+3)"),
+    (crate::panes::ViewKind::Map, Glyph::MapView, "Disk map (Ctrl+4)"),
+];
+/// The room the path and the buttons need between them for the buttons to be shown.
+const VIEW_BUTTONS_FROM: f32 = 260.0;
 
 pub const DROP_TARGET: &str = "dnd-target";
 
@@ -1510,6 +1532,20 @@ fn show_pane(
             {
                 pane.show_hidden = !pane.show_hidden;
             }
+            // The views as buttons, right to left as the row is. Not in the chooser, and not in
+            // a pane so narrow that the path would be left without room.
+            if view.chooser.is_none() && ui.available_width() > VIEW_BUTTONS_FROM {
+                let now = pane.view_kind();
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 1.0;
+                    for (kind, glyph, tip) in VIEW_BUTTONS.into_iter().rev() {
+                        if glyph::choice(ui, glyph, now == kind, tip, n, h) && !(now == kind && kind != crate::panes::ViewKind::Map) {
+                            pane.show_as(kind);
+                            action = Some(PaneAction::Focus(idx));
+                        }
+                    }
+                });
+            }
 
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 // Whatever does not fit is cut off here rather than drawn under the Hidden
@@ -1562,8 +1598,8 @@ fn show_pane(
                     tab.path_edit_focused = false;
                     // Clickable breadcrumb segments.
                     // The trash is one place, on every drive at once: "Trash", not the home
-                    // trash's files/ folder it happens to start from. Recent Files likewise.
-                    let in_trash = crate::fileops::in_trash(tab.path()) || crate::recent::is_recent(tab.path());
+                    // trash's files/ folder it happens to start from. Recent Files and the tags likewise.
+                    let in_trash = crate::fileops::in_trash(tab.path()) || crate::tags::is_gathered(tab.path());
                     let comps: Vec<PathBuf> = if in_trash {
                         vec![tab.path().to_path_buf()]
                     } else {
@@ -1738,18 +1774,15 @@ fn show_pane(
                 ctrl && i.key_pressed(egui::Key::Num4),
             )
         });
-        // Ctrl+4 shows the disk map and hides it again; picking the list, grid or tree hides it
-        // too. Ctrl+3 is the list with its folders opened in place (`tree`), so it is the list's
-        // size, and Ctrl+1 and Ctrl+2 leave it.
+        use crate::panes::ViewKind;
         if map_view && view.chooser.is_none() {
-            pane.map = if pane.map.is_some() { None } else { Some(crate::diskmap::Map::new()) };
-        } else if list_view || grid_view || tree_view {
-            pane.map = None;
-        }
-        if list_view || grid_view {
-            pane.tree = false;
+            pane.show_as(ViewKind::Map);
+        } else if list_view {
+            pane.show_as(ViewKind::List);
+        } else if grid_view {
+            pane.show_as(ViewKind::Grid);
         } else if tree_view {
-            pane.tree = true;
+            pane.show_as(ViewKind::Tree);
         }
         if home {
             pane.tab().navigate(crate::panes::home_dir());
@@ -1766,21 +1799,16 @@ fn show_pane(
             }
         }
         {
-            use crate::panes::{DEFAULT_ZOOM, GRID_THRESHOLD, MAX_ZOOM, MIN_ZOOM};
+            use crate::panes::{DEFAULT_ZOOM, GRID_DEFAULT, MAX_ZOOM, MIN_ZOOM};
             // Keyboard steps of a quarter, the same zoom Ctrl+scroll drives (and, like it,
             // crossing into the grid past the threshold); Ctrl+0 goes back to the default size
-            // of whichever view is showing; Ctrl+1 and Ctrl+2 pick the view.
-            let grid_default = GRID_THRESHOLD * 2.4;
+            // of whichever view is showing.
             if zoom_in {
                 pane.zoom = (pane.zoom * 1.25).clamp(MIN_ZOOM, MAX_ZOOM);
             } else if zoom_out {
                 pane.zoom = (pane.zoom / 1.25).clamp(MIN_ZOOM, MAX_ZOOM);
             } else if zoom_reset {
-                pane.zoom = if pane.is_grid() { grid_default } else { DEFAULT_ZOOM };
-            } else if (list_view || tree_view) && pane.is_grid() {
-                pane.zoom = DEFAULT_ZOOM;
-            } else if grid_view && !pane.is_grid() {
-                pane.zoom = grid_default;
+                pane.zoom = if pane.is_grid() { GRID_DEFAULT } else { DEFAULT_ZOOM };
             }
         }
         {
@@ -1886,6 +1914,9 @@ fn show_pane(
                     contents_picked = Some(true);
                 }
             }
+            if view.chooser.is_none() && can_save_search(pane.tab_ref()) && ui.small_button("Save search").on_hover_text("Keep it in the sidebar, to run again with a click").clicked() {
+                view.actions.borrow_mut().push(Action::SaveSearch);
+            }
             ui.separator();
             // Narrowed to one kind of file; the one picked again lets everything through.
             let now = pane.tab_ref().kind;
@@ -1965,6 +1996,12 @@ fn show_pane(
     }
 
     action
+}
+
+/// Whether the tab shows a search that can be kept: subfolders searched for something, in a
+/// folder that is there to come back to.
+pub fn can_save_search(tab: &crate::panes::Tab) -> bool {
+    tab.recursive && !tab.typeahead.trim().is_empty() && !tab.admin && tab.path().is_dir()
 }
 
 /// The titles' right-click menu: a tick for each column that can be shown. What is ticked is
@@ -3426,6 +3463,14 @@ pub fn rename_created(tab: &mut crate::panes::Tab, result: Result<PathBuf, Strin
     }
 }
 
+/// Reads the tags of an entry drawn, so the ones put on files by other programs are known
+/// where they are seen (`tags`). Not where the path is not a file of its own to come back to.
+fn index_tags(view: &View, tab: &crate::panes::Tab, e: &crate::model::Entry) {
+    if view.chooser.is_none() && !tab.admin && e.meta.changed != 0 && e.meta.trashed.is_none() {
+        crate::probe::get(&e.path, crate::probe::Kind::Attrs, e.meta.changed);
+    }
+}
+
 /// Right-click convention: a click on an unselected item re-selects just it, so the menu
 /// always applies to what is under the cursor.
 fn fix_selection_for_context(tab: &mut crate::panes::Tab, name: &str) {
@@ -3479,7 +3524,9 @@ fn entry_context_menu(
     }
 
     if ui.button("Open").clicked() {
-        if single && (entry_is_dir || (view.chooser.is_none() && crate::archive::opens_as_folder(&paths[0]))) {
+        if single && !entry_is_dir && mounts_as_drive(&paths[0], tab, view) {
+            push(Action::MountImage(paths[0].clone()));
+        } else if single && (entry_is_dir || (view.chooser.is_none() && crate::archive::opens_as_folder(&paths[0]))) {
             let p = paths[0].clone();
             tab.navigate(p);
         } else {
@@ -3494,6 +3541,10 @@ fn entry_context_menu(
             ui.close();
         }
         return;
+    }
+    if single && !entry_is_dir && mounts_as_drive(&paths[0], tab, view) && ui.button("Mount").on_hover_text("As a drive, read-only; the sidebar has it until it is unmounted").clicked() {
+        push(Action::MountImage(paths[0].clone()));
+        ui.close();
     }
     if single && (entry_is_dir || crate::archive::opens_as_folder(&paths[0]))
         && ui.button("Open in new tab").on_hover_text("Ctrl+Enter").clicked()
@@ -3540,6 +3591,19 @@ fn entry_context_menu(
                 ui.close();
             }
         });
+    }
+    if view.chooser.is_none() && crate::archive::split(tab.path()).is_none() {
+        if files_only && crate::paper::viewable(paths.iter().map(PathBuf::as_path)) && ui.button("Open in Vanta Viewer").clicked() {
+            push(Action::View(paths.clone()));
+            ui.close();
+        }
+        if single && !entry_is_dir && crate::paper::can_be_wallpaper(&paths[0]) {
+            let up = crate::paper::is_up(&paths[0]);
+            if ui.add_enabled(!up, egui::Button::new("Set as wallpaper")).on_hover_text("On every screen, through Vanta Paper").on_disabled_hover_text("It is the wallpaper now").clicked() {
+                push(Action::Wallpaper(paths[0].clone()));
+                ui.close();
+            }
+        }
     }
     // Actions of one's own: the ones made for everything marked.
     if view.chooser.is_none() && !tab.admin && !paths.is_empty() {
@@ -3592,6 +3656,11 @@ fn entry_context_menu(
                 }
             }
         });
+    }
+
+    if files_only && !tab.admin && crate::archive::split(tab.path()).is_none() && crate::convert::convertible(paths.iter().map(PathBuf::as_path)) && ui.button("Convert to...").on_hover_text("Another format or size, beside the original").clicked() {
+        push(Action::Convert(paths.clone()));
+        ui.close();
     }
 
     // Archives: offered on a single archive file, since extracting several at once into the
@@ -3719,10 +3788,24 @@ fn entry_context_menu(
         ui.close();
     }
     ui.separator();
+    if view.chooser.is_none() && !tab.admin && crate::archive::split(tab.path()).is_none() && ui.button("Tags...").on_hover_text("Files with a tag are listed under it in the sidebar").clicked() {
+        push(Action::Tags(paths.clone()));
+        ui.close();
+    }
     if ui.button("Properties").on_hover_text("Alt+Enter").clicked() {
         push(Action::Properties(paths));
         ui.close();
     }
+}
+
+/// Whether opening `path` mounts it: a disk image, where the file manager may do that.
+pub fn mounts_as_drive(path: &std::path::Path, tab: &crate::panes::Tab, view: &View) -> bool {
+    view.chooser.is_none() && image_here(path, tab)
+}
+
+/// A disk image on the disk itself, not in an archive, the trash or an administrator's tab.
+pub fn image_here(path: &std::path::Path, tab: &crate::panes::Tab) -> bool {
+    crate::mounting::images::is_image(path) && !tab.admin && !crate::fileops::in_trash(tab.path()) && crate::archive::split(tab.path()).is_none()
 }
 
 /// The trash view's menu: nothing that would leave a payload without its .trashinfo (no
@@ -3935,6 +4018,32 @@ fn link_badge(p: &egui::Painter, icon: egui::Rect, theme: &Theme, alpha: f32, br
     p.line_segment([from, to], stroke);
     p.line_segment([to, to + egui::vec2(-r * 0.5, 0.0)], stroke);
     p.line_segment([to, to + egui::vec2(0.0, r * 0.5)], stroke);
+}
+
+/// The mark on the file that is the wallpaper now: a small screen in the accent, in the upper
+/// right corner of its icon or picture.
+fn wallpaper_badge(p: &egui::Painter, icon: egui::Rect, theme: &Theme, alpha: f32) {
+    let w = (icon.width() * 0.5).clamp(9.0, 22.0);
+    let h = (w * 0.66).round();
+    // On a small icon it stands out over the corner, so the icon is still seen.
+    let out = if icon.width() < 24.0 { w * 0.3 } else { -4.0 };
+    let screen = egui::Rect::from_min_size(egui::pos2(icon.max.x - w + out, icon.min.y - out.min(2.0)), egui::vec2(w, h));
+    let under = p.ctx().global_style().visuals.window_fill.gamma_multiply(alpha);
+    let ink = theme.accent.gamma_multiply(alpha);
+    p.rect_filled(screen.expand(1.0), 2.0, under);
+    p.rect_filled(screen, 1.5, ink);
+    if w >= 14.0 {
+        // A picture on it: two hills and a sun.
+        let at = |x: f32, y: f32| egui::pos2(screen.min.x + screen.width() * x, screen.min.y + screen.height() * y);
+        for hill in [[at(0.1, 0.85), at(0.38, 0.35), at(0.64, 0.85)], [at(0.45, 0.85), at(0.68, 0.52), at(0.9, 0.85)]] {
+            p.add(egui::Shape::convex_polygon(hill.to_vec(), under, egui::Stroke::NONE));
+        }
+        p.circle_filled(at(0.75, 0.28), h * 0.1, under);
+    }
+    // Its foot.
+    let foot = egui::Rect::from_center_size(egui::pos2(screen.center().x, screen.max.y + 1.5), egui::vec2(w * 0.5, 1.5));
+    p.rect_filled(foot.expand(0.5), 0.0, under);
+    p.rect_filled(foot, 0.0, ink);
 }
 
 /// The mark on an HDR picture's or video's thumbnail: "HDR" on a small rounded label in the
@@ -4213,7 +4322,9 @@ fn handle_shortcuts(
         // A folder, one inside an archive included, or an archive, which opens as one.
         let folder = tab.entries().any(|e| e.path == paths[0] && e.is_dir)
             || (view.chooser.is_none() && crate::archive::opens_as_folder(&paths[0]));
-        if tab.selection.len() == 1 && folder {
+        if tab.selection.len() == 1 && mounts_as_drive(&paths[0], tab, view) {
+            push(Action::MountImage(paths[0].clone()));
+        } else if tab.selection.len() == 1 && folder {
             let p = paths[0].clone();
             tab.navigate(p);
         } else {
@@ -4765,8 +4876,11 @@ fn show_rows_view(
             .iter()
             .position(|&ei| tab.entry(ei).is_some_and(|e| e.name == name))
         {
-            tab.selection.clear();
-            tab.selection.insert(name.clone());
+            // Marked already, with others: several were asked for (`Workspace::carry_out`).
+            if !tab.selection.contains(&name) {
+                tab.selection.clear();
+                tab.selection.insert(name.clone());
+            }
             tab.select_anchor = Some(name);
             tab.select_cursor = None;
             tab.focus_cursor = None;
@@ -4981,6 +5095,7 @@ fn show_rows_view(
                 // tab, emptying `entries` while `visible` still holds stale indices, and
                 // indexing them would panic (reproduced: New Folder crashed the app here).
                 let Some(entry) = tab.entry(ei) else { continue };
+                index_tags(view, tab, entry);
                 let depth = depths.get(vi).copied().unwrap_or(0);
                 let selected = tab.selection.contains(&entry.name);
                 if let Some(m) = motion.as_mut() {
@@ -5080,6 +5195,9 @@ fn show_rows_view(
                 }
                 if entry.is_symlink {
                     link_badge(ui.painter(), icon_rect, theme, ghost, entry.meta.broken_link);
+                }
+                if !entry.is_dir && crate::paper::is_up(&entry.path) {
+                    wallpaper_badge(ui.painter(), icon_rect, theme, ghost);
                 }
 
                 let text_col = if entry.hidden { theme.text.gamma_multiply(0.6) } else { theme.text }.gamma_multiply(ghost);
@@ -5414,8 +5532,11 @@ fn show_rows_view(
         interacted = true;
     }
     if let Some(p) = open_file {
-        // An archive opens as a folder of its own (`archive`); other files in their program.
-        if crate::archive::opens_as_folder(&p) && view.chooser.is_none() {
+        // A disk image is mounted as a drive, an archive opens as a folder of its own
+        // (`archive`), and other files open in their program.
+        if mounts_as_drive(&p, tab, view) {
+            view.actions.borrow_mut().push(Action::MountImage(p));
+        } else if crate::archive::opens_as_folder(&p) && view.chooser.is_none() {
             tab.navigate(p);
         } else {
             view.actions.borrow_mut().push(Action::Activate(vec![p]));
@@ -5545,8 +5666,11 @@ fn show_grid(
             .iter()
             .position(|&ei| tab.entry(ei).is_some_and(|e| e.name == name))
         {
-            tab.selection.clear();
-            tab.selection.insert(name.clone());
+            // Marked already, with others: several were asked for (`Workspace::carry_out`).
+            if !tab.selection.contains(&name) {
+                tab.selection.clear();
+                tab.selection.insert(name.clone());
+            }
             tab.select_anchor = Some(name);
             tab.select_cursor = None;
             tab.focus_cursor = None;
@@ -5640,6 +5764,7 @@ fn show_grid(
                         }
                         // Same stale-index guard as the list view (see there).
                         let Some(entry) = tab.listing.entries.get(ei) else { break };
+                        index_tags(view, tab, entry);
                         let selected = tab.selection.contains(&entry.name);
                         if let Some(m) = motion.as_mut() {
                             let at = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(cell_w, cell_h));
@@ -5786,6 +5911,9 @@ fn show_grid(
                         }
                         if entry.is_symlink {
                             link_badge(ui.painter(), img_rect, theme, tint.a() as f32 / 255.0, entry.meta.broken_link);
+                        }
+                        if !entry.is_dir && crate::paper::is_up(&entry.path) {
+                            wallpaper_badge(ui.painter(), picture, theme, tint.a() as f32 / 255.0);
                         }
                         if crate::columns::hdr_state(entry, true) == Some(true) {
                             hdr_badge(ui.painter(), picture, theme, tint.a() as f32 / 255.0);
@@ -6005,8 +6133,11 @@ fn show_grid(
         interacted = true;
     }
     if let Some(p) = open_file {
-        // An archive opens as a folder of its own (`archive`); other files in their program.
-        if crate::archive::opens_as_folder(&p) && view.chooser.is_none() {
+        // A disk image is mounted as a drive, an archive opens as a folder of its own
+        // (`archive`), and other files open in their program.
+        if mounts_as_drive(&p, tab, view) {
+            view.actions.borrow_mut().push(Action::MountImage(p));
+        } else if crate::archive::opens_as_folder(&p) && view.chooser.is_none() {
             tab.navigate(p);
         } else {
             view.actions.borrow_mut().push(Action::Activate(vec![p]));
@@ -6086,6 +6217,30 @@ pub fn show_preview(ui: &mut egui::Ui, pane: &Pane, view: &View, icons: &mut Ico
             ui.label(format_mtime(e.modified, &settings.date_format));
             if e.is_symlink {
                 ui.weak("symlink");
+            }
+            if let Some(crate::probe::Value::Attrs(a)) = crate::probe::get(&e.path, crate::probe::Kind::Attrs, e.meta.changed) {
+                if !a.comment.is_empty() {
+                    // At most a few lines: the preview under it is what the pane is for.
+                    let job = egui::RichText::new(&a.comment).italics().color(theme.text.gamma_multiply(0.85));
+                    egui::ScrollArea::vertical().id_salt("comment").max_height(row_h * 4.0).show(ui, |ui| ui.add(egui::Label::new(job).wrap()));
+                }
+            }
+            if !e.is_dir && view.chooser.is_none() && !crate::fileops::in_trash(tab.path()) && crate::archive::split(tab.path()).is_none() {
+                let (viewable, wallpaper) = (crate::paper::viewable([e.path.as_path()]), crate::paper::can_be_wallpaper(&e.path));
+                if viewable || wallpaper {
+                    ui.horizontal_wrapped(|ui| {
+                        if viewable && ui.add(egui::Button::new("Open in Vanta Viewer").small()).clicked() {
+                            view.actions.borrow_mut().push(Action::View(vec![e.path.clone()]));
+                        }
+                        if wallpaper {
+                            let up = crate::paper::is_up(&e.path);
+                            let button = egui::Button::new(if up { "Is the wallpaper" } else { "Set as wallpaper" }).small();
+                            if ui.add_enabled(!up, button).on_hover_text("On every screen, through Vanta Paper").clicked() {
+                                view.actions.borrow_mut().push(Action::Wallpaper(e.path.clone()));
+                            }
+                        }
+                    });
+                }
             }
             ui.add_space(6.0);
 

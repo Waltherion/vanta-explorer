@@ -6,12 +6,13 @@
 //! The parts: `volumes` decides which unmounted drives are offered and what they are called,
 //! `udisks` reads and watches udisks and runs its actions, `holders` finds who keeps a drive busy,
 //! `hidden` remembers the drives taken out of the sidebar, and `dialog` asks for a passphrase or
-//! whether to mount read-only. This file runs the actions off the UI thread, one at a time, and
+//! whether to mount read-only, and `images` mounts disk images as drives. This file runs the actions off the UI thread, one at a time, and
 //! lets go of what Explorer itself holds on a drive before unmounting it.
 
 pub mod dialog;
 pub mod hidden;
 pub mod holders;
+pub mod images;
 pub mod udisks;
 pub mod volumes;
 
@@ -42,6 +43,8 @@ pub enum Job {
     /// Unlock with the passphrase, then mount what the container holds.
     Unlock { volume: Volume, passphrase: String },
     Unmount { device: String, mountpoint: PathBuf, name: String, eject: bool, known: Option<Known> },
+    /// Mount what this disk image holds, read-only.
+    Image(PathBuf),
 }
 
 /// How an action ended.
@@ -56,6 +59,7 @@ pub enum Done {
     /// `note`: it is unmounted, but locking it or powering it off went wrong.
     Unmounted { name: String, ejected: bool, note: Option<String> },
     UnmountFailed { name: String, message: String },
+    ImageFailed { image: PathBuf, failure: Failure },
 }
 
 /// One action at a time, on a thread of its own: a mount may wait minutes for a password.
@@ -73,6 +77,7 @@ impl Jobs {
         let id = match &job {
             Job::Mount { volume, .. } | Job::Unlock { volume, .. } => volume.object.clone(),
             Job::Unmount { device, .. } => device.clone(),
+            Job::Image(path) => path.to_string_lossy().into_owned(),
         };
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new().name("vx-mount".into()).spawn(move || {
@@ -113,6 +118,10 @@ fn run(job: Job) -> Done {
                 Done::MountFailed { volume, failure, windows }
             }
         },
+        Job::Image(image) => match images::mount(&image) {
+            Ok(at) => Done::Mounted { name: image.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), at, read_only: true },
+            Err(failure) => Done::ImageFailed { image, failure },
+        },
         Job::Unlock { volume, passphrase } => {
             let clear = match udisks::unlock(&volume.object, &passphrase) {
                 Ok(c) => c,
@@ -150,6 +159,7 @@ fn run(job: Job) -> Done {
                     note = Some(format!("could not lock it again: {}", f.message));
                 }
             }
+            images::let_go(&known.object);
             if eject && note.is_none() {
                 if let Err(f) = udisks::power_off(&known) {
                     note = Some(format!("could not power it off: {}", f.message));

@@ -1,11 +1,18 @@
 //! Directory listing model. Listing runs on a background thread and streams entries to the
 //! UI in chunks, so the first rows appear immediately even in huge directories.
 
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::SystemTime;
 
+pub(crate) use crate::order::natural_cmp;
+
 const CHUNK: usize = 2048;
+/// With what changed in a folder, up to this many folders and links are read again.
+const AGAIN: usize = 500;
 
 #[derive(Clone)]
 pub struct Entry {
@@ -26,6 +33,9 @@ pub struct Entry {
 pub struct Meta {
     pub created: Option<SystemTime>,
     pub accessed: Option<SystemTime>,
+    /// When anything about it last changed (ctime), as a stamp for its comment and tags
+    /// (`xdg::stamp`).
+    pub changed: u64,
     /// Permission bits and file type (`st_mode`).
     pub mode: u32,
     pub uid: u32,
@@ -52,6 +62,7 @@ impl Meta {
         Meta {
             created: m.created().ok(),
             accessed: m.accessed().ok(),
+            changed: crate::xdg::stamp(m),
             mode: m.mode(),
             uid: m.uid(),
             gid: m.gid(),
@@ -64,7 +75,7 @@ impl Meta {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SortKey {
     Name,
     Size,
@@ -101,6 +112,8 @@ pub enum LoadMsg {
     Chunk(u64, Vec<Entry>),
     Done(u64),
     Error(u64, String),
+    /// Some of the folder's entries read again, by the names they have on the disk; none: gone.
+    Again(u64, Vec<(OsString, Option<Entry>)>),
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -147,64 +160,71 @@ impl Listing {
         }
     }
 
+    /// What to read again when `changed` did: that, and the folders and links, which change
+    /// with what is in them without the folder being told. None when all of it is read as well.
+    pub fn names_to_read(&self, changed: &HashSet<OsString>) -> Option<Vec<OsString>> {
+        if self.state != ListingState::Ready || self.stale {
+            return None;
+        }
+        let others = self.entries.iter().filter(|e| e.is_dir || e.is_symlink).filter_map(|e| e.path.file_name()).filter(|n| !changed.contains(*n));
+        let others: Vec<OsString> = others.take(AGAIN + 1).map(OsStr::to_os_string).collect();
+        let others = if others.len() > AGAIN { Vec::new() } else { others };
+        Some(changed.iter().cloned().chain(others).collect())
+    }
+
+    /// Takes in entries read again (`LoadMsg::Again`), their names after `prefix` in the tree.
+    /// The listing as it was, when something came or went.
+    pub fn take_again(&mut self, prefix: Option<&str>, read: Vec<(OsString, Option<Entry>)>) -> Option<Vec<Entry>> {
+        let mut read: HashMap<OsString, Option<Entry>> = read.into_iter().collect();
+        let found: Vec<Option<bool>> = self.entries.iter().map(|e| read.get(e.path.file_name()?).map(Option::is_some)).collect();
+        let stay = found.iter().filter(|f| **f == Some(true)).count();
+        let come = read.values().filter(|e| e.is_some()).count() > stay;
+        let before = (come || found.contains(&Some(false))).then(|| self.entries.clone());
+        let named = |mut e: Entry| {
+            if let Some(p) = prefix {
+                e.name = format!("{p}/{}", e.name);
+            }
+            e
+        };
+        self.entries.retain_mut(|e| match e.path.file_name().and_then(|n| read.remove(n)) {
+            Some(Some(new)) => {
+                *e = named(new);
+                true
+            }
+            Some(None) => false,
+            None => true,
+        });
+        self.entries.extend(read.into_values().flatten().map(named));
+        self.apply_sort();
+        before
+    }
+
     /// Folders before files (the `foldersFirst` setting, on unless turned off), then by the
     /// active key.
     pub fn apply_sort(&mut self) {
-        let spec = self.sort;
-        let folders_first = FOLDERS_FIRST.load(std::sync::atomic::Ordering::Relaxed);
-        // A column sorted by its text (Type, Owner ...): each entry's text found once, not at
-        // every comparison.
-        if let SortKey::Extra(c) = spec.key {
+        use crate::order::arrange;
+        let SortSpec { key, ascending } = self.sort;
+        let folders_first = folders_first();
+        let way = |ord: Ordering| if ascending { ord } else { ord.reverse() };
+        let entries = &mut self.entries;
+        match key {
+            SortKey::Name => arrange(entries, folders_first, !ascending, |_| (), |_, _| Ordering::Equal),
+            SortKey::Size => arrange(entries, folders_first, !ascending, |e| e.size, |a, b| way(a.0.cmp(b.0))),
+            SortKey::Modified => arrange(entries, folders_first, !ascending, |e| e.modified, |a, b| way(a.0.cmp(b.0))),
             // Read in the background: by what is known now, what is not (yet) after the rest
             // whichever way it is sorted, by name.
-            if c.probed() {
-                let folder = self.path.clone();
-                let generation = self.generation;
-                let mut keyed: Vec<(Option<f64>, Entry)> = std::mem::take(&mut self.entries)
-                    .into_iter()
-                    .map(|e| (crate::columns::probe_order(c, &e, &folder, generation, false), e))
-                    .collect();
-                keyed.sort_by(|(ka, a), (kb, b)| {
-                    (if folders_first { b.is_dir.cmp(&a.is_dir) } else { std::cmp::Ordering::Equal })
-                        .then_with(|| match (ka, kb) {
-                            (Some(x), Some(y)) => {
-                                let ord = x.total_cmp(y);
-                                if spec.ascending { ord } else { ord.reverse() }
-                            }
-                            (Some(_), None) => std::cmp::Ordering::Less,
-                            (None, Some(_)) => std::cmp::Ordering::Greater,
-                            (None, None) => std::cmp::Ordering::Equal,
-                        })
-                        .then_with(|| natural_cmp(&a.name, &b.name))
+            SortKey::Extra(c) if c.probed() => {
+                let (folder, generation) = (&self.path, self.generation);
+                arrange(entries, folders_first, false, |e| crate::columns::probe_order(c, e, folder, generation, false), |a, b| match (a.0, b.0) {
+                    (Some(x), Some(y)) => way(x.total_cmp(y)),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
                 });
-                self.entries = keyed.into_iter().map(|(_, e)| e).collect();
-                return;
             }
-            if c.sorts_by_text() {
-                let mut keyed: Vec<(String, Entry)> =
-                    std::mem::take(&mut self.entries).into_iter().map(|e| (c.text(&e, "").unwrap_or_default(), e)).collect();
-                keyed.sort_by(|(ka, a), (kb, b)| {
-                    (if folders_first { b.is_dir.cmp(&a.is_dir) } else { std::cmp::Ordering::Equal }).then_with(|| {
-                        let ord = ka.cmp(kb).then_with(|| natural_cmp(&a.name, &b.name));
-                        if spec.ascending { ord } else { ord.reverse() }
-                    })
-                });
-                self.entries = keyed.into_iter().map(|(_, e)| e).collect();
-                return;
-            }
+            SortKey::Extra(c) if c.sorts_by_text() => arrange(entries, folders_first, !ascending, |e| c.text(e, "").unwrap_or_default(), |a, b| way(a.0.cmp(b.0))),
+            SortKey::Extra(c) => arrange(entries, folders_first, !ascending, |_| (), |a, b| way(c.compare(a.1, b.1))),
         }
-        self.entries.sort_unstable_by(|a, b| {
-            (if folders_first { b.is_dir.cmp(&a.is_dir) } else { std::cmp::Ordering::Equal })
-                .then_with(|| {
-                    let ord = match spec.key {
-                        SortKey::Name => natural_cmp(&a.name, &b.name),
-                        SortKey::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name, &b.name)),
-                        SortKey::Modified => a.modified.cmp(&b.modified).then_with(|| natural_cmp(&a.name, &b.name)),
-                        SortKey::Extra(c) => c.compare(a, b).then_with(|| natural_cmp(&a.name, &b.name)),
-                    };
-                    if spec.ascending { ord } else { ord.reverse() }
-                })
-        });
     }
 }
 
@@ -221,46 +241,17 @@ pub fn folders_first() -> bool {
     FOLDERS_FIRST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Case-insensitive compare with numeric runs compared as numbers, so "file2" < "file10".
-pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ai = a.chars().flat_map(|c| c.to_lowercase()).peekable();
-    let mut bi = b.chars().flat_map(|c| c.to_lowercase()).peekable();
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let mut xn: u64 = 0;
-                let mut yn: u64 = 0;
-                while let Some(d) = ai.peek().and_then(|c| c.to_digit(10)) {
-                    xn = xn.saturating_mul(10).saturating_add(d as u64);
-                    ai.next();
-                }
-                while let Some(d) = bi.peek().and_then(|c| c.to_digit(10)) {
-                    yn = yn.saturating_mul(10).saturating_add(d as u64);
-                    bi.next();
-                }
-                match xn.cmp(&yn) {
-                    std::cmp::Ordering::Equal => {}
-                    ord => return ord,
-                }
-            }
-            (Some(x), Some(y)) => {
-                match x.cmp(&y) {
-                    std::cmp::Ordering::Equal => {
-                        ai.next();
-                        bi.next();
-                    }
-                    ord => return ord,
-                }
-            }
-        }
+/// Whether `name` has `needle` (in small letters) in it, whichever letters it is written in.
+fn contains_lower(name: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
     }
+    if !name.is_ascii() || !needle.is_ascii() {
+        return name.to_lowercase().contains(needle);
+    }
+    name.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-/// Spawn a background read of `path`. Chunks arrive on the receiver; poll it from
-/// `about_to_wait` and render DIRECTLY on new data (the Wayland on-demand-render trap).
 /// Walk `root` depth-first, emitting entries whose file name contains `needle`.
 ///
 /// `Entry::name` carries the path RELATIVE to the root, not the bare file name. That is
@@ -278,19 +269,22 @@ fn walk_search(root: &Path, needle: &str, generation: u64, tx: &Sender<LoadMsg>)
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for de in rd.flatten() {
-            let entry_path = de.path();
-            let file_name = de.file_name().to_string_lossy().into_owned();
+            let file_name = de.file_name();
+            let file_name = file_name.to_string_lossy();
+            // As the folder itself tells it (`d_type`): only what is found is looked up on the
+            // disk, which on a cold one is most of the time.
             let ft = de.file_type().ok();
-            let is_symlink = ft.map(|t| t.is_symlink()).unwrap_or(false);
-            let meta = de.metadata().ok();
-            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let is_symlink = ft.is_some_and(|t| t.is_symlink());
+            let is_dir = ft.is_some_and(|t| t.is_dir());
 
-            if is_dir && !is_symlink {
-                stack.push(entry_path.clone());
+            if is_dir {
+                stack.push(de.path());
             }
-            if !file_name.to_lowercase().contains(&needle) {
+            if !contains_lower(&file_name, &needle) || !query.passes_name(&file_name, is_dir) {
                 continue;
             }
+            let entry_path = de.path();
+            let meta = de.metadata().ok();
             let rel = entry_path
                 .strip_prefix(root)
                 .unwrap_or(&entry_path)
@@ -308,7 +302,7 @@ fn walk_search(root: &Path, needle: &str, generation: u64, tx: &Sender<LoadMsg>)
                 hidden: file_name.starts_with('.'),
                 name: rel,
             };
-            if !query.passes(&entry) {
+            if !query.passes_facts(&entry) {
                 continue;
             }
             batch.push(entry);
@@ -339,6 +333,8 @@ fn trash_drive(file: &Path) -> String {
     drive.and_then(Path::file_name).map_or_else(|| "/".into(), |n| n.to_string_lossy().into_owned())
 }
 
+/// Spawn a background read of `path`. Chunks arrive on the receiver; poll it from
+/// `about_to_wait` and render DIRECTLY on new data (the Wayland on-demand-render trap).
 pub fn spawn_listing(path: PathBuf, generation: u64, search: Option<String>, admin: bool) -> Receiver<LoadMsg> {
     spawn_listing_in(path, generation, search, admin, false)
 }
@@ -405,23 +401,33 @@ pub fn spawn_listing_in(path: PathBuf, generation: u64, search: Option<String>, 
                 }
                 return;
             }
-            if crate::recent::is_recent(&path) {
+            if crate::tags::is_gathered(&path) {
+                let found: Vec<(PathBuf, Option<SystemTime>)> = match crate::tags::of_place(&path) {
+                    Some(tag) => crate::tags::list(&tag).into_iter().map(|p| (p, None)).collect(),
+                    None => crate::recent::list().into_iter().map(|(p, t)| (p, Some(t))).collect(),
+                };
                 // Names are what the list selects by: a second file of the same name is told
                 // apart by the folder it is in.
                 let mut names = std::collections::HashSet::new();
-                for (real_path, used) in crate::recent::list() {
+                for (real_path, used) in found {
                     let mut name = real_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     if !names.insert(name.clone()) {
                         let folder = real_path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         name = format!("{name} ({folder})");
-                        names.insert(name.clone());
+                        // Two folders of the same name as well: numbered.
+                        let base = name.clone();
+                        let mut n = 2;
+                        while !names.insert(name.clone()) {
+                            name = format!("{base} {n}");
+                            n += 1;
+                        }
                     }
                     let hidden = name.starts_with('.');
                     let meta = real_path.metadata().or_else(|_| real_path.symlink_metadata()).ok();
                     let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
                     let is_symlink = real_path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false);
                     let mut meta_extra = Meta::read(&real_path, meta.as_ref(), is_symlink, false);
-                    meta_extra.used = Some(used);
+                    meta_extra.used = used;
                     batch.push(Entry {
                         meta: meta_extra,
                         path: real_path,
@@ -463,22 +469,13 @@ pub fn spawn_listing_in(path: PathBuf, generation: u64, search: Option<String>, 
                     name = format!("{name} ({})", trash_drive(&dent.path()));
                     trash_names.insert(name.clone());
                 }
-                let hidden = name.starts_with('.');
-                let ft = dent.file_type().ok();
-                let is_symlink = ft.map(|t| t.is_symlink()).unwrap_or(false);
-                // metadata() follows symlinks, so a link to a directory browses like one.
-                let meta = dent.path().metadata().or_else(|_| dent.metadata()).ok();
-                let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                batch.push(Entry {
-                    meta: Meta::read(&dent.path(), meta.as_ref(), is_symlink, trash_view),
-                    path: dent.path(),
-                    is_dir,
-                    is_symlink,
-                    size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                    modified: meta.and_then(|m| m.modified().ok()),
-                    hidden,
-                    name,
-                });
+                let is_symlink = dent.file_type().is_ok_and(|t| t.is_symlink());
+                let at = dent.path();
+                // Looked up from the open folder (`statx` on its descriptor), so the kernel does
+                // not walk the whole path again for every file. Only a link by its path, which
+                // is followed: one to a directory browses like one.
+                let meta = if is_symlink { at.metadata().or_else(|_| dent.metadata()) } else { dent.metadata() }.ok();
+                batch.push(entry(at, name, is_symlink, meta, trash_view));
                 if batch.len() >= CHUNK {
                     if tx.send(LoadMsg::Chunk(generation, std::mem::take(&mut batch))).is_err() {
                         return; // listing superseded; stop reading
@@ -491,6 +488,41 @@ pub fn spawn_listing_in(path: PathBuf, generation: u64, search: Option<String>, 
                 let _ = tx.send(LoadMsg::Chunk(generation, batch));
             }
             let _ = tx.send(LoadMsg::Done(generation));
+        })
+        .expect("spawn listing thread");
+    rx
+}
+
+/// One entry of a folder, from its metadata (what it points to, for a link).
+fn entry(path: PathBuf, name: String, is_symlink: bool, meta: Option<std::fs::Metadata>, in_trash: bool) -> Entry {
+    Entry {
+        meta: Meta::read(&path, meta.as_ref(), is_symlink, in_trash),
+        path,
+        is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
+        is_symlink,
+        size: meta.as_ref().map_or(0, |m| m.len()),
+        modified: meta.and_then(|m| m.modified().ok()),
+        hidden: name.starts_with('.'),
+        name,
+    }
+}
+
+/// Reads only what has these names in `folder` again, on a thread, for `LoadMsg::Again`.
+pub fn spawn_names(folder: PathBuf, generation: u64, names: Vec<OsString>) -> Receiver<LoadMsg> {
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("vx-list".into())
+        .spawn(move || {
+            let read = |name: OsString| {
+                let path = folder.join(&name);
+                let found = path.symlink_metadata().ok().map(|own| {
+                    let link = own.is_symlink();
+                    let meta = if link { path.metadata().unwrap_or(own) } else { own };
+                    entry(path, name.to_string_lossy().into_owned(), link, Some(meta), false)
+                });
+                (name, found)
+            };
+            let _ = tx.send(LoadMsg::Again(generation, names.into_iter().map(read).collect()));
         })
         .expect("spawn listing thread");
     rx
@@ -589,6 +621,74 @@ mod search_tests {
     }
 
     /// A symlinked directory pointing at its own ancestor must not send the walk into a loop.
+    /// In `VANTAEXPLORER_MEASURE`, or ~/Projects: a name few have, and one with a condition that
+    /// needs every file looked at.
+    #[test]
+    #[ignore = "measures"]
+    fn measure_searching() {
+        let root = std::env::var_os("VANTAEXPLORER_MEASURE").map_or_else(|| crate::panes::home_dir().join("Projects"), PathBuf::from);
+        for needle in ["cargo.toml", "ext:rs", "size:>10m"] {
+            let mut best = std::time::Duration::MAX;
+            let mut hits = 0;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                hits = collect(&root, needle).len();
+                best = best.min(t.elapsed());
+            }
+            println!("{needle}: {hits} found in {best:?}");
+        }
+    }
+
+    /// A link is listed as what it points to, and as itself when that is not there.
+    #[test]
+    fn a_folder_lists_what_its_links_point_to() {
+        let tmp = std::env::temp_dir().join(format!("vx-listing-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("folder")).unwrap();
+        std::fs::write(tmp.join("file"), "12345").unwrap();
+        for (to, link) in [("folder", "to folder"), ("file", "to file"), ("nowhere", "dead")] {
+            std::os::unix::fs::symlink(tmp.join(to), tmp.join(link)).unwrap();
+        }
+        let found: Vec<Entry> = spawn_listing(tmp.clone(), 1, None, false).iter().flat_map(|m| if let LoadMsg::Chunk(_, e) = m { e } else { Vec::new() }).collect();
+        let get = |n: &str| found.iter().find(|e| e.name == n).unwrap();
+        assert_eq!(found.len(), 5);
+        assert!(get("folder").is_dir && get("to folder").is_dir && get("to folder").is_symlink);
+        assert!(!get("file").is_symlink && get("file").size == 5 && get("to file").size == 5);
+        assert!(get("dead").meta.broken_link && !get("dead").is_dir && !get("to file").meta.broken_link);
+        assert_eq!(get("to file").meta.target.as_deref(), Some(tmp.join("file").as_path()));
+        // Read again by name, each is the same as listed.
+        let names = found.iter().map(|e| e.name.clone().into()).collect();
+        for m in spawn_names(tmp.clone(), 1, names).iter() {
+            let LoadMsg::Again(_, again) = m else { panic!("not what was asked for") };
+            for (name, e) in again {
+                let (e, was) = (e.unwrap(), get(name.to_str().unwrap()));
+                assert_eq!((e.is_dir, e.is_symlink, e.size, e.modified, e.meta.broken_link), (was.is_dir, was.is_symlink, was.size, was.modified, was.meta.broken_link));
+            }
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// A folder of 50,000 files, some steps down as folders are.
+    #[test]
+    #[ignore = "measures"]
+    fn measure_listing() {
+        let top = crate::panes::home_dir().join(format!(".cache/vx-listing-measure-{}", std::process::id()));
+        let dir = top.join("some/steps/further/down/as/folders/are");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..50_000 {
+            std::fs::write(dir.join(format!("file {i}.txt")), "").unwrap();
+        }
+        let list = || {
+            let t = std::time::Instant::now();
+            let rx = spawn_listing(dir.clone(), 1, None, false);
+            let found: usize = rx.iter().map(|m| if let LoadMsg::Chunk(_, e) = m { e.len() } else { 0 }).sum();
+            assert_eq!(found, 50_000);
+            t.elapsed()
+        };
+        println!("50,000 files listed in {:?}", (0..15).map(|_| list()).min().unwrap());
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
     #[test]
     #[cfg(unix)]
     fn symlink_loop_terminates() {

@@ -1,6 +1,7 @@
 //! Pane split tree (1-4 panes, free horizontal/vertical splits) + per-pane tabs.
 //! Layout, open paths and active tab persist to ~/.local/state/vantaexplorer/session.json.
 
+use crate::watch::Changed;
 use crate::model::{spawn_listing, Listing, ListingState, LoadMsg};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -195,6 +196,9 @@ impl Tab {
         if crate::recent::is_recent(&self.listing.path) {
             return "Recent Files".into();
         }
+        if let Some(tag) = crate::tags::of_place(&self.listing.path) {
+            return tag;
+        }
         self.listing
             .path
             .file_name()
@@ -295,12 +299,39 @@ impl Tab {
     /// Reads `dir` again when this tab shows it: its own folder, or one open in the tree.
     /// Returns whether it did.
     pub fn refresh(&mut self, dir: &Path) -> bool {
+        self.refresh_changed(dir, &Changed::Whole)
+    }
+
+    /// `refresh`, when it is known what changed in it: only that is looked up on the disk.
+    pub fn refresh_changed(&mut self, dir: &Path, changed: &Changed) -> bool {
+        // A search's hits, an archive's members and the trash's (which come from every drive)
+        // are not simply what the folder has.
+        let plain = !self.admin && !crate::fileops::in_trash(dir) && !crate::tags::is_gathered(dir) && crate::archive::split(dir).is_none();
+        let names = |listing: &Listing| match changed {
+            Changed::Names(names) if plain => listing.names_to_read(names),
+            _ => None,
+        };
         if dir == self.listing.path {
-            self.reload();
+            match names(&self.listing).filter(|_| self.search_query().is_none()) {
+                Some(names) => {
+                    self.generation += 1;
+                    self.listing.generation = self.generation;
+                    self.listing.probe_rev = None;
+                    self.listing.probe_done = false;
+                    self.rx = Some(crate::model::spawn_names(dir.to_path_buf(), self.generation, names));
+                }
+                None => self.reload(),
+            }
             return true;
         }
         let admin = self.admin;
-        self.tree.reload(dir, &mut |p: &Path, g: u64| Some(spawn_listing(p.to_path_buf(), g, None, admin)))
+        let names = self.tree.listing(dir).and_then(names);
+        self.tree.reload(dir, &mut |p: &Path, g: u64| {
+            Some(match &names {
+                Some(names) => crate::model::spawn_names(p.to_path_buf(), g, names.clone()),
+                None => spawn_listing(p.to_path_buf(), g, None, admin),
+            })
+        })
     }
 
     /// Whether `dir`, shown here, is still being read: a reload now would only start it over.
@@ -422,9 +453,9 @@ impl Tab {
     }
 
     pub fn up(&mut self) {
-        // The trash is a place of its own, not a folder inside ~/.local/share; Recent Files has
-        // no parent either.
-        if crate::fileops::in_trash(&self.listing.path) || crate::recent::is_recent(&self.listing.path) {
+        // The trash is a place of its own, not a folder inside ~/.local/share; Recent Files and
+        // the tags have no parent either.
+        if crate::fileops::in_trash(&self.listing.path) || crate::tags::is_gathered(&self.listing.path) {
             return;
         }
         if let Some(parent) = self.listing.path.parent() {
@@ -477,6 +508,13 @@ impl Tab {
                         dirty = true;
                     }
                 }
+                LoadMsg::Again(generation, read) => {
+                    if generation == self.generation {
+                        changed_from = self.listing.take_again(None, read);
+                        done = true;
+                        dirty = true;
+                    }
+                }
                 LoadMsg::Error(generation, e) => {
                     if generation == self.generation {
                         self.incoming.clear();
@@ -509,6 +547,15 @@ impl Tab {
         }
         dirty
     }
+}
+
+/// What a pane shows its folder as, in the order of Ctrl+1 to Ctrl+4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewKind {
+    List,
+    Grid,
+    Tree,
+    Map,
 }
 
 pub struct Pane {
@@ -645,6 +692,44 @@ impl Pane {
     /// The list is shown as a tree.
     pub fn is_tree(&self) -> bool {
         self.tree && !self.is_grid()
+    }
+
+    /// What the pane shows its folder as.
+    pub fn view_kind(&self) -> ViewKind {
+        if self.map.is_some() {
+            ViewKind::Map
+        } else if self.is_grid() {
+            ViewKind::Grid
+        } else if self.is_tree() {
+            ViewKind::Tree
+        } else {
+            ViewKind::List
+        }
+    }
+
+    /// Shows the folder as `kind`: what Ctrl+1 to Ctrl+4 and the toolbar's buttons do. The disk
+    /// map goes over the view that was there and, asked for again, away from it. The tree is the
+    /// list with its folders opened in place, so it is the list's size.
+    pub fn show_as(&mut self, kind: ViewKind) {
+        match kind {
+            ViewKind::Map => {
+                self.map = if self.map.is_some() { None } else { Some(crate::diskmap::Map::new()) };
+            }
+            ViewKind::Grid => {
+                self.map = None;
+                self.tree = false;
+                if !self.is_grid() {
+                    self.zoom = GRID_DEFAULT;
+                }
+            }
+            ViewKind::List | ViewKind::Tree => {
+                self.map = None;
+                self.tree = kind == ViewKind::Tree;
+                if self.is_grid() {
+                    self.zoom = DEFAULT_ZOOM;
+                }
+            }
+        }
     }
 
     /// How this pane shows its folder, as the folder views remember it.
@@ -912,6 +997,66 @@ impl Workspace {
         }
     }
 
+    /// Carries out an order from `vantaexplorer ctl`. An error is told to whoever gave it.
+    pub fn carry_out(&mut self, order: crate::windows::Order) -> Result<(), String> {
+        use crate::windows::Order;
+        match order {
+            Order::Open { path, tab } => {
+                let pane = self.active_pane();
+                pane.map = None;
+                if tab {
+                    pane.open_tab(path);
+                } else {
+                    pane.tab().navigate(path);
+                }
+            }
+            Order::Reveal(path) => {
+                let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+                    return Err(format!("{} is in no folder", path.display()));
+                };
+                // A tab that shows the whole folder already, the one in front first; a filter or
+                // a search somebody is in the middle of is left alone.
+                let shows = |t: &Tab| t.path() == folder && t.typeahead.is_empty() && t.kind.is_none() && !t.search_open;
+                let active = self.active.min(self.panes.len() - 1);
+                let panes = std::iter::once(active).chain((0..self.panes.len()).filter(|&i| i != active));
+                let found = panes.into_iter().find_map(|p| {
+                    let pane = &self.panes[p];
+                    let front = Some(pane.active_tab).filter(|&t| pane.tabs.get(t).is_some_and(shows));
+                    front.or_else(|| pane.tabs.iter().position(shows)).map(|t| (p, t))
+                });
+                match found {
+                    Some((p, t)) => {
+                        self.active = p;
+                        self.panes[p].active_tab = t;
+                    }
+                    None => self.active_pane().open_tab(folder.to_path_buf()),
+                }
+                let pane = self.active_pane();
+                pane.map = None;
+                let name = name.to_string_lossy().into_owned();
+                pane.show_hidden |= name.starts_with('.');
+                pane.tab().pending_reveal = Some(name);
+            }
+            Order::Select(paths) => {
+                let tab = self.active_pane().tab();
+                let mut names = Vec::new();
+                for p in &paths {
+                    let listed = tab.entries().find(|e| e.path == *p).map(|e| e.name.clone());
+                    // Made a moment ago, it may not be in the list yet.
+                    let coming = || p.file_name().filter(|_| p.parent() == Some(tab.path())).map(|n| n.to_string_lossy().into_owned());
+                    names.push(listed.or_else(coming).ok_or_else(|| format!("{} is not in the folder shown, {}", p.display(), tab.path().display()))?);
+                }
+                tab.selection = names.iter().cloned().collect();
+                tab.select_anchor = None;
+                tab.select_cursor = None;
+                tab.focus_cursor = None;
+                // Scrolls to the first; the others stay marked (`browser`).
+                tab.pending_reveal = names.into_iter().next();
+            }
+        }
+        Ok(())
+    }
+
     /// Closes pane `idx` the way the keys and buttons do: it folds into the divider first
     /// (`closing`), and the keys go to another pane at once. `show_workspace` takes it out
     /// of the layout once it has folded, or at once with the animations off.
@@ -1087,6 +1232,9 @@ pub const DEFAULT_ZOOM: f32 = 16.0;
 pub const MIN_ZOOM: f32 = 14.0;
 pub const MAX_ZOOM: f32 = 256.0;
 pub const GRID_THRESHOLD: f32 = 40.0;
+/// The size a grid opens at: a comfortable one rather than the threshold itself, which would be
+/// a grid of postage stamps.
+pub const GRID_DEFAULT: f32 = GRID_THRESHOLD * 2.4;
 
 pub const DEFAULT_PREVIEW_W: f32 = 260.0;
 pub const MIN_PREVIEW_W: f32 = 140.0;
@@ -1487,6 +1635,51 @@ pub fn env_dir_vars() -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn orders_from_ctl() {
+        use crate::windows::Order;
+        let mut ws = Workspace::single("/usr".into());
+        // The folder is shown: no new tab. One that is filtered is not disturbed.
+        ws.carry_out(Order::Reveal("/usr/bin".into())).unwrap();
+        assert_eq!((ws.active_pane().tabs.len(), ws.active_pane().tab().pending_reveal.as_deref()), (1, Some("bin")));
+        ws.active_pane().tab().typeahead = "li".into();
+        ws.carry_out(Order::Reveal("/usr/.hidden".into())).unwrap();
+        assert_eq!((ws.active_pane().tabs.len(), ws.active_pane().active_tab, ws.active_pane().show_hidden), (2, 1, true));
+
+        ws.carry_out(Order::Open { path: "/etc".into(), tab: true }).unwrap();
+        ws.carry_out(Order::Open { path: "/var".into(), tab: false }).unwrap();
+        assert_eq!((ws.active_pane().tabs.len(), ws.active_pane().tab().path()), (3, Path::new("/var")));
+
+        ws.carry_out(Order::Select(vec!["/var/log".into(), "/var/lib".into()])).unwrap();
+        assert_eq!(ws.active_pane().tab().selection.len(), 2);
+        assert!(ws.carry_out(Order::Select(vec!["/var/log".into(), "/etc/fstab".into()])).unwrap_err().contains("/etc/fstab"));
+        assert_eq!(ws.active_pane().tab().selection.len(), 2, "all or nothing");
+    }
+
+    #[test]
+    fn the_views_follow_one_another() {
+        use super::{ViewKind, Workspace, DEFAULT_ZOOM, GRID_DEFAULT};
+        let mut ws = Workspace::single(std::path::PathBuf::from("/"));
+        let p = &mut ws.panes[0];
+        p.zoom = DEFAULT_ZOOM;
+        for kind in [ViewKind::Grid, ViewKind::Tree, ViewKind::List, ViewKind::Grid] {
+            p.show_as(kind);
+            assert_eq!(p.view_kind(), kind);
+        }
+        // A size the user chose is kept when the view asked for is the one shown.
+        p.zoom = GRID_DEFAULT * 1.5;
+        p.show_as(ViewKind::Grid);
+        assert_eq!(p.zoom, GRID_DEFAULT * 1.5);
+        // The map goes over the view and away from it again; another view closes it.
+        p.show_as(ViewKind::Map);
+        assert_eq!(p.view_kind(), ViewKind::Map);
+        p.show_as(ViewKind::Map);
+        assert_eq!(p.view_kind(), ViewKind::Grid);
+        p.show_as(ViewKind::Map);
+        p.show_as(ViewKind::Tree);
+        assert_eq!((p.view_kind(), p.zoom), (ViewKind::Tree, DEFAULT_ZOOM));
+    }
+
+    #[test]
     fn dropping_a_tab() {
         use super::{SplitDir, TabDrop, Workspace};
         let (a, b, c) = (std::path::PathBuf::from("/"), std::path::PathBuf::from("/tmp"), std::path::PathBuf::from("/usr"));
@@ -1771,6 +1964,91 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         false
+    }
+
+    /// The names, sizes and dates of the rows of `tab`, in their order.
+    fn rows(tab: &Tab) -> Vec<(String, u64, Option<std::time::SystemTime>, bool)> {
+        tab.entries().map(|e| (e.name.clone(), e.size, e.modified, e.is_symlink)).collect()
+    }
+
+    /// Reading only what changed ends where reading all of it does, in the list and in a folder
+    /// open in the tree, and leaves the rest alone.
+    #[test]
+    fn what_changed_is_read_again_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("vx-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("A")).unwrap();
+        for f in ["b.txt", "c.txt", "d.txt", "A/x.txt", "A/y.txt"] {
+            std::fs::write(root.join(f), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("b.txt"), root.join("link")).unwrap();
+        let mut tab = Tab::new(root.clone());
+        tab.tree.set_on(true);
+        tab.tree.open(&root.join("A"));
+        assert!(wait(&mut tab, |t| t.rx.is_none() && t.find("A/x.txt").is_some()));
+
+        let changed = |names: &[&str]| Changed::Names(names.iter().map(|n| n.into()).collect());
+        std::fs::write(root.join("a new.txt"), "new").unwrap();
+        std::fs::write(root.join("b.txt"), "longer").unwrap();
+        std::fs::remove_file(root.join("c.txt")).unwrap();
+        // Not told of: it is not looked at.
+        std::fs::write(root.join("d.txt"), "quietly longer").unwrap();
+        assert!(tab.refresh_changed(&root, &changed(&["a new.txt", "b.txt", "c.txt", "never.tmp"])));
+        assert!(tab.busy(&root) && tab.find("c.txt").is_some(), "the rows stay until it is read");
+        assert!(wait(&mut tab, |t| t.rx.is_none()));
+        assert_eq!(tab.find("b.txt").unwrap().size, 6);
+        assert_eq!(tab.find("link").unwrap().size, 6, "a link is looked up with the rest");
+        assert_eq!(tab.find("d.txt").unwrap().size, 1);
+        assert!(tab.find("c.txt").is_none() && tab.find("never.tmp").is_none());
+        assert!(tab.change.as_ref().is_some_and(|c| c.added.len() == 1 && c.added.contains("a new.txt")), "what came is shown coming");
+
+        // In the tree, by the names its rows have.
+        std::fs::write(root.join("A/z.txt"), "zz").unwrap();
+        std::fs::remove_file(root.join("A/x.txt")).unwrap();
+        assert!(tab.refresh_changed(&root.join("A"), &changed(&["z.txt", "x.txt"])));
+        assert!(wait(&mut tab, |t| t.find("A/z.txt").is_some()));
+        assert!(tab.find("A/x.txt").is_none() && tab.find("A/y.txt").is_some());
+
+        // All of it read again: the same, and what was not told of.
+        tab.refresh_changed(&root, &changed(&["d.txt"]));
+        assert!(wait(&mut tab, |t| t.rx.is_none()));
+        let again = rows(&tab);
+        tab.refresh(&root);
+        tab.refresh(&root.join("A"));
+        assert!(wait(&mut tab, |t| t.rx.is_none() && !t.busy(&root.join("A"))));
+        assert_eq!(rows(&tab), again);
+        assert!(again.iter().any(|r| r.0 == "d.txt" && r.1 == 14));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder of 20,000 files where one keeps growing, as a download does.
+    #[test]
+    #[ignore = "measures"]
+    fn measure_a_live_refresh() {
+        let root = home_dir().join(format!(".cache/vx-again-measure-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..20_000 {
+            std::fs::write(root.join(format!("file {i}.txt")), "x").unwrap();
+        }
+        let mut tab = Tab::new(root.clone());
+        while tab.rx.is_some() {
+            tab.poll();
+        }
+        for (what, changed) in [("all of it", Changed::Whole), ("the one", Changed::Names(["file 7.txt".into()].into()))] {
+            let best = (0..10)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    tab.refresh_changed(&root, &changed);
+                    while tab.rx.is_some() {
+                        tab.poll();
+                        std::thread::yield_now();
+                    }
+                    t.elapsed()
+                })
+                .min();
+            println!("reading {what} again: {:?}", best.unwrap());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub fn to_json(s: &Settings) -> Map<String, Value> {
     m.insert("terminalArgs".into(), json!(s.terminal_args));
     m.insert("iconThemes".into(), json!(s.icon_themes));
     m.insert("keepDates".into(), json!(s.keep_dates));
+    m.insert("trashMaxAge".into(), json!(s.trash_max_age));
     m.insert("foldersFirst".into(), json!(s.folders_first));
     m.insert(
         "darkPages".into(),
@@ -125,7 +126,7 @@ mod tests {
         let first = crate::config::DEFAULT_LOCAL;
         let changed = json!({
             "dateFormat": "%d-%m-%Y", "terminal": "kitty", "terminalArgs": ["--directory", "{dir}"],
-            "iconThemes": ["breeze-dark", "hicolor"], "keepDates": false,
+            "iconThemes": ["breeze-dark", "hicolor"], "keepDates": false, "trashMaxAge": 30,
             "foldersFirst": false, "darkPages": "all", "viewPer": "pane", "numberLocale": "da_DK",
             "animations": false, "columns": ["git", "type"], "folderSizes": true, "columnWidths": "manual",
             "nameFills": true, "freezeName": true, "alternatingRows": false,

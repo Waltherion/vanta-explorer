@@ -224,6 +224,77 @@ pub fn media_info(path: &Path) -> Option<MediaInfo> {
     }
 }
 
+/// What a video file holds, stream by stream, as its container says it (`tracks`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tracks {
+    pub video: Vec<Track>,
+    pub audio: Vec<Track>,
+    pub subtitles: Vec<Track>,
+    pub chapters: Vec<Chapter>,
+}
+
+/// One stream. What the file does not say is empty.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Track {
+    /// ffmpeg's name for the codec: "hevc", "eac3", "subrip".
+    pub codec: String,
+    /// The codec's profile, where ffmpeg has a name for it: "DTS-HD MA", "Main 10".
+    pub profile: String,
+    /// As the container writes it, "eng" or "en".
+    pub language: String,
+    pub title: String,
+    /// Audio: how many channels, and how they are laid out ("5.1(side)").
+    pub channels: u32,
+    pub layout: String,
+    /// Video: the picture's size.
+    pub size: Option<(u32, u32)>,
+    pub hdr: Option<HdrFormat>,
+    pub default: bool,
+    pub forced: bool,
+    /// For the hard of hearing (SDH).
+    pub hearing_impaired: bool,
+    pub commentary: bool,
+}
+
+/// How a video stream says it is HDR.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HdrFormat {
+    /// PQ in BT.2020.
+    Hdr10,
+    /// PQ in other primaries.
+    Pq,
+    Hlg,
+    /// The profile and what plays without Dolby Vision is compatible with (0: nothing, 1:
+    /// HDR10, 2: SDR, 4: HLG, 6: HDR10 from a disc).
+    DolbyVision { profile: u8, compatible: u8 },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chapter {
+    pub title: String,
+    /// Where it starts, in seconds.
+    pub start: f64,
+}
+
+/// A video file's streams and chapters, from its header and its first frames; None without the
+/// video feature or for a file ffmpeg does not read.
+pub fn tracks(path: &Path) -> Option<Tracks> {
+    #[cfg(feature = "video")]
+    {
+        video::tracks(path)
+    }
+    #[cfg(not(feature = "video"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether the file is a video, by its extension.
+pub fn is_video(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// Extensions this build will attempt. Used by the preview pane to avoid pointless work.
 pub fn is_supported(path: &Path) -> bool {
     const EXTS: &[&str] = &[

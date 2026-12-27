@@ -21,6 +21,41 @@ pub fn shrink_to_cover(img: HdrImage, cover: (u32, u32)) -> HdrImage {
     }
     let tw = ((img.w as f64 * scale).ceil() as u32).clamp(1, img.w);
     let th = ((img.h as f64 * scale).ceil() as u32).clamp(1, img.h);
+    averaged(img, tw, th)
+}
+
+/// `img` made smaller so its longest side is `longest` pixels, for a file of its own: averaged in
+/// linear light as above, and where it can be seen through, each color counted by how much of it
+/// shows, so what is clear does not tint the edge beside it. One no larger than that is left.
+pub fn shrink_to(mut img: HdrImage, longest: u32) -> HdrImage {
+    let most = img.w.max(img.h);
+    if longest == 0 || most <= longest {
+        return img;
+    }
+    let scale = longest as f64 / most as f64;
+    let size = |v: u32| ((v as f64 * scale).round() as u32).clamp(1, longest);
+    let (tw, th) = (size(img.w), size(img.h));
+    let clear = img.rgba16f.par_iter().skip(3).step_by(4).any(|a| a.to_f32() < 0.998);
+    let weigh = |img: &mut HdrImage, by: fn(f32) -> f32| {
+        img.rgba16f.par_chunks_mut(4).for_each(|px| {
+            let k = by(px[3].to_f32());
+            for c in &mut px[..3] {
+                *c = f16::from_f32(c.to_f32() * k);
+            }
+        });
+    };
+    if clear {
+        weigh(&mut img, |a| a);
+    }
+    let mut out = averaged(img, tw, th);
+    if clear {
+        weigh(&mut out, |a| if a > 0.0 { 1.0 / a } else { 0.0 });
+    }
+    out
+}
+
+/// `img` at `tw` x `th`, no larger than it is: each new pixel the average of those under it.
+fn averaged(img: HdrImage, tw: u32, th: u32) -> HdrImage {
     let (iw, ih) = (img.w as usize, img.h as usize);
     // Which source columns (or rows) each new one covers, and how much of each.
     let spans = |from: usize, to: usize| -> Vec<(usize, Vec<f32>)> {
@@ -70,6 +105,23 @@ mod tests {
 
     fn flat(w: u32, h: u32, v: f32) -> HdrImage {
         HdrImage { w, h, rgba16f: vec![f16::from_f32(v); w as usize * h as usize * 4], hdr: false, kind: crate::HdrKind::Sdr, primaries: crate::Primaries::Bt709, pages: 1 }
+    }
+
+    #[test]
+    fn a_picture_shrinks_to_its_longest_side() {
+        let img = shrink_to(flat(4000, 3000, 0.5), 1000);
+        assert_eq!((img.w, img.h), (1000, 750));
+        assert!(img.valid() && (img.rgba16f[0].to_f32() - 0.5).abs() < 0.01);
+        let img = shrink_to(flat(30, 4000, 0.5), 100);
+        assert_eq!((img.w, img.h), (1, 100));
+        let img = shrink_to(flat(400, 300, 0.5), 1000);
+        assert_eq!((img.w, img.h), (400, 300), "never made larger");
+
+        // White beside clear black: half of each is white that half shows, not gray.
+        let mut img = flat(4, 1, 1.0);
+        img.rgba16f[..4].copy_from_slice(&[f16::ZERO; 4]);
+        let img = shrink_to(img, 2);
+        assert!((img.rgba16f[0].to_f32() - 1.0).abs() < 0.01 && (img.rgba16f[3].to_f32() - 0.5).abs() < 0.01);
     }
 
     #[test]

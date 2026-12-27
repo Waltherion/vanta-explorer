@@ -8,7 +8,9 @@
 //! marking the frame dirty).
 
 use notify::{RecursiveMode, Watcher as _};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -18,15 +20,53 @@ const QUIET: Duration = Duration::from_millis(200);
 /// ... or at least this often while it keeps changing (a long download never goes quiet).
 const MAX_WAIT: Duration = Duration::from_secs(1);
 
+/// So many names changed in a folder are kept; past that it is read again whole.
+const MOST_NAMES: usize = 500;
+
+/// What changed in a folder.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Changed {
+    /// What has these names, made, written, renamed or gone.
+    Names(HashSet<OsString>),
+    /// The folder itself, or more than was kept count of.
+    Whole,
+}
+
+impl Changed {
+    fn add(&mut self, more: Changed) {
+        match (&mut *self, more) {
+            (Changed::Names(have), Changed::Names(more)) => {
+                have.extend(more);
+                if have.len() > MOST_NAMES {
+                    *self = Changed::Whole;
+                }
+            }
+            _ => *self = Changed::Whole,
+        }
+    }
+}
+
+/// A folder's changes since it was last read: the first, the last, and what.
+struct Pending {
+    first: Instant,
+    last: Instant,
+    what: Changed,
+}
+
+/// What the kernel told: something at this path, or that it could not keep up.
+enum Told {
+    Path(PathBuf),
+    Lost,
+}
+
 pub struct Watch {
     inner: Option<notify::RecommendedWatcher>,
-    rx: Receiver<PathBuf>,
+    rx: Receiver<Told>,
     watched: HashSet<PathBuf>,
     /// Folders that could not be watched (virtual folders, gone folders); not retried every
     /// tick, only after they leave and re-enter the wanted set.
     failed: HashSet<PathBuf>,
-    /// folder -> (first event, last event) since its last reload.
-    pending: HashMap<PathBuf, (Instant, Instant)>,
+    pending: HashMap<PathBuf, Pending>,
 }
 
 impl Watch {
@@ -42,8 +82,11 @@ impl Watch {
                     return;
                 }
                 log::trace!("fs event {:?} {:?}", ev.kind, ev.paths);
+                if ev.need_rescan() {
+                    let _ = tx.send(Told::Lost);
+                }
                 for p in ev.paths {
-                    let _ = tx.send(p);
+                    let _ = tx.send(Told::Path(p));
                 }
             }
         });
@@ -89,42 +132,48 @@ impl Watch {
         }
     }
 
-    /// Folders whose changes have settled enough to reload now.
-    pub fn poll(&mut self) -> Vec<PathBuf> {
-        let now = Instant::now();
-        while let Ok(p) = self.rx.try_recv() {
-            // Non-recursive watches deliver direct children (and the folder itself).
-            let dir = if self.watched.contains(&p) {
-                Some(p)
-            } else {
-                p.parent().filter(|d| self.watched.contains(*d)).map(Path::to_path_buf)
+    /// Folders whose changes have settled enough to read them again now, and what changed.
+    pub fn poll(&mut self) -> Vec<(PathBuf, Changed)> {
+        while let Ok(told) = self.rx.try_recv() {
+            let Told::Path(p) = told else {
+                // The queue ran over: anything may have changed in any of them.
+                for dir in self.watched.clone() {
+                    self.note(dir, Changed::Whole);
+                }
+                continue;
             };
-            if let Some(dir) = dir {
-                self.pending
-                    .entry(dir)
-                    .and_modify(|(_, last)| *last = now)
-                    .or_insert((now, now));
+            // Non-recursive watches deliver direct children (and the folder itself, which can be
+            // one open in the tree under another that is watched).
+            if let (Some(dir), Some(name)) = (p.parent().filter(|d| self.watched.contains(*d)), p.file_name()) {
+                self.note(dir.to_path_buf(), Changed::Names(HashSet::from([name.to_os_string()])));
+            }
+            if self.watched.contains(&p) {
+                self.note(p, Changed::Whole);
             }
         }
-        let due: Vec<PathBuf> = self
-            .pending
-            .iter()
-            .filter(|(_, (first, last))| {
-                now.duration_since(*last) >= QUIET || now.duration_since(*first) >= MAX_WAIT
-            })
-            .map(|(d, _)| d.clone())
-            .collect();
-        for d in &due {
-            self.pending.remove(d);
-        }
-        due
+        let now = Instant::now();
+        let due = |p: &Pending| now.duration_since(p.last) >= QUIET || now.duration_since(p.first) >= MAX_WAIT;
+        let due: Vec<PathBuf> = self.pending.iter().filter(|(_, p)| due(p)).map(|(d, _)| d.clone()).collect();
+        due.into_iter().filter_map(|d| self.pending.remove_entry(&d)).map(|(d, p)| (d, p.what)).collect()
     }
 
-    /// The caller could not reload this folder right now (a listing is still streaming);
-    /// try again on a later tick.
-    pub fn defer(&mut self, dir: PathBuf) {
+    fn note(&mut self, dir: PathBuf, what: Changed) {
         let now = Instant::now();
-        self.pending.entry(dir).or_insert((now, now));
+        match self.pending.entry(dir) {
+            Entry::Occupied(mut p) => {
+                p.get_mut().last = now;
+                p.get_mut().what.add(what);
+            }
+            Entry::Vacant(v) => {
+                v.insert(Pending { first: now, last: now, what });
+            }
+        }
+    }
+
+    /// The caller could not read this folder right now (a listing is still streaming);
+    /// try again on a later tick.
+    pub fn defer(&mut self, dir: PathBuf, what: Changed) {
+        self.note(dir, what);
     }
 }
 
@@ -151,7 +200,12 @@ mod tests {
         let mut reports = 0;
         let mut settle: Option<Instant> = None;
         while Instant::now() < deadline {
-            reports += w.poll().iter().filter(|d| **d == dir).count();
+            for (d, what) in w.poll() {
+                assert_eq!(d, dir);
+                let Changed::Names(names) = what else { panic!("the names were lost") };
+                assert_eq!(names.len(), 20);
+                reports += 1;
+            }
             if reports > 0 && settle.is_none() {
                 settle = Some(Instant::now() + QUIET * 3);
             }
@@ -161,5 +215,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(reports, 1, "a burst of writes must cost exactly one reload");
+    }
+
+    #[test]
+    fn too_many_names_are_the_whole_folder() {
+        let names = |r: std::ops::Range<usize>| Changed::Names(r.map(|i| i.to_string().into()).collect());
+        let mut c = names(0..3);
+        c.add(names(2..5));
+        assert_eq!(c, names(0..5));
+        c.add(names(0..MOST_NAMES + 1));
+        assert_eq!(c, Changed::Whole);
+        c.add(names(0..1));
+        assert_eq!(c, Changed::Whole);
     }
 }

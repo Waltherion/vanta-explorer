@@ -88,6 +88,7 @@ impl Item {
         crate::model::Entry {
             hidden: self.name.starts_with('.'),
             meta: crate::model::Meta {
+                changed: 0,
                 created: self.created.map(time),
                 accessed: self.accessed.map(time),
                 mode: self.mode,

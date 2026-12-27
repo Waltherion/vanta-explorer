@@ -17,6 +17,8 @@ pub enum DriveKind {
     Hdd,
     Usb,
     Optical,
+    /// A disk image mounted as a drive (`mounting::images`).
+    Image,
     Unknown,
 }
 
@@ -38,7 +40,7 @@ impl DriveKind {
                 "drive-removable-media",
                 "drive-harddisk",
             ],
-            DriveKind::Optical => &["drive-optical", "drive-harddisk"],
+            DriveKind::Optical | DriveKind::Image => &["drive-optical", "drive-harddisk"],
             DriveKind::Unknown => &["drive-harddisk"],
         }
     }
@@ -185,6 +187,11 @@ impl Drives {
         self.udisks.volumes.iter().filter(|v| !self.mounts.iter().any(|m| v.devices.contains(&m.device)))
     }
 
+    /// Whether udisks is there to mount anything.
+    pub fn service(&self) -> bool {
+        self.udisks.service
+    }
+
     /// What udisks knows of a mounted device, to unmount or eject it; `None` when udisks does
     /// not manage it.
     pub fn known(&self, device: &str) -> Option<&udisks::Known> {
@@ -275,6 +282,8 @@ fn scan() -> Vec<Mount> {
             .find(|(dev, _)| *dev == device)
             .map(|(_, u)| u.clone());
         let kind = drive_kind(&device);
+        // One without a name of its own goes by its file's.
+        let label = label.or_else(|| image_name(&device));
         let in_fstab = fstab_mountpoints.contains(&mountpoint);
         let ejectable = is_ejectable(&device) && !in_fstab;
         let system = is_system_path(&mountpoint);
@@ -351,9 +360,19 @@ fn statvfs(path: &Path) -> Option<(u64, u64)> {
     Some((total.saturating_sub(free), total))
 }
 
+/// The file a loop device shows, without its folder and ending: /dev/loop0p1 -> "raspios".
+fn image_name(device: &str) -> Option<String> {
+    let number = device.strip_prefix("/dev/loop")?.split('p').next()?;
+    let file = std::fs::read_to_string(format!("/sys/block/loop{number}/loop/backing_file")).ok()?;
+    Path::new(file.trim_end_matches('\n')).file_stem().map(|n| n.to_string_lossy().into_owned())
+}
+
 /// Classify a partition device by walking sysfs to its parent disk.
 fn drive_kind(device: &str) -> DriveKind {
     let dev = device.rsplit('/').next().unwrap_or(device);
+    if dev.starts_with("loop") {
+        return DriveKind::Image;
+    }
     // Partition -> parent disk: nvme0n1p3 -> nvme0n1, sda2 -> sda.
     let disk = if dev.starts_with("nvme") {
         dev.rsplit_once('p')
@@ -394,6 +413,33 @@ fn drive_kind(device: &str) -> DriveKind {
     }
 }
 
+/// Whether the drive `path` is on does several things at once as easily as one: a solid-state
+/// drive inside the computer, or memory. Not a disk that turns, a stick or card, or the network.
+pub fn takes_several(path: &Path) -> bool {
+    let Some(at) = path.ancestors().find_map(|a| std::fs::canonicalize(a).ok()) else { return false };
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    // The mount lowest down holds the path; of two on one folder, the later covers the other.
+    let mut held: Option<(PathBuf, &str, &str)> = None;
+    for line in table.lines() {
+        let Some((left, right)) = line.split_once(" - ") else { continue };
+        let mut right = right.split(' ');
+        let (Some(point), Some(fs), Some(device)) = (left.split(' ').nth(4), right.next(), right.next()) else { continue };
+        let point = PathBuf::from(unescape(point));
+        if at.starts_with(&point) && held.as_ref().is_none_or(|(p, ..)| point.starts_with(p)) {
+            held = Some((point, fs, device));
+        }
+    }
+    let Some((_, fs, device)) = held else { return false };
+    if fs == "tmpfs" {
+        return true;
+    }
+    // The device itself, also behind a name in /dev/mapper; a partition asks its disk.
+    let Some(sys) = std::fs::canonicalize(unescape(device)).ok().and_then(|d| std::fs::canonicalize(Path::new("/sys/class/block").join(d.file_name()?)).ok()) else { return false };
+    let disk = if sys.join("partition").exists() { sys.parent().unwrap_or(&sys) } else { &sys };
+    let place = sys.to_string_lossy();
+    !place.contains("/usb") && !place.contains("/mmc") && std::fs::read_to_string(disk.join("queue/rotational")).is_ok_and(|r| r.trim() == "0")
+}
+
 /// /dev/disk/by-{label,uuid}/<NAME> -> /dev/nvme0n1p3 map.
 fn read_by_id(dir: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -427,4 +473,18 @@ fn unescape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Memory takes several files at a time; what is no drive at all, and a folder not there yet
+    /// on it, are asked about without a panic.
+    #[test]
+    fn memory_takes_several_at_a_time() {
+        assert!(takes_several(Path::new("/dev/shm")));
+        assert!(takes_several(Path::new("/dev/shm/not-there/yet")));
+        assert!(!takes_several(Path::new("/proc")));
+    }
 }

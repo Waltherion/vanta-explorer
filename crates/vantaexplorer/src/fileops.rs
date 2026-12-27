@@ -34,6 +34,10 @@ pub enum OpKind {
     Link,
     /// Give each of `modes` its permission bits (Properties, and the undo of that).
     SetMode,
+    /// Set the comment or the tags of each of `attrs` (`xdg`).
+    SetAttr,
+    /// Write each of `sources`, pictures, again as `convert` says, beside it (`convert`).
+    Convert,
 }
 
 impl OpKind {
@@ -50,6 +54,8 @@ impl OpKind {
             OpKind::Compress => "Compressing",
             OpKind::Link => "Linking",
             OpKind::SetMode => "Changing permissions",
+            OpKind::SetAttr => "Changing comments and tags",
+            OpKind::Convert => "Converting",
         }
     }
 
@@ -73,6 +79,10 @@ pub struct Request {
     pub format: Option<String>,
     /// SetMode only: each path with the permission bits it is to have.
     pub modes: Vec<(PathBuf, u32)>,
+    /// SetAttr only.
+    pub attrs: Vec<crate::xdg::Change>,
+    /// Convert only: the format, quality and size.
+    pub convert: Option<crate::convert::Choice>,
     /// Done as root, from an administrator tab (`admin`).
     pub admin: bool,
 }
@@ -101,6 +111,8 @@ pub enum UndoAction {
     Renamed { from: PathBuf, to: PathBuf },
     /// Each path with the permission bits it had before, which undo gives back.
     Mode(Vec<(PathBuf, u32)>),
+    /// Each comment or set of tags as it was before.
+    Attrs(Vec<crate::xdg::Change>),
 }
 
 #[derive(Debug, Clone)]
@@ -204,7 +216,7 @@ fn lane(req: &Request) -> Lane {
         return Lane::Admin;
     }
     match req.kind {
-        OpKind::Copy | OpKind::Move | OpKind::Extract | OpKind::Compress => {
+        OpKind::Copy | OpKind::Move | OpKind::Extract | OpKind::Compress | OpKind::Convert => {
             // The drive written to: the destination, or for packing and unpacking with none
             // given, the folder of the first source, where the result lands.
             let target = req.dest.clone().or_else(|| req.sources.first().and_then(|s| s.parent().map(Path::to_path_buf)));
@@ -257,7 +269,7 @@ impl FileOps {
                 let mut lanes: std::collections::HashMap<Lane, (Sender<Job>, Arc<std::sync::atomic::AtomicUsize>)> = Default::default();
                 while let Ok(job) = req_rx.recv() {
                     let lane = lane(&job.1);
-                    let items = (job.1.sources.len() + job.1.pairs.len() + job.1.trash_items.len() + job.1.modes.len()) as u64;
+                    let items = (job.1.sources.len() + job.1.pairs.len() + job.1.trash_items.len() + job.1.modes.len() + job.1.attrs.len()) as u64;
                     let (worker, pending) = lanes.entry(lane).or_insert_with(|| {
                         let (tx, rx) = channel::<Job>();
                         let ev = ev_tx.clone();
@@ -366,6 +378,12 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
 /// The one exception is `to` being `from` itself under another spelling, which a filesystem
 /// that ignores case (exFAT, NTFS) says of "Notes" and "notes": that rename is let through.
 pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_in_place(from, to)?;
+    crate::tags::moved(from, to);
+    Ok(())
+}
+
+pub(crate) fn rename_in_place(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     let same_file = |a: &Path, b: &Path| match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
@@ -469,7 +487,7 @@ fn run(id: u64, req: Request, cancel: &AtomicBool, ev: &Sender<Event>) {
     for item in &req.trash_items {
         affected.push(item.original_parent.clone());
     }
-    for (path, _) in &req.modes {
+    for path in req.modes.iter().map(|m| &m.0).chain(req.attrs.iter().map(|c| &c.path)) {
         affected.extend(path.parent().map(Into::into));
     }
     if matches!(req.kind, OpKind::Trash | OpKind::RestoreTrash | OpKind::EmptyTrash) {
@@ -491,24 +509,34 @@ fn run(id: u64, req: Request, cancel: &AtomicBool, ev: &Sender<Event>) {
                 total_bytes: 0,
                 total_items: req.sources.len() as u64,
             });
-            // Record the resulting trash entries immediately, while nothing else can have
-            // trashed a file with the same original path.
-            trash::delete_all(&req.sources)
-                .map_err(|e| format!("{e:?}"))
-                .map(|()| {
-                    let items: Vec<_> = req
-                        .sources
-                        .iter()
-                        .filter_map(|s| newest_trash_entry(s))
-                        .collect();
-                    if !items.is_empty() {
-                        undo = Some(UndoRecord {
-                            action: UndoAction::Trashed(items),
-                            displaced: Vec::new(),
-                            emptied: Vec::new(),
-                        });
-                    }
-                })
+            let mut trasher = crate::trashing::Trasher::new();
+            let (mut items, mut failures) = (Vec::new(), Vec::new());
+            for (n, src) in req.sources.iter().enumerate() {
+                hold(cancel);
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                match trasher.put(src) {
+                    Ok(item) => items.extend(item),
+                    Err(e) => failures.push(format!("{}: {e}", display_name(src))),
+                }
+                let _ = ev.send(Event::Progress { id, bytes_done: 0, items_done: n as u64 + 1, current: display_name(src) });
+            }
+            // What went before a failure or a cancel is still recorded, so undo can bring it back.
+            let some = !items.is_empty();
+            if some {
+                undo = Some(UndoRecord { action: UndoAction::Trashed(items), displaced: Vec::new(), emptied: Vec::new() });
+            }
+            if cancel.load(Ordering::Relaxed) {
+                Err("cancelled".into())
+            } else if failures.is_empty() {
+                Ok(())
+            } else if some {
+                warning = Some(format!("Not trashed: {}", failures.join("; ")));
+                Ok(())
+            } else {
+                Err(failures.join("; "))
+            }
         }
         OpKind::Delete => {
             let _ = ev.send(Event::Started {
@@ -540,6 +568,8 @@ fn run(id: u64, req: Request, cancel: &AtomicBool, ev: &Sender<Event>) {
         OpKind::Compress => compress(id, &req, cancel, ev, &mut undo),
         OpKind::Link => link(id, &req, ev, &mut undo),
         OpKind::SetMode => set_modes(id, &req, ev, &mut undo),
+        OpKind::SetAttr => set_attrs(id, &req, ev, &mut undo),
+        OpKind::Convert => convert(id, &req, cancel, ev, &mut undo, &mut warning),
 
         // --- undo operations ---
         OpKind::MoveExact => {
@@ -647,11 +677,21 @@ fn run(id: u64, req: Request, cancel: &AtomicBool, ev: &Sender<Event>) {
         }
     };
 
+    settle_tags(&req, undo.as_ref());
     if !req.kind.undoable() {
         undo = None;
     }
 
     log::debug!("op {id} {:?}: {:?}, warning {:?}", req.kind, result, warning);
+    // Stopped part-way: what was done by then is still there, and can be undone. A failure takes
+    // no undo with it.
+    let result = match result {
+        Err(e) if undo.is_some() => {
+            warning = Some(format!("Not done: the rest ({e})"));
+            Ok(())
+        }
+        r => r,
+    };
     match result {
         Ok(()) => {
             let _ = ev.send(Event::Done {
@@ -668,6 +708,25 @@ fn run(id: u64, req: Request, cancel: &AtomicBool, ev: &Sender<Event>) {
                 affected,
             });
         }
+    }
+}
+
+/// Lets the tags' index follow what was done: what left where it was, and what came. A rename
+/// has told it already (`rename_no_replace`).
+fn settle_tags(req: &Request, undo: Option<&UndoRecord>) {
+    match undo.map(|u| &u.action) {
+        Some(UndoAction::Moved(pairs)) => {
+            // To another drive: copied there and deleted here.
+            for (from, to) in pairs {
+                crate::tags::moved(from, to);
+            }
+            crate::tags::settle(&pairs.iter().map(|(_, to)| to.clone()).collect::<Vec<_>>());
+        }
+        Some(UndoAction::Copied(paths) | UndoAction::Restored(paths)) => crate::tags::settle(paths),
+        _ => {}
+    }
+    if matches!(req.kind, OpKind::Trash | OpKind::Delete) {
+        crate::tags::settle(&req.sources);
     }
 }
 
@@ -695,6 +754,52 @@ fn link(id: u64, req: &Request, ev: &Sender<Event>, undo: &mut Option<UndoRecord
     r
 }
 
+/// Each picture in the format asked for, beside the original, under a name nothing has. One that
+/// cannot be read or written does not keep the others from it.
+fn convert(id: u64, req: &Request, cancel: &AtomicBool, ev: &Sender<Event>, undo: &mut Option<UndoRecord>, warning: &mut Option<String>) -> Result<(), String> {
+    let how = req.convert.as_ref().ok_or("no format given")?;
+    let _ = ev.send(Event::Started { id, kind: req.kind, total_bytes: 0, total_items: req.sources.len() as u64 });
+    let (mut created, mut failures) = (Vec::new(), Vec::new());
+    for (n, src) in req.sources.iter().enumerate() {
+        hold(cancel);
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let _ = ev.send(Event::Progress { id, bytes_done: 0, items_done: n as u64, current: display_name(src) });
+        let name = src.with_extension(&how.ext);
+        let made = match (src.parent(), name.file_name()) {
+            (Some(dir), Some(name)) => {
+                let to = dir.join(free_name(dir, name, &Default::default()));
+                crate::convert::write(src, &to, how).map(|()| to)
+            }
+            _ => Err("it has no name".into()),
+        };
+        match made {
+            Ok(to) => {
+                crate::xdg::carry(src, &to);
+                created.push(to);
+            }
+            Err(e) => failures.push(format!("{}: {e}", display_name(src))),
+        }
+    }
+    // What was made before a cancel stays, and undo can take it away.
+    let some = !created.is_empty();
+    if some {
+        *undo = Some(UndoRecord { action: UndoAction::Copied(created), displaced: Vec::new(), emptied: Vec::new() });
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    match failures.is_empty() {
+        true => Ok(()),
+        false if some => {
+            *warning = Some(format!("Not converted: {}", failures.join("; ")));
+            Ok(())
+        }
+        false => Err(failures.join("; ")),
+    }
+}
+
 /// Sets each path's permission bits, recording the ones it had so undo can give them back.
 fn set_modes(id: u64, req: &Request, ev: &Sender<Event>, undo: &mut Option<UndoRecord>) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -710,6 +815,35 @@ fn set_modes(id: u64, req: &Request, ev: &Sender<Event>, undo: &mut Option<UndoR
         *undo = Some(UndoRecord { action: UndoAction::Mode(before), displaced: Vec::new(), emptied: Vec::new() });
     }
     r
+}
+
+/// Each file its comment or tags. One that cannot be changed does not keep the others from it.
+fn set_attrs(id: u64, req: &Request, ev: &Sender<Event>, undo: &mut Option<UndoRecord>) -> Result<(), String> {
+    let _ = ev.send(Event::Started { id, kind: req.kind, total_bytes: 0, total_items: req.attrs.len() as u64 });
+    let (mut before, mut failed) = (Vec::new(), Vec::new());
+    for change in &req.attrs {
+        let old = crate::xdg::get(&change.path, change.attr);
+        if old == change.value {
+            continue;
+        }
+        match crate::xdg::set(change) {
+            Ok(()) => {
+                if change.attr == crate::xdg::Attr::Tags {
+                    crate::tags::saw(&change.path, &crate::xdg::split_tags(change.value.as_deref().unwrap_or("")));
+                }
+                before.push(crate::xdg::Change { value: old, ..change.clone() })
+            }
+            Err(e) => failed.push(format!("{}: {e}", display_name(&change.path))),
+        }
+    }
+    if !before.is_empty() {
+        *undo = Some(UndoRecord { action: UndoAction::Attrs(before), displaced: Vec::new(), emptied: Vec::new() });
+    }
+    match failed.as_slice() {
+        [] => Ok(()),
+        [one] => Err(one.clone()),
+        [first, rest @ ..] => Err(format!("{first}, and {} more", rest.len())),
+    }
 }
 
 /// The folder new files are made from (xdg-user-dirs' TEMPLATES, else ~/Templates). None when
@@ -829,8 +963,9 @@ pub fn is_trashed(path: &Path) -> bool {
 /// is also what the trash view lists, so this is the bridge from a listed Entry back to
 /// the TrashItem that can restore or purge it.
 pub fn trash_item_file(item: &trash::TrashItem) -> Option<PathBuf> {
-    let trash_root = Path::new(&item.id).parent()?.parent()?;
-    Some(trash_root.join("files").join(&item.name))
+    let info = Path::new(&item.id);
+    // Named as its record is, which is not its own name when the trash had one of that already.
+    Some(info.parent()?.parent()?.join("files").join(info.file_stem()?))
 }
 
 /// The trash entry whose payload is at `path`, if `path` is inside a trash folder.
@@ -965,16 +1100,8 @@ fn remove_orphaned_info(folders: &[PathBuf]) {
     }
 }
 
-/// Send a path to the trash and return the resulting entry, so it can be restored later.
-///
-/// `trash::delete_all` reports nothing about what it created, so the entry is recovered by
-/// listing the trash and matching on the original path, newest deletion winning.
-fn trash_and_record(path: &Path) -> Result<Option<trash::TrashItem>, String> {
-    trash::delete_all([path]).map_err(|e| format!("{e:?}"))?;
-    Ok(newest_trash_entry(path))
-}
-
-fn newest_trash_entry(original: &Path) -> Option<trash::TrashItem> {
+/// The entry the `trash` crate made for `original` just now, which it says nothing about.
+pub(crate) fn newest_trash_entry(original: &Path) -> Option<trash::TrashItem> {
     find_trash_entry(original).or_else(|| list_trash_entry(original))
 }
 
@@ -1033,7 +1160,7 @@ fn find_trash_entry(original: &Path) -> Option<trash::TrashItem> {
 }
 
 /// The mount point `path` is on: the longest one that is a prefix of it.
-fn mount_top(path: &Path) -> Option<PathBuf> {
+pub(crate) fn mount_top(path: &Path) -> Option<PathBuf> {
     let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
     mounts
         .lines()
@@ -1463,8 +1590,48 @@ fn transfer_into(id: u64, req: &Request, cancel: &AtomicBool, ev: &Sender<Event>
     }
 
     let mut progress = (0u64, 0u64); // (bytes, items)
-    for ((src_root, file_range, dir_range), target) in roots.into_iter().zip(targets) {
+    let mut drives = Drives { to: dest_dir, takes_several: None, from: Default::default() };
+    let mut roots = roots.into_iter().zip(targets).peekable();
+    while let Some(((src_root, mut file_range, dir_range), target)) = roots.next() {
         let Some(Target { path: target_root, merge }) = target else { continue };
+        let src_base = src_root.parent().unwrap_or(Path::new("/"));
+        if dir_range.is_empty() {
+            // A file by itself, and with it those after it from the same folder: they are one
+            // piece of work, so a thousand marked files go as fast as a folder with them in.
+            let mut to = std::collections::HashMap::from([(files[file_range.start].1.as_path(), target_root)]);
+            while let Some(((_, more, _), Some(target))) = roots.next_if(|((src, _, dirs), target)| dirs.is_empty() && target.is_some() && src.parent() == src_root.parent()) {
+                to.insert(files[more.start].1.as_path(), target.path);
+                file_range.end = more.end;
+            }
+            let files = &files[file_range];
+            let mut arrived = Vec::new();
+            let result = CopyRoot {
+                id,
+                cancel,
+                ev,
+                errors: &mut errors,
+                conflicts: &mut conflicts,
+                done: &mut *done,
+                record_created: req.kind == OpKind::Copy,
+                keep_dates: req.kind == OpKind::Move || KEEP_DATES.load(Ordering::Relaxed),
+                src_base,
+                progress: &mut progress,
+                threads: drives.threads(src_root, files.len()),
+            }
+            .run(files, &[], &|rel| to[rel].clone(), &mut arrived);
+            if req.kind == OpKind::Move {
+                // Also after a cancel: what arrived has moved, the rest is where it was.
+                for ((src, ..), to) in files.iter().zip(arrived) {
+                    let Some(to) = to else { continue };
+                    match std::fs::remove_file(src) {
+                        Ok(()) => done.moved.push((to, src.clone())),
+                        Err(e) => done.failed.push(format!("{} (copied, but the original could not be removed: {e})", display_name(src))),
+                    }
+                }
+            }
+            result?;
+            continue;
+        }
         if req.kind == OpKind::Copy && !merge {
             // Recorded before it is written, so undo also clears a copy that stopped half-way.
             done.created.push(target_root.clone());
@@ -1486,15 +1653,16 @@ fn transfer_into(id: u64, req: &Request, cancel: &AtomicBool, ev: &Sender<Event>
             errors: &mut errors,
             conflicts: &mut conflicts,
             done: &mut *done,
-            merge,
             // A merged copy is undone item by item: what it added, never the folder it went into.
             record_created: req.kind == OpKind::Copy && merge,
             keep_dates: req.kind == OpKind::Move || KEEP_DATES.load(Ordering::Relaxed),
-            src_base: src_root.parent().unwrap_or(Path::new("/")),
+            src_base,
             progress: &mut progress,
+            threads: drives.threads(src_root, file_range.len()),
         };
-        let result = job.run(&files[file_range.clone()], &dirs[dir_range.clone()], &dest_of);
-        let (arrived, new_dirs) = match result {
+        let mut arrived = Vec::new();
+        let result = job.run(&files[file_range.clone()], &dirs[dir_range.clone()], &dest_of, &mut arrived);
+        let new_dirs = match result {
             Ok(r) => r,
             Err(e) => {
                 if req.kind == OpKind::Move && !merge {
@@ -1526,9 +1694,8 @@ fn transfer_into(id: u64, req: &Request, cancel: &AtomicBool, ev: &Sender<Event>
                 }
             }
             done.emptied.extend(new_dirs.into_iter().rev());
-            let base = src_root.parent().unwrap_or(Path::new("/"));
             for rel in dirs[dir_range].iter().rev() {
-                let _ = std::fs::remove_dir(base.join(rel)); // fails, as it should, unless empty
+                let _ = std::fs::remove_dir(src_base.join(rel)); // fails, as it should, unless empty
             }
         }
     }
@@ -1591,7 +1758,7 @@ impl Renames<'_> {
                 match resolve_conflict(self.id, rel.as_os_str(), false, true, self.conflicts, self.ev)? {
                     Do::Skip | Do::Merge => continue,
                     Do::Overwrite => {
-                        if let Some(item) = trash_and_record(&to)? {
+                        if let Some(item) = crate::trashing::Trasher::new().put(&to)? {
                             self.done.displaced.push(item);
                         }
                     }
@@ -1614,8 +1781,6 @@ struct CopyRoot<'a> {
     errors: &'a mut ErrorPolicy,
     conflicts: &'a mut ConflictPolicy,
     done: &'a mut Transferred,
-    /// Into a folder that is there: what is already in it is asked about, never overwritten.
-    merge: bool,
     /// Put what this adds in `done.created` (the topmost new folder or the file), for undo.
     record_created: bool,
     /// The copies get the originals' modification times (always for a move).
@@ -1623,12 +1788,102 @@ struct CopyRoot<'a> {
     /// The folder the source root is in: where `dirs` are, relative to.
     src_base: &'a Path,
     progress: &'a mut (u64, u64),
+    /// How many small files at a time (`Drives`).
+    threads: usize,
+}
+
+/// Files up to this size are copied several at a time; a larger one fills the drive by itself,
+/// and shows its own progress.
+const SMALL: u64 = 1 << 20;
+/// Looked through at a time for small files: a question about one waits for no more than these.
+const AHEAD: usize = 256;
+
+/// How many small files are copied at a time: with solid-state drives or memory at both ends most
+/// of the wait is for one file's turn after another, while a disk that turns, a stick or the
+/// network is only made to jump back and forth.
+struct Drives<'a> {
+    to: &'a Path,
+    /// Whether the drive written to takes several, once asked.
+    takes_several: Option<bool>,
+    /// The same of the drives read from, by device.
+    from: std::collections::HashMap<u64, bool>,
+}
+
+impl Drives<'_> {
+    fn threads(&mut self, src: &Path, files: usize) -> usize {
+        use std::os::unix::fs::MetadataExt;
+        if files < 2 || !*self.takes_several.get_or_insert_with(|| crate::drives::takes_several(self.to)) {
+            return 1;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(src) else { return 1 };
+        match self.from.entry(meta.dev()).or_insert_with(|| crate::drives::takes_several(src)) {
+            true => std::thread::available_parallelism().map_or(1, |n| n.get()).min(8),
+            false => 1,
+        }
+    }
 }
 
 impl CopyRoot<'_> {
-    /// Per file, where it arrived (None: it did not); and the folders it made, outermost first.
-    #[allow(clippy::type_complexity)]
-    fn run(&mut self, files: &[(PathBuf, PathBuf, u64)], dirs: &[PathBuf], dest_of: &dyn Fn(&Path) -> PathBuf) -> Result<(Vec<Option<PathBuf>>, Vec<PathBuf>), String> {
+    /// Copies the small ones of the files from `from` on, several at a time, and returns how far
+    /// it looked. Only what needs no answer: a file whose name is taken, or that fails, is left
+    /// for the loop in `run`, which asks about it.
+    fn small_ones(&mut self, files: &[(PathBuf, PathBuf, u64)], from: usize, skip: &dyn Fn(&Path) -> bool, dest_of: &dyn Fn(&Path) -> PathBuf, new_dirs: &[PathBuf], arrived: &mut [Option<PathBuf>]) -> usize {
+        let end = files.len().min(from + AHEAD);
+        if self.threads < 2 {
+            return files.len();
+        }
+        // On a drive that does not tell "A" from "a" two of them can want one name: the first
+        // has it, and the other finds it taken when its turn comes.
+        let mut wanted = std::collections::HashSet::new();
+        let small: Vec<(usize, PathBuf)> = (from..end)
+            .filter(|&i| files[i].2 <= SMALL && !skip(&files[i].1))
+            .map(|i| (i, dest_of(&files[i].1)))
+            .filter(|(_, to)| wanted.insert(to.to_string_lossy().to_lowercase()) && to.symlink_metadata().is_err())
+            .collect();
+        if small.len() < 2 {
+            return end;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let pause = PAUSE.with(|p| p.borrow().clone());
+        let (tx, rx) = channel();
+        std::thread::scope(|s| {
+            for _ in 0..self.threads.min(small.len()) {
+                let (tx, pause, small, next, cancel, keep_dates) = (tx.clone(), pause.clone(), &small, &next, self.cancel, self.keep_dates);
+                s.spawn(move || {
+                    PAUSE.with(|p| *p.borrow_mut() = pause);
+                    while let Some((i, to)) = small.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        hold(cancel);
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let src = &files[*i].0;
+                        if copy_file(src, to, cancel, &mut |_| {}).is_ok() {
+                            if keep_dates {
+                                keep_times(src, to);
+                            }
+                            let _ = tx.send((*i, to));
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for (i, to) in rx {
+                let (_, rel, size) = &files[i];
+                self.progress.0 += size;
+                self.progress.1 += 1;
+                let _ = self.ev.send(Event::Progress { id: self.id, bytes_done: self.progress.0, items_done: self.progress.1, current: rel.to_string_lossy().into_owned() });
+                arrived[i] = Some(to.clone());
+            }
+        });
+        if self.record_created {
+            self.done.created.extend(arrived[from..end].iter().flatten().filter(|to| !new_dirs.iter().any(|d| to.starts_with(d))).cloned());
+        }
+        end
+    }
+
+    /// The folders it made, outermost first. `arrived` gets where each file went (None: it did
+    /// not), also when this stops half-way.
+    fn run(&mut self, files: &[(PathBuf, PathBuf, u64)], dirs: &[PathBuf], dest_of: &dyn Fn(&Path) -> PathBuf, arrived: &mut Vec<Option<PathBuf>>) -> Result<Vec<PathBuf>, String> {
         let mut failed_dirs: Vec<&Path> = Vec::new();
         let mut new_dirs: Vec<PathBuf> = Vec::new();
         for rel in dirs {
@@ -1645,6 +1900,7 @@ impl CopyRoot<'_> {
                         if self.record_created && !new_dirs.iter().any(|d| to.starts_with(d)) {
                             self.done.created.push(to.clone());
                         }
+                        crate::xdg::carry(&self.src_base.join(rel), &to);
                         new_dirs.push(to.clone());
                         break;
                     }
@@ -1659,8 +1915,15 @@ impl CopyRoot<'_> {
                 }
             }
         }
-        let mut arrived = vec![None; files.len()];
+        arrived.resize(files.len(), None);
+        let mut looked_to = 0;
         for (i, (src, rel, size)) in files.iter().enumerate() {
+            if i == looked_to {
+                looked_to = self.small_ones(files, i, &|rel| failed_dirs.iter().any(|f| rel.starts_with(f)), dest_of, &new_dirs, arrived);
+            }
+            if arrived[i].is_some() {
+                continue;
+            }
             if self.cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
@@ -1668,8 +1931,9 @@ impl CopyRoot<'_> {
                 continue;
             }
             let mut target = dest_of(rel);
-            // Only in a merge can something be there already (otherwise the folder is new).
-            if self.merge && target.symlink_metadata().is_ok() {
+            // In a merge, something the user had. In a new folder only another file of this same
+            // copy, on a drive that does not tell "A" from "a"; that one is not replaced either.
+            if target.symlink_metadata().is_ok() {
                 match resolve_conflict(self.id, rel.as_os_str(), false, true, self.conflicts, self.ev)? {
                     Do::Skip | Do::Merge => {
                         self.progress.0 += size;
@@ -1677,7 +1941,7 @@ impl CopyRoot<'_> {
                         continue;
                     }
                     Do::Overwrite => {
-                        if let Some(item) = trash_and_record(&target)? {
+                        if let Some(item) = crate::trashing::Trasher::new().put(&target)? {
                             self.done.displaced.push(item);
                         }
                     }
@@ -1705,18 +1969,13 @@ impl CopyRoot<'_> {
                         break;
                     }
                     Err(e) if self.cancel.load(Ordering::Relaxed) => return Err(e),
-                    Err(e) => {
-                        // What a failed copy left behind is part of a file, never something the
-                        // user had: the target did not exist (conflicts are settled above).
-                        let _ = std::fs::remove_file(&target);
-                        match ask_error(self.id, rel, &e, self.errors, self.ev)? {
-                            OnError::Retry => continue,
-                            OnError::Skip => {
-                                self.done.failed.push(rel.to_string_lossy().into_owned());
-                                break;
-                            }
+                    Err(e) => match ask_error(self.id, rel, &e, self.errors, self.ev)? {
+                        OnError::Retry => continue,
+                        OnError::Skip => {
+                            self.done.failed.push(rel.to_string_lossy().into_owned());
+                            break;
                         }
-                    }
+                    },
                 }
             }
             self.progress.0 += size;
@@ -1732,7 +1991,7 @@ impl CopyRoot<'_> {
                 }
             }
         }
-        Ok((arrived, new_dirs))
+        Ok(new_dirs)
     }
 }
 
@@ -1777,7 +2036,7 @@ fn decide(
             match resolve_conflict(id, &name, folders, false, conflicts, ev)? {
                 Do::Skip => return Ok(None),
                 Do::Overwrite => {
-                    if let Some(item) = trash_and_record(&target)? {
+                    if let Some(item) = crate::trashing::Trasher::new().put(&target)? {
                         displaced.push(item);
                     }
                 }
@@ -2000,6 +2259,7 @@ fn move_path(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), String> 
     let copied = (|| -> Result<(), String> {
         for rel in &dirs {
             std::fs::create_dir_all(dest_of(rel)).map_err(|e| e.to_string())?;
+            crate::xdg::carry(&base.join(rel), &dest_of(rel));
         }
         for (src, rel, _) in &files {
             copy_file(src, &dest_of(rel), cancel, &mut |_| {})?;
@@ -2017,7 +2277,7 @@ fn move_path(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), String> 
     remove_any(from)
 }
 
-fn remove_any(path: &Path) -> Result<(), String> {
+pub fn remove_any(path: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if meta.is_dir() {
         std::fs::remove_dir_all(path).map_err(|e| e.to_string())
@@ -2071,16 +2331,15 @@ fn copy_times(meta: &std::fs::Metadata, dst: &Path) {
     }
 }
 
-/// Chunked copy: byte-accurate progress and prompt cancellation. Symlinks are recreated as
-/// links rather than followed, copying a symlink to a 2 TB target should not copy 2 TB.
+/// Copies one file to a name nothing has: whatever is there already is never written over. When
+/// it fails or is cancelled, no part of a file is left behind. Symlinks are recreated as links
+/// rather than followed, copying a symlink to a 2 TB target should not copy 2 TB.
 fn copy_file(
     src: &Path,
     dst: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<(), String> {
-    use std::io::{Read, Write};
-
     let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {
         let link = std::fs::read_link(src).map_err(|e| e.to_string())?;
@@ -2093,49 +2352,43 @@ fn copy_file(
         return Err(format!("{name} is {what}, not a file with contents, so it cannot be copied"));
     }
 
-    // Never a file onto itself: opening it to be written empties it before a byte is read.
-    {
-        use std::os::unix::fs::MetadataExt;
-        if std::fs::metadata(dst).is_ok_and(|d| d.dev() == meta.dev() && d.ino() == meta.ino()) {
-            return Err(format!("{} would be copied onto itself", src.display()));
-        }
+    let r = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let w = std::fs::File::create_new(dst).map_err(|e| e.to_string())?;
+    if let Err(e) = copy_contents(r, w, meta.len(), cancel, progress) {
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
     }
-    let mut r = std::fs::File::open(src).map_err(|e| e.to_string())?;
-    let mut w = std::fs::File::create(dst).map_err(|e| e.to_string())?;
-    let mut done = 0u64;
-    match copy_in_kernel(&r, &w, meta.len(), cancel, progress) {
-        InKernel::Done => {
-            let _ = std::fs::set_permissions(dst, meta.permissions());
-            return Ok(());
-        }
-        InKernel::Cancelled => {
-            drop(w);
-            let _ = std::fs::remove_file(dst);
-            return Err("cancelled".into());
-        }
+    crate::xdg::carry(src, dst);
+    // Permissions carry over; the times are the caller's to decide (see KEEP_DATES).
+    let _ = std::fs::set_permissions(dst, meta.permissions());
+    Ok(())
+}
+
+/// By the kernel where it can, otherwise in chunks: byte-accurate progress and prompt cancellation.
+fn copy_contents(mut r: std::fs::File, mut w: std::fs::File, len: u64, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<(), String> {
+    use std::io::{Read, Write};
+    match copy_in_kernel(&r, &w, len, cancel, progress) {
+        InKernel::Done => return Ok(()),
+        InKernel::Cancelled => return Err("cancelled".into()),
         InKernel::Failed(e) => return Err(e),
         // Nothing written yet; the ordinary copy below takes it from the start.
         InKernel::Unsupported => {}
     }
     let mut buf = vec![0u8; CHUNK];
+    let mut done = 0u64;
     loop {
         hold(cancel);
         if cancel.load(Ordering::Relaxed) {
-            drop(w);
-            let _ = std::fs::remove_file(dst); // no half files on cancel
             return Err("cancelled".into());
         }
         let n = r.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
-            break;
+            return Ok(());
         }
         w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         done += n as u64;
         progress(done);
     }
-    // Permissions carry over; the times are the caller's to decide (see KEEP_DATES).
-    let _ = std::fs::set_permissions(dst, meta.permissions());
-    Ok(())
 }
 
 /// What a directory entry is when it holds no data: a socket or pipe a running program talks
@@ -2352,7 +2605,7 @@ mod tests {
 
     /// Runs an operation, answering every failed item with `on_error`; hands back the undo
     /// record, the warning, and how many items were asked about.
-    fn run_answering(req: Request, on_error: ErrorAnswer) -> (Option<UndoRecord>, Option<String>, usize) {
+    pub(super) fn run_answering(req: Request, on_error: ErrorAnswer) -> (Option<UndoRecord>, Option<String>, usize) {
         let (tx, rx) = channel();
         let handle = std::thread::spawn(move || run(1, req, &AtomicBool::new(false), &tx));
         let mut asked = 0;
@@ -2805,6 +3058,211 @@ mod tests {
         );
     }
 
+    /// A thousand small files copied, marked one by one and as a folder: from the home folder to
+    /// itself and to each folder in `VANTAEXPLORER_MEASURE` (parted by `:`, each on another
+    /// drive). "cold": the files' contents are let go from memory first.
+    #[test]
+    #[ignore = "measures, writing a few MB on every drive given"]
+    fn measure_copying_small_files() {
+        use std::os::fd::AsRawFd;
+        let name = format!("vx-copy-measure-{}", std::process::id());
+        let from = crate::panes::home_dir().join(".cache").join(&name);
+        std::fs::create_dir_all(from.join("from")).unwrap();
+        let files: Vec<PathBuf> = (0..1000usize).map(|i| from.join(format!("from/{i}.txt"))).collect();
+        for (i, f) in files.iter().enumerate() {
+            let w = std::fs::File::create(f).unwrap();
+            std::io::Write::write_all(&mut &w, &vec![i as u8; 500 + i * 37 % 30_000]).unwrap();
+            w.sync_all().unwrap();
+        }
+        let given = std::env::var("VANTAEXPLORER_MEASURE").unwrap_or_default();
+        for drive in std::iter::once(from.clone()).chain(given.split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join(&name))) {
+            let mut times = Vec::new();
+            for (what, sources) in [("files", files.clone()), ("folder", vec![from.join("from")])] {
+                for cold in [false, true] {
+                    let run = |n: usize| {
+                        let to = drive.join(format!("to-{n}"));
+                        std::fs::create_dir_all(&to).unwrap();
+                        for f in files.iter().filter(|_| cold) {
+                            unsafe { libc::posix_fadvise(std::fs::File::open(f).unwrap().as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+                        }
+                        let t = std::time::Instant::now();
+                        run_and_drain(Request::new(OpKind::Copy, sources.clone(), Some(to.clone())));
+                        let took = t.elapsed();
+                        std::fs::remove_dir_all(&to).unwrap();
+                        took
+                    };
+                    let mut all: Vec<_> = (0..9).map(run).collect();
+                    all.sort();
+                    times.push(format!("{what} {} {:.1} ms", if cold { "cold" } else { "warm" }, all[4].as_secs_f64() * 1000.0));
+                }
+            }
+            println!("{}: {}", drive.display(), times.join(", "));
+            // The home folder's own is still copied from, for the drives that follow.
+            if drive != from {
+                std::fs::remove_dir(&drive).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&from).unwrap();
+    }
+
+    /// Hundreds of small files, marked by themselves and in a folder, onto another filesystem:
+    /// every one arrives whole with its time, a name that is taken is asked about, and undo
+    /// knows of all of them.
+    #[test]
+    fn many_small_files_all_arrive() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let (src, _) = setup(&format!("many-{kind:?}"));
+            let dst = PathBuf::from(format!("/dev/shm/vantaexplorer-many-{kind:?}"));
+            let _ = std::fs::remove_dir_all(&dst);
+            std::fs::create_dir_all(dst.join("sub")).unwrap();
+            let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+            let write = |p: PathBuf, i: usize| {
+                std::fs::write(&p, format!("{i}").repeat(i)).unwrap();
+                std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+                p
+            };
+            let mut sources: Vec<PathBuf> = (0..600).map(|i| write(src.join(format!("{i}.txt")), i)).collect();
+            (0..600).for_each(|i| drop(write(src.join(format!("sub/{i}.txt")), i)));
+            sources.push(src.join("sub"));
+            // There before: asked about, and not touched by the threads.
+            std::fs::write(dst.join("sub/300.txt"), b"there before").unwrap();
+            let (tx, rx) = channel();
+            let handle = std::thread::spawn({
+                let (sources, dst) = (sources.clone(), dst.clone());
+                move || run(1, Request::new(kind, sources, Some(dst)), &AtomicBool::new(false), &tx)
+            });
+            let (mut asked, mut bytes) = (Vec::new(), 0);
+            let undo = loop {
+                match rx.recv().unwrap() {
+                    Event::Done { undo, warning, .. } => {
+                        assert_eq!(warning, None);
+                        break undo.unwrap();
+                    }
+                    Event::Conflict { reply, folders, .. } => {
+                        asked.push(folders);
+                        reply.send(if folders { ConflictAnswer::Merge } else { ConflictAnswer::Skip }).unwrap();
+                    }
+                    Event::Progress { bytes_done, .. } => {
+                        assert!(bytes_done >= bytes, "the progress never goes back");
+                        bytes = bytes_done;
+                    }
+                    Event::Error { error, .. } | Event::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            };
+            handle.join().unwrap();
+            assert_eq!(asked, [true, false], "about the folder and the one file");
+            for i in 0..600 {
+                for at in [dst.join(format!("{i}.txt")), dst.join(format!("sub/{i}.txt"))] {
+                    if at == dst.join("sub/300.txt") {
+                        assert_eq!(std::fs::read(&at).unwrap(), b"there before");
+                        continue;
+                    }
+                    assert_eq!(std::fs::read(&at).unwrap(), format!("{i}").repeat(i).into_bytes(), "{}", at.display());
+                    assert_eq!(std::fs::metadata(&at).unwrap().modified().unwrap(), old);
+                    assert_eq!(src.join(at.strip_prefix(&dst).unwrap()).exists(), kind == OpKind::Copy);
+                }
+            }
+            assert!(src.join("sub/300.txt").exists(), "left out, so still where it was");
+            // The folder also has the file every test folder has.
+            match undo.action {
+                UndoAction::Copied(made) => assert_eq!((made.len(), &made[..2]), (1200, &[dst.join("0.txt"), dst.join("1.txt")][..])),
+                UndoAction::Moved(pairs) => assert_eq!(pairs.len(), 1200),
+                _ => panic!("another undo"),
+            }
+            let _ = std::fs::remove_dir_all(&dst);
+        }
+    }
+
+    /// Stopped in the middle, a move has every file in one place, whole, and undo knows of
+    /// those that went.
+    #[test]
+    fn a_stopped_move_of_many_loses_none() {
+        let (src, _) = setup("stopped");
+        let dst = PathBuf::from("/dev/shm/vantaexplorer-stopped");
+        let _ = std::fs::remove_dir_all(&dst);
+        std::fs::create_dir_all(&dst).unwrap();
+        let sources: Vec<PathBuf> = (0..2000).map(|i| src.join(format!("{i}.txt"))).collect();
+        sources.iter().for_each(|p| std::fs::write(p, b"whole").unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let handle = std::thread::spawn({
+            let (sources, dst, cancel) = (sources.clone(), dst.clone(), cancel.clone());
+            move || run(1, Request::new(OpKind::Move, sources, Some(dst)), &cancel, &tx)
+        });
+        let undo = loop {
+            match rx.recv().unwrap() {
+                Event::Progress { items_done: 20.., .. } => cancel.store(true, Ordering::Relaxed),
+                Event::Done { undo, .. } => break undo,
+                Event::Failed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        };
+        handle.join().unwrap();
+        let mut went = 0;
+        for p in &sources {
+            let to = dst.join(p.file_name().unwrap());
+            assert_ne!(p.exists(), to.exists(), "in one place: {}", p.display());
+            assert_eq!(std::fs::read(if to.exists() { &to } else { p }).unwrap(), b"whole");
+            went += usize::from(to.exists());
+        }
+        assert!((20..2000).contains(&went), "{went} went");
+        assert!(matches!(undo.map(|u| u.action), Some(UndoAction::Moved(pairs)) if pairs.len() == went));
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn a_copy_never_writes_over_a_file() {
+        let (src, dst) = setup("over");
+        std::fs::write(dst.join("a.txt"), b"mine").unwrap();
+        assert!(copy_file(&src.join("a.txt"), &dst.join("a.txt"), &AtomicBool::new(false), &mut |_| {}).is_err());
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"mine");
+    }
+
+    /// Two names that are one on the drive they go to: asked about, where the second used to
+    /// take the place of the first, and a move then removed both originals.
+    #[test]
+    #[ignore = "needs VANTAEXPLORER_MEASURE, a folder on a drive that does not tell A from a (exFAT)"]
+    fn names_that_differ_only_in_case_are_both_kept() {
+        let Ok(drive) = std::env::var("VANTAEXPLORER_MEASURE") else { return };
+        let dst = Path::new(&drive).join(format!("vx-case-{}", std::process::id()));
+        std::fs::create_dir(&dst).unwrap();
+        let (src, _) = setup("case");
+        let _ = std::fs::remove_dir_all(src.join("sub"));
+        std::fs::write(src.join("A.txt"), b"HELLO").unwrap();
+        for (n, sources) in [vec![src.join("a.txt"), src.join("A.txt")], vec![src.clone()]].into_iter().enumerate() {
+            let to = dst.join(n.to_string());
+            std::fs::create_dir(&to).unwrap();
+            let (tx, rx) = channel();
+            let handle = std::thread::spawn({
+                let to = to.clone();
+                move || run(1, Request::new(OpKind::Move, sources, Some(to)), &AtomicBool::new(false), &tx)
+            });
+            let mut asked = 0;
+            loop {
+                match rx.recv().unwrap() {
+                    Event::Done { .. } => break,
+                    Event::Conflict { reply, .. } => {
+                        asked += 1;
+                        reply.send(ConflictAnswer::Rename).unwrap();
+                    }
+                    Event::Error { error, .. } | Event::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+            handle.join().unwrap();
+            let at = if n == 0 { to.clone() } else { to.join(src.file_name().unwrap()) };
+            let mut read: Vec<Vec<u8>> = std::fs::read_dir(&at).unwrap().flatten().map(|e| std::fs::read(e.path()).unwrap()).collect();
+            read.sort();
+            assert_eq!((asked, read), (1, vec![b"HELLO".to_vec(), b"hello".to_vec()]));
+            // Back for the second round, as a folder.
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("a.txt"), b"hello").unwrap();
+            std::fs::write(src.join("A.txt"), b"HELLO").unwrap();
+        }
+        std::fs::remove_dir_all(&dst).unwrap();
+    }
+
     /// Uses the REAL trash, from a folder under $HOME, because the trash has to be on the same
     /// filesystem as the files: a temp dir on tmpfs would land somewhere else or fail outright.
     /// It cleans up after itself, but it does put items in the trash of whoever runs it, so it is
@@ -3102,10 +3560,78 @@ mod new_file_tests {
             Some(UndoAction::Copied(made)) => assert_eq!(made, vec![d.join("a (1).txt"), d.join("sub (1)")]),
             other => panic!("expected the links in the undo record, got {other:?}"),
         }
+        // Stopped at the second: the first is there, and can be undone.
+        let req = Request::new(OpKind::Link, vec![d.join("a.txt"), "/".into()], Some(d.clone()));
+        let (undo, warning, _) = super::tests::run_answering(req, ErrorAnswer::Cancel);
+        assert!(warning.is_some_and(|w| w.starts_with("Not done: the rest (")));
+        assert!(matches!(undo.map(|u| u.action), Some(UndoAction::Copied(made)) if made == [d.join("a (2).txt")]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A picture converted goes beside its original, or beside what has that name already; one
+    /// that is no picture does not keep the others from theirs, and undo knows what was made.
+    #[test]
+    fn pictures_are_converted_beside_the_originals() {
+        let d = fresh("convert");
+        let img = vanta_hdr::HdrImage {
+            w: 8,
+            h: 4,
+            rgba16f: vec![half::f16::ONE; 8 * 4 * 4],
+            hdr: false,
+            kind: vanta_hdr::HdrKind::Sdr,
+            primaries: vanta_hdr::Primaries::Bt709,
+            pages: 1,
+        };
+        vanta_hdr::encode_image(&d.join("a.png"), &img, Default::default(), 0, 100).unwrap();
+        std::fs::write(d.join("broken.png"), b"no picture").unwrap();
+        std::fs::write(d.join("a.webp"), b"mine").unwrap();
+        let how = crate::convert::Choice { ext: "webp".into(), ..Default::default() };
+        let req = |names: &[&str]| Request { kind: OpKind::Convert, sources: names.iter().map(|n| d.join(n)).collect(), convert: Some(how.clone()), ..Default::default() };
+        let (tx, _rx) = channel();
+        let (mut undo, mut warning) = (None, None);
+        convert(1, &req(&["broken.png", "a.png"]), &AtomicBool::new(false), &tx, &mut undo, &mut warning).unwrap();
+        assert!(warning.unwrap().starts_with("Not converted: broken.png: "));
+        assert_eq!(std::fs::read(d.join("a.webp")).unwrap(), b"mine");
+        match undo.map(|u| u.action) {
+            Some(UndoAction::Copied(made)) => assert_eq!(made, [d.join("a (1).webp")]),
+            other => panic!("expected the new picture in the undo record, got {other:?}"),
+        }
+        assert!(d.join("a (1).webp").is_file() && !d.join("broken.webp").exists());
+        // Nothing made is an error, with nothing to undo.
+        let mut undo = None;
+        assert!(convert(1, &req(&["broken.png"]), &AtomicBool::new(false), &tx, &mut undo, &mut None).is_err() && undo.is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A change of permissions records the bits it replaced, and giving those back is the undo.
+    #[test]
+    fn a_comment_is_set_and_put_back() {
+        use crate::xdg::{get, set, Attr, Change};
+        let d = std::env::temp_dir().join(format!("vx-attr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let change = |n: &str, v: &str| Change { path: d.join(n), attr: Attr::Comment, value: Some(v.into()) };
+        for n in ["a", "b"] {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        if set(&change("a", "first")).is_err() {
+            return;
+        }
+        let (tx, _rx) = channel();
+        let mut undo = None;
+        // One that is not there does not keep the others from theirs, and says so.
+        let req = Request { kind: OpKind::SetAttr, attrs: vec![change("gone", "x"), change("a", "second"), change("b", "new")], ..Default::default() };
+        assert!(set_attrs(1, &req, &tx, &mut undo).unwrap_err().starts_with("gone: "));
+        assert_eq!(get(&d.join("a"), Attr::Comment).as_deref(), Some("second"));
+        let Some(UndoAction::Attrs(before)) = undo.take().map(|u| u.action) else { panic!("no undo") };
+        assert_eq!(before.len(), 2);
+        let back = Request { kind: OpKind::SetAttr, attrs: before, ..Default::default() };
+        set_attrs(2, &back, &tx, &mut undo).unwrap();
+        assert_eq!(get(&d.join("a"), Attr::Comment).as_deref(), Some("first"));
+        assert_eq!(get(&d.join("b"), Attr::Comment), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_mode_change_records_the_old_mode() {
         use std::os::unix::fs::PermissionsExt;

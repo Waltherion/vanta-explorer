@@ -16,8 +16,8 @@ video = ["dep:ffmpeg-next"]   # first frame of video files
 icc = ["dep:lcms2"]           # transfer/primaries from embedded ICC profiles
 raw = []                      # system libraw via bindgen (build.rs): camera RAW files
 # System libwebp for WebP at a quality, as JPEG is saved. Without it WebP is still written, lossless,
-# by the image crate. Not a default: only the viewer saves WebP through this crate, and the others
-# would otherwise link a library they never call.
+# by the image crate. Not a default: only the viewer and the explorer save WebP through this crate,
+# and the others would otherwise link a library they never call.
 webp = []
 
 [dependencies]

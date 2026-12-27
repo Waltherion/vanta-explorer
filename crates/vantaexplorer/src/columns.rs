@@ -31,11 +31,13 @@ pub enum Column {
     Pages,
     Git,
     Usage,
+    /// The comment the file carries (`xdg`).
+    Comment,
     /// In the trash: the folder an item was trashed from.
     DeletedFrom,
     /// In the trash: when it was trashed.
     DeletedOn,
-    /// In Recent Files: the folder a file is in.
+    /// In Recent Files and under a tag: the folder a file is in.
     Location,
     /// In Recent Files: when it was last opened, or came into Downloads.
     Used,
@@ -43,7 +45,7 @@ pub enum Column {
 
 impl Column {
     /// The ones that can be ticked, in the order the titles' menu lists them.
-    pub const OPTIONAL: [Column; 15] = [
+    pub const OPTIONAL: [Column; 16] = [
         Column::Type,
         Column::Extension,
         Column::Created,
@@ -59,6 +61,7 @@ impl Column {
         Column::Pages,
         Column::Git,
         Column::Usage,
+        Column::Comment,
     ];
 
     /// The column a setting names (`"type"`, `"permissions"` ...). The trash's own are not
@@ -80,6 +83,7 @@ impl Column {
             "pages" => Column::Pages,
             "git" => Column::Git,
             "usage" => Column::Usage,
+            "comment" => Column::Comment,
             _ => return None,
         })
     }
@@ -104,6 +108,7 @@ impl Column {
             Column::Pages => "pages",
             Column::Git => "git",
             Column::Usage => "usage",
+            Column::Comment => "comment",
             Column::DeletedFrom => "deletedFrom",
             Column::DeletedOn => "deletedOn",
             Column::Location => "location",
@@ -143,6 +148,7 @@ impl Column {
             Column::Pages => "Pages",
             Column::Git => "Git",
             Column::Usage => "Usage",
+            Column::Comment => "Comment",
             Column::DeletedFrom => "Deleted from",
             Column::DeletedOn => "Deleted",
             Column::Location => "Folder",
@@ -175,6 +181,7 @@ impl Column {
             Column::Pages => "10000".into(),
             Column::Git => "untracked".into(),
             Column::DeletedFrom | Column::Location => "~/Documents/Projects".into(),
+            Column::Comment => "A note about the file, as long".into(),
             Column::Usage => return None,
         })
     }
@@ -187,10 +194,10 @@ impl Column {
         }
     }
 
-    /// Whether a click on its title sorts by it: all but Color. The ones read in the background
+    /// Whether a click on its title sorts by it: all but Color and Comment. The ones read in the background
     /// (`probed`) sort as their values come in.
     pub fn sortable(self) -> bool {
-        self != Column::Color
+        !matches!(self, Column::Color | Column::Comment)
     }
 
     /// Read in the background (`probe`), and sorted by what has been read (`probe_order`).
@@ -221,7 +228,7 @@ impl Column {
             Column::DeletedOn => a.meta.trashed.as_ref().map(|t| t.1).cmp(&b.meta.trashed.as_ref().map(|t| t.1)),
             Column::Location => a.path.parent().cmp(&b.path.parent()),
             Column::Used => a.meta.used.cmp(&b.meta.used),
-            Column::Items | Column::Dimensions | Column::Duration | Column::Color | Column::Pages | Column::Git => Ordering::Equal,
+            Column::Items | Column::Dimensions | Column::Duration | Column::Color | Column::Pages | Column::Git | Column::Comment => Ordering::Equal,
         }
     }
 
@@ -248,7 +255,7 @@ impl Column {
             Column::DeletedOn => e.meta.trashed.as_ref().map(|t| date(Some(t.1))).unwrap_or_default(),
             Column::Location => e.path.parent().map(home_short).unwrap_or_default(),
             Column::Used => date(e.meta.used),
-            Column::Items | Column::Dimensions | Column::Duration | Column::Color | Column::Pages | Column::Git | Column::Usage => return None,
+            Column::Items | Column::Dimensions | Column::Duration | Column::Color | Column::Pages | Column::Git | Column::Usage | Column::Comment => return None,
         })
     }
 }
@@ -291,6 +298,10 @@ pub fn cell_text(c: Column, e: &Entry, date_format: &str, folder: &Path, git_sta
                 .or_else(|| e.path.file_name().and_then(|n| states.get(n.to_str()?)))
                 .map(|s| s.to_string())
                 .unwrap_or_default(),
+            _ => String::new(),
+        },
+        Column::Comment => match get(&e.path, Kind::Attrs, e.meta.changed) {
+            Some(Value::Attrs(a)) => crate::xdg::one_line(&a.comment),
             _ => String::new(),
         },
         _ => String::new(),
@@ -483,14 +494,16 @@ pub fn frame_rate(fps: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// The Size column for a folder whose contents are added up: "…" until they are, "—" for one
+/// The Size column for a folder whose contents are added up: "…" until they are, or what they
+/// came to last time with a "~" before it, "—" for one
 /// that is not added up (another drive is mounted on it).
 pub fn folder_size_text(e: &Entry) -> String {
     use crate::probe::{known, stamp, Kind, Value};
     match known(&e.path, Kind::Tree, stamp(e.modified)) {
         Some(Value::Bytes(b)) => crate::model::human_size(b),
         Some(_) => "—".into(),
-        None => "…".into(),
+        // Last time's, until it has been added up again.
+        None => crate::dir_size::remembered(&e.path).map_or_else(|| "…".into(), |t| format!("~{}", crate::model::human_size(t.bytes))),
     }
 }
 
@@ -549,7 +562,12 @@ fn fill_sizes_in(listing: &mut crate::model::Listing, ask: bool) -> bool {
     for e in listing.entries.iter_mut().filter(|e| e.is_dir) {
         let st = stamp(e.modified);
         let v = if ask { get(&e.path, Kind::Tree, st) } else { known(&e.path, Kind::Tree, st) };
-        if let Some(Value::Bytes(b)) = v {
+        let bytes = match v {
+            Some(Value::Bytes(b)) => Some(b),
+            Some(_) => None,
+            None => crate::dir_size::remembered(&e.path).map(|t| t.bytes),
+        };
+        if let Some(b) = bytes {
             if e.size != b {
                 e.size = b;
                 changed = true;
@@ -570,6 +588,9 @@ pub fn for_folder(set: &[Column], folder: &Path, arranged: &[Column]) -> Vec<Col
     }
     if crate::recent::is_recent(folder) {
         base = vec![Column::Used, Column::Location, Column::Size, Column::Modified];
+    }
+    if crate::tags::of_place(folder).is_some() {
+        base = vec![Column::Location, Column::Size, Column::Modified];
     }
     base.extend(set.iter().copied().filter(|c| !matches!(c, Column::Size | Column::Modified)));
     arrange(&base, arranged)

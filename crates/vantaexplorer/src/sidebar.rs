@@ -1,5 +1,6 @@
 //! The sidebar: mounted disks, remote/cloud, XDG special folders (with Recent Files and the
-//! trash among them), and the user's own Places sections.
+//! trash among them), the tags files carry (`tags`), searches that were saved, and the user's
+//! own Places sections. Tags and Saved Searches are there once there are any.
 //!
 //! Config lives in ~/.config/vanta/explorer-sidebar.jsonc, a real file that no theme links to.
 //! Section content is user data and must survive theme switches; only colors come from the
@@ -26,7 +27,8 @@ pub const DEFAULT_SIDEBAR: &str = r##"// Vanta Explorer, sidebar contents.
 // A real file, NOT a theme symlink: this is your data and survives theme switches.
 //
 // Built-in sections are referenced by "id" and can be reordered, collapsed or hidden, but
-// not deleted. Add your own by giving a section a "name" and a list of "paths".
+// not deleted. Add your own by giving a section a "name" and a list of "paths". Tags ("tags")
+// and Saved Searches ("searches") are added by the app when there are any.
 // "New section", and right-clicking a heading, an entry or a folder, edit this file for you.
 {
   "sections": [
@@ -43,7 +45,7 @@ pub const DEFAULT_SIDEBAR: &str = r##"// Vanta Explorer, sidebar contents.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Section {
-    /// Built-in identifier: "mounted" | "remote" | "special". None for custom. ("recent", a
+    /// Built-in identifier: "mounted" | "remote" | "special" | "tags" | "searches". None for custom. ("recent", a
     /// section of its own once, is moved among the special folders: `migrate_recent`.)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -61,6 +63,52 @@ pub struct Section {
     /// one back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<String>,
+    /// Saved Searches: each one kept.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub searches: Vec<SavedSearch>,
+}
+
+/// A search of a folder and its subfolders, kept to be run again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SavedSearch {
+    /// As the sidebar shows it; empty: what is searched for.
+    pub name: String,
+    pub folder: String,
+    /// As it was typed, filters such as `size:>1gb` included.
+    pub query: String,
+    /// Inside the files, not their names.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub contents: bool,
+    /// Narrowed to one kind of file (`filter::Kind::title`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl SavedSearch {
+    /// The search the tab shows.
+    pub fn of(tab: &crate::panes::Tab) -> Self {
+        let query = tab.typeahead.trim().to_string();
+        let folder = tab.path().file_name().map_or_else(|| "/".into(), |n| n.to_string_lossy().into_owned());
+        SavedSearch {
+            name: format!("{query} in {folder}"),
+            folder: contract(tab.path()),
+            query,
+            contents: tab.contents,
+            kind: tab.kind.map(|k| k.title().to_string()),
+        }
+    }
+
+    /// Goes to its folder and searches.
+    pub fn run(&self, tab: &mut crate::panes::Tab) {
+        tab.navigate(expand(&self.folder));
+        tab.typeahead = self.query.clone();
+        tab.recursive = true;
+        tab.contents = self.contents;
+        tab.kind = self.kind.as_deref().and_then(|t| crate::filter::Kind::ALL.into_iter().find(|k| k.title().eq_ignore_ascii_case(t)));
+        tab.search_open = true;
+        tab.reload();
+    }
 }
 
 impl Section {
@@ -69,6 +117,8 @@ impl Section {
             Some("mounted") => "Mounted Disks".into(),
             Some("remote") => "Remote".into(),
             Some("special") => "Special Folders".into(),
+            Some("tags") => "Tags".into(),
+            Some("searches") => "Saved Searches".into(),
             _ => self.name.clone().unwrap_or_else(|| "Places".into()),
         }
     }
@@ -144,6 +194,10 @@ struct Row {
     eject: Option<String>,
     /// A drive's row in Mounted Disks, mounted or not: what its menu offers.
     drive: Option<DriveRow>,
+    /// Drawn in place of an icon, for what the icon themes have no name in common for.
+    glyph: Option<Glyph>,
+    /// A saved search: what a click runs.
+    search: Option<SavedSearch>,
 }
 
 /// What a drive's row knows beyond the place it opens.
@@ -161,9 +215,16 @@ struct DriveRow {
     hidden: bool,
     /// A mount, unlock or unmount of it is running: a spinner, and clicks wait.
     busy: bool,
+    /// A disk image: its button unmounts it, and there is nothing to pull out.
+    image: bool,
 }
 
 impl Row {
+    /// Only text (Today, Yesterday), not an entry.
+    fn is_label(&self) -> bool {
+        self.icons.is_empty() && self.glyph.is_none()
+    }
+
     fn volume(&self) -> Option<&Volume> {
         self.drive.as_ref()?.volume.as_ref()
     }
@@ -184,6 +245,10 @@ pub struct Sidebar {
     pending_empty_trash: bool,
     /// A folder "Disk map" was chosen on this frame.
     pending_disk_map: Option<PathBuf>,
+    /// A saved search clicked this frame.
+    pending_search: Option<SavedSearch>,
+    /// A tag "Take off every file" was chosen on this frame.
+    pending_untag: Option<String>,
     /// Index of the custom section whose title is being renamed, plus the edit buffer.
     renaming: Option<(usize, String)>,
     /// The remote and special-folder rows, read from /proc/self/mountinfo, user-dirs.dirs and
@@ -232,6 +297,8 @@ impl Sidebar {
             show_hidden_drives: false,
             pending_empty_trash: false,
             pending_disk_map: None,
+            pending_search: None,
+            pending_untag: None,
             config: SidebarConfig::load(),
             renaming: None,
             rows_cache: None,
@@ -279,6 +346,42 @@ impl Sidebar {
     /// The folder "Disk map" was chosen on this frame, if any.
     pub fn take_disk_map_request(&mut self) -> Option<PathBuf> {
         self.pending_disk_map.take()
+    }
+
+    /// The saved search clicked this frame, if any.
+    pub fn take_search_request(&mut self) -> Option<SavedSearch> {
+        self.pending_search.take()
+    }
+
+    /// The tag to take off every file, chosen this frame.
+    pub fn take_untag_request(&mut self) -> Option<String> {
+        self.pending_untag.take()
+    }
+
+    /// Keeps a search. The same one again is not kept twice; returns whether it was new.
+    pub fn save_search(&mut self, search: SavedSearch) -> bool {
+        let i = self.builtin("searches");
+        let sec = &mut self.config.sections[i];
+        sec.hidden = false;
+        let same = |s: &SavedSearch| SavedSearch { name: search.name.clone(), ..s.clone() } == search;
+        if sec.searches.iter().any(same) {
+            return false;
+        }
+        sec.searches.push(search);
+        self.commit();
+        true
+    }
+
+    /// The built-in section `id`, put after Special Folders the first time it has something.
+    fn builtin(&mut self, id: &str) -> usize {
+        let at = |cfg: &SidebarConfig, id: &str| cfg.sections.iter().position(|s| s.id.as_deref() == Some(id));
+        if let Some(i) = at(&self.config, id) {
+            return i;
+        }
+        let after = if id == "searches" { at(&self.config, "tags").or_else(|| at(&self.config, "special")) } else { at(&self.config, "special") };
+        let i = after.map_or(self.config.sections.len(), |i| i + 1);
+        self.config.sections.insert(i, Section { id: Some(id.into()), ..Default::default() });
+        i
     }
 
     /// Whether "Empty Trash" was chosen on the Trash entry this frame.
@@ -419,10 +522,15 @@ impl Sidebar {
             }
         }
         dirty |= migrate_recent(&mut self.config);
+        let tags = crate::tags::all();
+        if !tags.is_empty() && !self.config.sections.iter().any(|s| s.id.as_deref() == Some("tags")) {
+            self.builtin("tags");
+            dirty = true;
+        }
         // Edits are collected and applied after the loop so we never mutate the vector we
         // are iterating.
-        let mut move_up: Option<usize> = None;
-        let mut move_down: Option<usize> = None;
+        // Two sections to change places: past one that is not shown too.
+        let mut move_section: Option<(usize, usize)> = None;
         let mut toggle: Option<usize> = None;
         let mut remove: Option<usize> = None;
         // Special folders that were removed, chosen to come back: the section and the folders.
@@ -432,11 +540,22 @@ impl Sidebar {
         // (section, the entries as shown, which one, -1 up / +1 down)
         let mut path_move: Option<(usize, Vec<PathBuf>, usize, isize)> = None;
         let mut path_remove: Option<(usize, PathBuf)> = None;
+        // (section, which saved search, the one to change places with; None: removed)
+        let mut search_edit: Option<(usize, usize, Option<usize>)> = None;
         let mut commit_rename = false;
         let mut cancel_rename = false;
 
         let visible: Vec<usize> = (0..self.config.sections.len())
-            .filter(|&i| !self.config.sections[i].hidden)
+            .filter(|&i| {
+                let s = &self.config.sections[i];
+                // Nothing under them, no heading either.
+                let empty = match s.id.as_deref() {
+                    Some("tags") => tags.is_empty(),
+                    Some("searches") => s.searches.is_empty(),
+                    _ => false,
+                };
+                !s.hidden && !empty
+            })
             .collect();
         let ppp = ui.ctx().pixels_per_point();
 
@@ -506,11 +625,11 @@ impl Sidebar {
                             let key_at = (heading_here && k.menu).then(|| resp.rect.left_bottom());
                             crate::browser::context_popup(&resp, crate::browser::right_click_opens(&resp), key_at, |ui| {
                                 if ui.add_enabled(pos > 0, egui::Button::new("Move up")).clicked() {
-                                    move_up = Some(i);
+                                    move_section = Some((i, visible[pos - 1]));
                                     ui.close();
                                 }
                                 if ui.add_enabled(pos + 1 < visible.len(), egui::Button::new("Move down")).clicked() {
-                                    move_down = Some(i);
+                                    move_section = Some((i, visible[pos + 1]));
                                     ui.close();
                                 }
                                 // A special folder removed comes back from here: one, or all of them.
@@ -581,7 +700,8 @@ impl Sidebar {
                     let editable = custom || section.id.as_deref() == Some("special");
                     for (ri, row) in rows.iter().enumerate() {
                         let (action, resp) = draw_row(ui, row, icons, theme, ppp);
-                        let open = |clicked: &mut Option<PathBuf>, pending: &mut Option<mounting::Request>| match row.volume() {
+                        let mut open = |clicked: &mut Option<PathBuf>, pending: &mut Option<mounting::Request>| match row.volume() {
+                            None if row.search.is_some() => self.pending_search = row.search.clone(),
                             // A drive not mounted: mounted, then opened (main.rs), unless an action
                             // on it is already running.
                             Some(v) => {
@@ -597,9 +717,9 @@ impl Sidebar {
                             RowAction::None => {}
                         }
                         // Plain labels (Today, Yesterday) are not entries.
-                        let entry = !row.icons.is_empty() && (!row.path.as_os_str().is_empty() || row.volume().is_some());
+                        let entry = !row.is_label() && (!row.path.as_os_str().is_empty() || row.volume().is_some());
                         let here = entry && {
-                            if shown_here.is_none() && row.path == current_dir {
+                            if shown_here.is_none() && row.path == current_dir && row.search.is_none() {
                                 shown_here = Some(seen);
                             }
                             reach(ui, resp.rect, &mut seen)
@@ -610,6 +730,35 @@ impl Sidebar {
                             self.focused = false;
                         }
                         let key_at = (here && k.menu).then(|| resp.rect.left_bottom() + egui::vec2(24.0, 0.0));
+                        if row.search.is_some() {
+                            if self.persist {
+                                crate::browser::context_popup(&resp, crate::browser::right_click_opens(&resp), key_at, |ui| {
+                                    for (on, label, to) in [(ri > 0, "Move up", ri.wrapping_sub(1)), (ri + 1 < n, "Move down", ri + 1)] {
+                                        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                                            search_edit = Some((i, ri, Some(to)));
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button("Remove").clicked() {
+                                        search_edit = Some((i, ri, None));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            continue;
+                        }
+                        if section.id.as_deref() == Some("tags") {
+                            if self.persist {
+                                crate::browser::context_popup(&resp, crate::browser::right_click_opens(&resp), key_at, |ui| {
+                                    if ui.button("Take off every file").on_hover_text("The files stay; Ctrl+Z puts it back on them").clicked() {
+                                        self.pending_untag = Some(row.label.clone());
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            continue;
+                        }
                         if !editable {
                             // A drive's menu: mount it, what takes its room, unmount it, a
                             // removable one's eject button for the keys, and hide it.
@@ -742,17 +891,19 @@ impl Sidebar {
             self.config.sections[i].collapsed = !self.config.sections[i].collapsed;
             dirty = true;
         }
-        if let Some(i) = move_up {
-            if i > 0 {
-                self.config.sections.swap(i, i - 1);
-                dirty = true;
-            }
+        if let Some((i, with)) = move_section {
+            self.config.sections.swap(i, with);
+            dirty = true;
         }
-        if let Some(i) = move_down {
-            if i + 1 < self.config.sections.len() {
-                self.config.sections.swap(i, i + 1);
-                dirty = true;
+        if let Some((i, at, to)) = search_edit {
+            let list = &mut self.config.sections[i].searches;
+            match to {
+                Some(to) => list.swap(at, to),
+                None => {
+                    list.remove(at);
+                }
             }
+            dirty = true;
         }
         if let Some(i) = remove {
             self.config.sections.remove(i);
@@ -817,6 +968,12 @@ impl Sidebar {
             Some("mounted") => self.drive_rows(drives),
             Some("remote") => self.rows_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default(),
             Some("special") => self.special_list(section),
+            Some("tags") => crate::tags::all().iter().map(|t| glyph_row(t.clone(), crate::tags::place(t), Glyph::Tag)).collect(),
+            Some("searches") => section
+                .searches
+                .iter()
+                .map(|s| Row { search: Some(s.clone()), ..glyph_row(if s.name.is_empty() { s.query.clone() } else { s.name.clone() }, expand(&s.folder), Glyph::Search) })
+                .collect(),
             _ => section.paths.iter().map(|p| folder_row(expand(p), INDENT)).collect(),
         }
     }
@@ -833,29 +990,34 @@ impl Sidebar {
                 continue;
             }
             let name = m.display_name();
+            let image = m.kind == crate::drives::DriveKind::Image;
+            let unmountable = m.unmountable && drives.known(&m.device).is_some();
             rows.push(Row {
                 label: name.clone(),
                 path: m.mountpoint.clone(),
                 icons: m.kind.icon_names().iter().map(|s| (*s).to_string()).collect(),
+                // An image is as full as it will ever be: only its size says something.
                 usage: Some((
-                    m.percent_used() / 100.0,
-                    format!(
-                        "{} / {}  ·  {:.0}%",
-                        human_size(m.used),
-                        human_size(m.total),
-                        m.percent_used()
-                    ),
+                    if image { 0.0 } else { m.percent_used() / 100.0 },
+                    if image {
+                        format!("{}  ·  disk image", human_size(m.total))
+                    } else {
+                        format!("{} / {}  ·  {:.0}%", human_size(m.used), human_size(m.total), m.percent_used())
+                    },
                 )),
                 indent: INDENT,
-                eject: m.ejectable.then(|| m.device.clone()),
+                eject: (m.ejectable || (image && unmountable)).then(|| m.device.clone()),
                 drive: Some(DriveRow {
                     volume: None,
                     mounted: Some((m.device.clone(), m.mountpoint.clone(), name)),
-                    unmountable: m.unmountable && drives.known(&m.device).is_some(),
+                    unmountable,
                     keys,
                     hidden,
                     busy: busy == Some(m.device.as_str()),
+                    image,
                 }),
+                glyph: None,
+                search: None,
             });
         }
         for v in drives.volumes() {
@@ -877,7 +1039,10 @@ impl Sidebar {
                     keys: v.keys.clone(),
                     hidden,
                     busy: busy == Some(v.object.as_str()),
+                    image: false,
                 }),
+                glyph: None,
+                search: None,
             });
         }
         // In the order the user put them in ("Move up", "Move down").
@@ -921,6 +1086,11 @@ pub struct Target {
     pub paths: Vec<PathBuf>,
 }
 
+/// A place that is not a folder, with a mark of its own.
+fn glyph_row(label: String, path: PathBuf, glyph: Glyph) -> Row {
+    Row { label, path, icons: Vec::new(), usage: None, indent: INDENT, eject: None, drive: None, glyph: Some(glyph), search: None }
+}
+
 /// A folder the user put in a section: its name, and the plain folder icon.
 fn folder_row(path: PathBuf, indent: f32) -> Row {
     Row {
@@ -934,6 +1104,8 @@ fn folder_row(path: PathBuf, indent: f32) -> Row {
         indent,
         eject: None,
         drive: None,
+        glyph: None,
+        search: None,
     }
 }
 
@@ -1019,7 +1191,7 @@ fn drive_menu(row: &Row, persist: bool, ri: usize, n: usize) -> DriveMenu {
         mount: volume.map(|v| if v.locked { "Unlock..." } else { "Mount and open" }),
         disk_map: persist && volume.is_none(),
         unmount: d.is_some_and(|d| d.unmountable),
-        eject: row.eject.is_some(),
+        eject: row.eject.is_some() && !d.is_some_and(|d| d.image),
         hide: persist && d.is_some_and(|d| !d.keys.is_empty() && !d.hidden),
         unhide: persist && d.is_some_and(|d| d.hidden),
         moves: persist && n > 1,
@@ -1088,7 +1260,7 @@ impl DriveMenu {
 fn unmount_request(row: &Row, eject: bool) -> Option<mounting::Request> {
     let d = row.drive.as_ref().filter(|d| !d.busy)?;
     let (device, mountpoint, name) = d.mounted.clone()?;
-    Some(mounting::Request::Unmount { device, mountpoint, name, eject })
+    Some(mounting::Request::Unmount { device, mountpoint, name, eject: eject && !d.image })
 }
 
 /// What the user did on an entry row with the left button; the right button's menu is the
@@ -1108,7 +1280,7 @@ fn draw_row(
     ppp: f32,
 ) -> (RowAction, egui::Response) {
     // Headings inside a section (Today/Yesterday) render as plain labels.
-    if row.icons.is_empty() {
+    if row.is_label() {
         let resp = ui
             .horizontal(|ui| {
                 ui.add_space(row.indent);
@@ -1159,7 +1331,10 @@ fn draw_row(
     };
     // The fallback chain, from the first theme that has any of it: a drive-harddisk-nvme.svg in
     // a theme lights up by itself, and one further down never wins over the first theme's.
-    let tex = icons.get_first(ui.ctx(), &row.icons, icon_sz, ppp, theme.icon_tint);
+    if let Some(g) = row.glyph {
+        glyph::paint(ui.painter(), icon_rect, g, theme.accent_text);
+    }
+    let tex = if row.glyph.is_some() { None } else { icons.get_first(ui.ctx(), &row.icons, icon_sz, ppp, theme.icon_tint) };
     if let Some(tex) = tex {
         ui.painter().image(
             tex,
@@ -1196,7 +1371,7 @@ fn draw_row(
             ui.painter().rect_filled(btn, 2.0, glyph::hover_wash(ui));
         }
         glyph::paint(ui.painter(), btn, Glyph::Eject, col);
-        let _ = r.clone().on_hover_text("Safely remove");
+        let _ = r.clone().on_hover_text(if drive.is_some_and(|d| d.image) { "Unmount" } else { "Safely remove" });
         if r.clicked() {
             action = RowAction::Eject;
         }
@@ -1298,6 +1473,8 @@ fn remote_rows() -> Vec<Row> {
                 indent: INDENT,
                 eject: None,
                 drive: None,
+                glyph: None,
+                search: None,
             });
         }
     }
@@ -1316,6 +1493,8 @@ fn special_rows() -> Vec<Row> {
         indent: INDENT,
         eject: None,
         drive: None,
+        glyph: None,
+        search: None,
     }];
 
     for (key, fallback_name, icon) in crate::panes::USER_DIRS {
@@ -1337,6 +1516,8 @@ fn special_rows() -> Vec<Row> {
             indent: INDENT * 2.0,
             eject: None,
             drive: None,
+            glyph: None,
+            search: None,
         });
     }
 
@@ -1349,6 +1530,8 @@ fn special_rows() -> Vec<Row> {
         indent: INDENT,
         eject: None,
         drive: None,
+        glyph: None,
+        search: None,
     });
     // The trash view is the home trash's files/ folder; browser.rs recognizes it and swaps
     // in Restore / Empty Trash for the usual menu.
@@ -1362,6 +1545,8 @@ fn special_rows() -> Vec<Row> {
             indent: INDENT,
             eject: None,
             drive: None,
+            glyph: None,
+            search: None,
         });
     }
     out
@@ -1429,6 +1614,28 @@ mod tests {
         assert_eq!(cfg.sections[0].removed, [crate::recent::PATH]);
     }
 
+    fn sidebar(sections: Vec<Section>) -> Sidebar {
+        Sidebar {
+            config: SidebarConfig { sections },
+            pending_drive: None,
+            hidden_drives: mounting::hidden::Hidden::at(None),
+            show_hidden_drives: false,
+            pending_empty_trash: false,
+            pending_disk_map: None,
+            pending_search: None,
+            pending_untag: None,
+            renaming: None,
+            rows_cache: None,
+            file_mtime: None,
+            last_check: Instant::now(),
+            persist: false,
+            focused: false,
+            cursor: None,
+            reachable: 0,
+            animations: true,
+        }
+    }
+
     fn special(paths: &[&str]) -> Section {
         Section { id: Some("special".into()), paths: paths.iter().map(|p| p.to_string()).collect(), ..Default::default() }
     }
@@ -1460,6 +1667,27 @@ mod tests {
     }
 
     #[test]
+    fn a_search_is_kept_once_and_runs_again() {
+        let mut sb = sidebar(vec![special(&["/h"]), Section { name: Some("Mine".into()), ..Default::default() }]);
+        let search = SavedSearch { name: "a in usr".into(), folder: "/usr".into(), query: "a".into(), contents: false, kind: Some("Images".into()) };
+        assert!(sb.save_search(search.clone()));
+        assert!(!sb.save_search(SavedSearch { name: "another name".into(), ..search.clone() }), "the same search");
+        assert!(sb.save_search(SavedSearch { contents: true, ..search.clone() }), "in the files is another one");
+        let ids: Vec<_> = sb.config.sections.iter().map(|s| s.id.as_deref().unwrap_or("-")).collect();
+        assert_eq!(ids, ["special", "searches", "-"]);
+        let text = serde_json::to_string(&sb.config).unwrap();
+        let back: SidebarConfig = json5::from_str(&text).unwrap();
+        assert_eq!(back.sections[1].searches, sb.config.sections[1].searches);
+
+        let mut tab = crate::panes::Tab::new("/".into());
+        search.run(&mut tab);
+        assert_eq!((tab.path(), tab.typeahead.as_str(), tab.recursive, tab.contents), (Path::new("/usr"), "a", true, false));
+        assert_eq!(tab.kind, Some(crate::filter::Kind::Images));
+        assert!(crate::browser::can_save_search(&tab));
+        assert_eq!(SavedSearch::of(&tab), search);
+    }
+
+    #[test]
     fn moving_past_either_end_does_nothing() {
         let mut sec = special(&["/a", "/b"]);
         let shown = vec![PathBuf::from("/a"), PathBuf::from("/b")];
@@ -1470,23 +1698,7 @@ mod tests {
 
     #[test]
     fn adding_a_removed_special_folder_back_puts_it_where_it_was() {
-        let mut sb = Sidebar {
-            config: SidebarConfig { sections: vec![special(&["/h", "/h/Music", "/h/Videos"])] },
-            pending_drive: None,
-            hidden_drives: mounting::hidden::Hidden::at(None),
-            show_hidden_drives: false,
-            pending_empty_trash: false,
-            pending_disk_map: None,
-            renaming: None,
-            rows_cache: None,
-            file_mtime: None,
-            last_check: Instant::now(),
-            persist: false,
-            focused: false,
-            cursor: None,
-            reachable: 0,
-            animations: true,
-        };
+        let mut sb = sidebar(vec![special(&["/h", "/h/Music", "/h/Videos"])]);
         sb.config.sections[0].removed.push("/h/Music".into());
         sb.add(0, Path::new("/h/Music"));
         assert!(sb.config.sections[0].removed.is_empty());

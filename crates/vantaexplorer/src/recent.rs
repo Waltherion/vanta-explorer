@@ -190,7 +190,7 @@ fn format_time(t: SystemTime) -> String {
 }
 
 /// A local file's path from a `file://` URI; None for anything else.
-fn uri_to_path(uri: &str) -> Option<PathBuf> {
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let rest = uri.strip_prefix("file://")?;
     // "file://host/path": only the local machine's files.
