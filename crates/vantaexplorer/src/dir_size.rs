@@ -251,11 +251,13 @@ pub struct DirSize {
     pub files: u64,
     pub done: bool,
     before: Total,
+    /// The latest sum heard. It may come in one poll and the end of the count in the next.
+    counted: Option<Total>,
 }
 
 impl DirSize {
     pub fn new() -> Self {
-        Self { roots: Vec::new(), rx: None, cancel: None, bytes: 0, files: 0, done: true, before: Total::default() }
+        Self { roots: Vec::new(), rx: None, cancel: None, bytes: 0, files: 0, done: true, before: Total::default(), counted: None }
     }
 
     /// True when the result on hand is for exactly these roots.
@@ -277,6 +279,7 @@ impl DirSize {
         self.bytes = self.before.bytes;
         self.files = self.before.files;
         self.done = false;
+        self.counted = None;
 
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -324,8 +327,9 @@ impl DirSize {
             }
         };
         self.done = ended;
+        self.counted = last.or(self.counted);
         // While it counts, what was there last time stands until there is more than that.
-        if let Some(t) = last.filter(|t| ended || t.bytes >= self.before.bytes) {
+        if let Some(t) = self.counted.filter(|t| ended || t.bytes >= self.before.bytes) {
             (self.bytes, self.files) = (t.bytes, t.files);
         }
         last.is_some() || ended
@@ -398,6 +402,20 @@ mod tests {
         assert_eq!((d.bytes, d.files), (30, 1));
         assert_eq!(remembered(&tmp), Some(Total { bytes: 30, files: 1 }));
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// The window may look between the last sum and the end of the count.
+    #[test]
+    fn a_smaller_sum_stands_when_the_end_comes_later() {
+        let (tx, rx) = channel();
+        let before = Total { bytes: 1000, files: 4 };
+        let mut d = DirSize { rx: Some(rx), bytes: 1000, files: 4, done: false, before, ..DirSize::new() };
+        tx.send(Total { bytes: 30, files: 1 }).unwrap();
+        d.poll();
+        assert_eq!((d.bytes, d.files, d.done), (1000, 4, false));
+        drop(tx);
+        assert!(d.poll());
+        assert_eq!((d.bytes, d.files, d.done), (30, 1, true));
     }
 
     #[test]
