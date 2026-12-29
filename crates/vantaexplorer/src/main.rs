@@ -934,6 +934,7 @@ impl ApplicationHandler for App {
         self.watch
             .sync(self.ws.panes.iter().flat_map(|p| p.tabs[p.active_tab].shown_folders()));
         for (dir, changed) in self.watch.poll() {
+            self.thumbs.borrow_mut().folder_changed(&dir);
             let mut deferred = false;
             for pane in &mut self.ws.panes {
                 let tab = &mut pane.tabs[pane.active_tab];
@@ -1114,6 +1115,7 @@ impl ApplicationHandler for App {
                         self.ops_state.active.retain(|o| o.id != id);
                     }
                     self.ops_state.ops.forget(id);
+                    affected.iter().for_each(|d| self.thumbs.borrow_mut().folder_changed(d));
                     reload_affected(&mut self.ws, &affected);
                 }
                 fileops::Event::Failed {
@@ -1128,6 +1130,7 @@ impl ApplicationHandler for App {
                         op.folder = folder.or_else(|| affected.last().cloned());
                     }
                     self.ops_state.ops.forget(id);
+                    affected.iter().for_each(|d| self.thumbs.borrow_mut().folder_changed(d));
                     reload_affected(&mut self.ws, &affected);
                 }
             }

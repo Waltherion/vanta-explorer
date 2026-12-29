@@ -48,6 +48,14 @@ struct Done {
     image: Option<egui::ColorImage>,
 }
 
+/// The photos found in a folder, and the folder's own time when they were.
+struct Sample {
+    modified: Option<SystemTime>,
+    /// Something changed in it since.
+    stale: bool,
+    files: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
 pub struct Thumbs {
     tx: Sender<(String, PathBuf)>,
     rx: Receiver<Done>,
@@ -56,10 +64,12 @@ pub struct Thumbs {
     live: std::collections::HashSet<String>,
     /// Up to four thumbnailable files per folder, for folder-preview tiles. Cached because
     /// the alternative is a `read_dir` per folder cell per frame.
-    folder_samples: HashMap<PathBuf, Vec<(PathBuf, Option<SystemTime>)>>,
+    folder_samples: HashMap<PathBuf, Sample>,
     /// New scans started this frame, capped so scrolling past a wall of folders cannot stall
     /// the UI thread on syscalls. Uncached folders simply fill in over the next few frames.
     scans_this_frame: usize,
+    /// A folder had to wait for a later frame, so there has to be one.
+    scans_held: bool,
     /// Asked for but not yet handed to a worker. Held back until the view settles.
     wanted: HashMap<String, PathBuf>,
     /// Last frame's visible set, and when it last differed, our "is the user scrolling?"
@@ -102,6 +112,7 @@ impl Thumbs {
             live: Default::default(),
             folder_samples: HashMap::new(),
             scans_this_frame: 0,
+            scans_held: false,
             wanted: HashMap::new(),
             prev_live: Default::default(),
             last_change: Instant::now(),
@@ -159,12 +170,18 @@ impl Thumbs {
     /// caller just falls back to the folder icon, and a later frame fills it in. Only the
     /// folder's own children are considered; a recursive hunt would be far too expensive to
     /// run from the paint loop.
-    pub fn folder_sample(&mut self, dir: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
-        if let Some(hit) = self.folder_samples.get(dir) {
-            return hit.clone();
+    ///
+    /// `modified` is the folder's own time, which moves when a file is added to it, renamed or
+    /// deleted: with another time than the scan's, it is scanned again.
+    pub fn folder_sample(&mut self, dir: &Path, modified: Option<SystemTime>) -> Vec<(PathBuf, Option<SystemTime>)> {
+        let known = self.folder_samples.get(dir);
+        if let Some(hit) = known.filter(|s| !s.stale && s.modified == modified) {
+            return hit.files.clone();
         }
         if self.scans_this_frame >= MAX_SCANS_PER_FRAME {
-            return Vec::new();
+            // What was there stands until its turn comes, in one of the next frames.
+            self.scans_held = true;
+            return known.map(|s| s.files.clone()).unwrap_or_default();
         }
         self.scans_this_frame += 1;
 
@@ -181,14 +198,29 @@ impl Thumbs {
                 }
             }
         }
-        self.folder_samples.insert(dir.to_path_buf(), found.clone());
+        self.folder_samples.insert(dir.to_path_buf(), Sample { modified, stale: false, files: found.clone() });
         found
+    }
+
+    /// Something changed in `dir`: its photos are looked for again when it is next drawn.
+    pub fn folder_changed(&mut self, dir: &Path) {
+        if let Some(s) = self.folder_samples.get_mut(dir) {
+            s.stale = true;
+        }
+    }
+
+    /// The same for every folder (F5), which also finds a photo written over in place.
+    pub fn folders_changed(&mut self) {
+        self.folder_samples.values_mut().for_each(|s| s.stale = true);
     }
 
     /// Drop textures for cells that scrolled out of view, so a huge folder cannot grow the
     /// texture set without bound. Call once per frame after the UI has made its requests.
     pub fn end_frame(&mut self, ctx: &egui::Context) {
         self.scans_this_frame = 0;
+        if std::mem::take(&mut self.scans_held) {
+            ctx.request_repaint();
+        }
 
         if self.live != self.prev_live {
             self.prev_live.clone_from(&self.live);
@@ -274,4 +306,40 @@ pub fn clean_cache() {
 
 fn to_color_image(img: &vanta_hdr::thumb::Rgba8) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied([img.w as usize, img.h as usize], &img.pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_photo_deleted_from_a_folder_leaves_its_preview() {
+        let dir = std::env::temp_dir().join(format!("vx-folder-sample-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.png", "b.png"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let at = |s: u64| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let mut t = Thumbs::new();
+        assert_eq!(t.folder_sample(&dir, at(1)).len(), 2);
+        std::fs::remove_file(dir.join("a.png")).unwrap();
+        assert_eq!(t.folder_sample(&dir, at(1)).len(), 2, "nothing said it changed, so it is not read again");
+        // The folder's time moved, as it does when the list it stands in is read again.
+        assert_eq!(t.folder_sample(&dir, at(2)).len(), 1);
+        // Told so, with the list around it not read again yet.
+        std::fs::write(dir.join("c.png"), b"x").unwrap();
+        t.scans_this_frame = 0;
+        t.folder_changed(&dir);
+        assert_eq!(t.folder_sample(&dir, at(2)).len(), 2);
+        // F5, with this frame's scans used up: the old ones stand, and another frame is asked for.
+        std::fs::remove_file(dir.join("b.png")).unwrap();
+        t.folders_changed();
+        t.scans_this_frame = MAX_SCANS_PER_FRAME;
+        assert_eq!(t.folder_sample(&dir, at(2)).len(), 2);
+        assert!(t.scans_held);
+        t.scans_this_frame = 0;
+        assert_eq!(t.folder_sample(&dir, at(2)), [(dir.join("c.png"), std::fs::metadata(dir.join("c.png")).unwrap().modified().ok())]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

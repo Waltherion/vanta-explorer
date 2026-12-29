@@ -78,7 +78,8 @@ half a second at every idle-to-input transition. Video decoding itself is CPU-si
   Pictures stays a grid while the rest are lists. A folder can lend its view to its
   subfolders or be the default for all (right-click, Folder view); `"viewPer": "pane"` keeps
   one view per pane instead.
-- **Folder previews**: folders show up to four of their own images laid on the folder icon.
+- **Folder previews**: folders show up to four of their own images laid on the front of the
+  folder icon, as large as fits inside its outline.
 - Decoding waits until you stop scrolling, so a flick through a folder starts no work at
   all, and finished thumbnails upload a few per frame rather than in one hitch.
 

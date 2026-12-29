@@ -1820,6 +1820,7 @@ fn show_pane(
             } else if up {
                 tab.up();
             } else if reload {
+                view.thumbs.borrow_mut().folders_changed();
                 tab.reload_all();
             } else if edit_path {
                 tab.path_edit = Some(tab.path().to_string_lossy().into_owned());
@@ -5570,6 +5571,31 @@ fn show_rows_view(
 /// this, four tiles in one cell are too small to tell apart.
 const FOLDER_PREVIEW_MIN_PX: f32 = 64.0;
 
+/// The front of a folder, as shares of its icon's square: inside the outline of Vanta Round and
+/// Vanta Sharp and on the face of Breeze's folders. Only the tab's own lines, at the upper left,
+/// run through it.
+const FOLDER_FACE: egui::Rect = egui::Rect { min: egui::pos2(0.15, 0.275), max: egui::pos2(0.85, 0.808) };
+
+/// Where photo `i` of `n` goes on a folder drawn in `icon`, for a picture of `size`, with room
+/// for its `border` inside the face. One has the whole face, two stand side by side, more are two
+/// by two. They sit against the middle, so the space between them is the same both ways.
+fn folder_tile(icon: egui::Rect, i: usize, n: usize, size: egui::Vec2, border: f32) -> egui::Rect {
+    let at = |p: egui::Pos2| icon.min + p.to_vec2() * icon.size();
+    let face = egui::Rect::from_min_max(at(FOLDER_FACE.min), at(FOLDER_FACE.max));
+    let (cols, rows) = (n.clamp(1, 2), if n > 2 { 2 } else { 1 });
+    let gap = icon.width() * 0.015;
+    let cell = (face.size() - egui::vec2((cols - 1) as f32, (rows - 1) as f32) * gap) / egui::vec2(cols as f32, rows as f32);
+    let (col, row) = (i % cols, i / cols);
+    let cell = egui::Rect::from_min_size(face.min + egui::vec2(col as f32, row as f32) * (cell + egui::Vec2::splat(gap)), cell).shrink(border);
+    let toward = |k: usize, of: usize| match (of, k) {
+        (1, _) => egui::Align::Center,
+        (_, 0) => egui::Align::Max,
+        _ => egui::Align::Min,
+    };
+    let fitted = crate::preview::fit(cell, size.x as u32, size.y as u32).size();
+    egui::Align2([toward(col, cols), toward(row, rows)]).align_size_within_rect(fitted, cell)
+}
+
 /// Two clicks within this are a double-click (egui's `max_double_click_delay`, set in main.rs).
 pub const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -5808,15 +5834,21 @@ fn show_grid(
                         // folder, once the cell is big enough for the tiles to read as
                         // anything. Below that the plain folder icon is clearer.
                         if entry.is_dir && zoom >= FOLDER_PREVIEW_MIN_PX {
-                            let samples = view.thumbs.borrow_mut().folder_sample(&entry.path);
+                            let samples = view.thumbs.borrow_mut().folder_sample(&entry.path, entry.modified);
                             let mut thumbs = view.thumbs.borrow_mut();
                             let mut tiles = Vec::new();
+                            // Each keeps its place while the rest finish decoding; a picture
+                            // that cannot be read gives its place up.
+                            let mut places = 0;
                             for (path, mtime) in &samples {
                                 let key = crate::thumbs::Thumbs::key(path, *mtime);
                                 thumbs.request(&key, path);
-                                if let Some(crate::thumbs::Slot::Ready(tex, born)) = thumbs.get(&key) {
-                                    tiles.push((tex.clone(), thumb_fade(ui.ctx(), *born, view.settings.animations)));
+                                match thumbs.get(&key) {
+                                    Some(crate::thumbs::Slot::Ready(tex, born)) => tiles.push((places, tex.clone(), thumb_fade(ui.ctx(), *born, view.settings.animations))),
+                                    Some(crate::thumbs::Slot::Failed) => continue,
+                                    _ => {}
                                 }
+                                places += 1;
                             }
                             if !tiles.is_empty() {
                                 // Dolphin's arrangement: the folder icon still reads as a
@@ -5833,46 +5865,13 @@ fn show_grid(
                                     ui.painter().image(tex, img_rect, uv, tint);
                                 }
 
-                                // Keep the tiles well inside the folder body. The icon's own
-                                // artwork does not fill `img_rect` edge to edge and its margins
-                                // differ per theme and size bucket, so anchoring to the rect's
-                                // edges put tiles outside the drawn folder. A small centered
-                                // patch, nudged down clear of the tab, is safe for any art.
-                                let (w, h) = (img_rect.width(), img_rect.height());
-                                let face = egui::Rect::from_center_size(
-                                    egui::pos2(img_rect.center().x, img_rect.center().y + h * 0.07),
-                                    egui::vec2(w * 0.58, h * 0.46),
-                                );
-                                // Fixed 2x2 regardless of how many are ready, so tiles do not
-                                // jump around as the rest finish decoding.
-                                let half = face.size() * 0.5;
-                                let border = (zoom * 0.015).max(1.0);
-                                for (i, (tex, fade)) in tiles.iter().enumerate() {
+                                // A hairline of white around each photo, whole pixels wide.
+                                let border = (zoom * ppp * 0.006).round().max(1.0) / ppp;
+                                for (i, tex, fade) in &tiles {
                                     let tint = tint.gamma_multiply(*fade);
-                                    let cell = egui::Rect::from_min_size(
-                                        face.min
-                                            + egui::vec2(
-                                                (i % 2) as f32 * half.x,
-                                                (i / 2) as f32 * half.y,
-                                            ),
-                                        half,
-                                    )
-                                    .shrink(border);
-                                    let sz = tex.size_vec2();
-                                    let fitted =
-                                        crate::preview::fit(cell, sz.x as u32, sz.y as u32);
-                                    // White mount under each photo, as Dolphin draws them.
-                                    ui.painter().rect_filled(
-                                        fitted.expand(border),
-                                        0.0,
-                                        tint,
-                                    );
-                                    ui.painter().image(
-                                        tex.id(),
-                                        fitted,
-                                        uv,
-                                        tint,
-                                    );
+                                    let photo = folder_tile(img_rect, *i, places, tex.size_vec2(), border);
+                                    ui.painter().rect_filled(photo.expand(border), 0.0, tint);
+                                    ui.painter().image(tex.id(), photo, uv, tint);
                                 }
                                 drew_thumb = true;
                             }
@@ -7081,5 +7080,28 @@ mod submenu_key_tests {
         tab.selection.clear();
         tab.select_anchor = None;
         assert_eq!(super::select_same_type(&mut tab, &visible), 0);
+    }
+
+    #[test]
+    fn a_folder_s_photos_fill_its_face_and_stay_inside_it() {
+        let icon = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::Vec2::splat(240.0));
+        // Inside the outline of Vanta Round's folder, in its 24 units.
+        let inside = egui::Rect::from_min_max(icon.min + egui::vec2(3.0, 6.0) * 10.0, icon.min + egui::vec2(21.0, 20.0) * 10.0);
+        let sizes = [egui::vec2(256.0, 144.0), egui::vec2(144.0, 256.0), egui::vec2(256.0, 256.0), egui::vec2(256.0, 20.0)];
+        for n in 1..=4 {
+            for size in sizes {
+                let photos: Vec<_> = (0..n).map(|i| super::folder_tile(icon, i, n, size, 1.0).expand(1.0)).collect();
+                for (i, p) in photos.iter().enumerate() {
+                    assert!(inside.contains_rect(*p), "{i} of {n}, {size}: {p}");
+                    assert!(photos[..i].iter().all(|q| !q.intersects(*p)), "{i} of {n}, {size}: over another");
+                }
+            }
+        }
+        // Four wide pictures: as wide as the face allows, and as close one way as the other.
+        let p: Vec<_> = (0..4).map(|i| super::folder_tile(icon, i, 4, sizes[0], 1.0)).collect();
+        assert!(p[0].width() > 240.0 * 0.33, "{}", p[0]);
+        assert!(((p[1].min.x - p[0].max.x) - (p[2].min.y - p[0].max.y)).abs() < 0.1, "{p:?}");
+        // One alone has the face to itself.
+        assert!(super::folder_tile(icon, 0, 1, sizes[0], 1.0).width() > 240.0 * 0.65);
     }
 }
