@@ -397,7 +397,9 @@ two styles: **Vanta Round** (the default) and **Vanta Sharp**, which a theme wit
 (`shape.cornerRadius` 0) gets instead, switching with the theme. Either can be chosen for good
 among the other icon themes in Settings under Icons. Folders and drives are painted in the theme's accent (or
 `color.folder`) as they are drawn, a symbol on a folder too, and the sidebar
-shows the same symbols without the folder. A file type is drawn in one color for its kind:
+shows the same symbols without the folder. A git repository, a folder you may not open, and one
+named for games or projects (`Games`, `Steam`, `Projects`, `src` and the like) have a symbol of
+their own, and so do an encrypted drive, a memory card and a mounted disk image. A file type is drawn in one color for its kind:
 documents, text and code as a sheet with a symbol on it, and pictures, video, music, fonts,
 archives, disc images, programs and the like as a shape of their own (a frame, a film strip,
 notes, a box, a disc), so they tell apart at list size. One they have no icon of its own for

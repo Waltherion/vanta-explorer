@@ -192,7 +192,7 @@ fn offered(b: &Block, blocks: &[Block], drives: &[Drive]) -> Option<Volume> {
         fstype: b.fstype.clone(),
         locked,
         removable,
-        kind: kind(drive, &origin.device),
+        kind: if locked || backing.is_some() { DriveKind::Encrypted } else { kind(drive, &origin.device) },
         keys,
     })
 }
@@ -229,6 +229,8 @@ fn kind(drive: Option<&Drive>, device: &str) -> DriveKind {
     let Some(d) = drive else { return DriveKind::Unknown };
     if d.optical {
         DriveKind::Optical
+    } else if d.is_removable() && device.rsplit('/').next().unwrap_or(device).starts_with("mmcblk") {
+        DriveKind::Card
     } else if d.is_removable() {
         DriveKind::Usb
     } else if device.rsplit('/').next().unwrap_or(device).starts_with("nvme") {
@@ -325,7 +327,7 @@ pub(crate) mod tests {
         assert!(!v[0].removable && !v[0].locked);
         assert_eq!(v[0].keys, ["uuid-nvme0n1p5", "part-nvme0n1p5"]);
         assert!(v[1].removable && v[1].kind == DriveKind::Usb);
-        assert!(v[2].locked);
+        assert!(v[2].locked && v[2].kind == DriveKind::Encrypted);
     }
 
     #[test]
@@ -376,8 +378,8 @@ pub(crate) mod tests {
         let inside = v.iter().find(|v| v.name == "Secret").unwrap();
         assert!(!inside.locked);
         assert_eq!(inside.devices, ["/dev/mapper/luks-1234", "/dev/dm-0"]);
-        // Judged by the container: on the stick, so removable, with the stick's icon.
-        assert!(inside.removable && inside.kind == DriveKind::Usb);
+        // Judged by the container: on the stick, so removable, with the encrypted drive's icon.
+        assert!(inside.removable && inside.kind == DriveKind::Encrypted);
         assert_eq!(inside.size, 28 * GIB);
         // Hidden while locked stays hidden unlocked: the container's UUID is among its keys.
         assert!(inside.keys.contains(&"uuid-sdb3".to_string()));

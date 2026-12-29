@@ -19,6 +19,10 @@ pub enum DriveKind {
     Optical,
     /// A disk image mounted as a drive (`mounting::images`).
     Image,
+    /// On an encrypted container (LUKS and its kind), locked or open, whatever it lies on.
+    Encrypted,
+    /// A memory card in a card slot. One in a USB reader is a USB drive to the system.
+    Card,
     Unknown,
 }
 
@@ -40,7 +44,11 @@ impl DriveKind {
                 "drive-removable-media",
                 "drive-harddisk",
             ],
-            DriveKind::Optical | DriveKind::Image => &["drive-optical", "drive-harddisk"],
+            DriveKind::Optical => &["drive-optical", "drive-harddisk"],
+            // `drive-image` is Vanta's own name; there is no freedesktop one.
+            DriveKind::Image => &["drive-image", "media-optical", "drive-optical", "drive-harddisk"],
+            DriveKind::Encrypted => &["drive-harddisk-encrypted", "drive-harddisk"],
+            DriveKind::Card => &["media-flash-sd-mmc", "media-flash", "drive-removable-media", "drive-harddisk"],
             DriveKind::Unknown => &["drive-harddisk"],
         }
     }
@@ -367,14 +375,30 @@ fn image_name(device: &str) -> Option<String> {
     Path::new(file.trim_end_matches('\n')).file_stem().map(|n| n.to_string_lossy().into_owned())
 }
 
+/// Whether the mapped device `dm` (`dm-0`) under `sys` (`/sys/block`) is an open encrypted
+/// container, or lies on one (LVM on LUKS): device-mapper names those `CRYPT-...`.
+fn on_encrypted(sys: &Path, dm: &str, depth: u8) -> bool {
+    let base = sys.join(dm);
+    if std::fs::read_to_string(base.join("dm/uuid")).is_ok_and(|u| u.starts_with("CRYPT-")) {
+        return true;
+    }
+    depth > 0 && std::fs::read_dir(base.join("slaves")).is_ok_and(|d| d.flatten().any(|e| on_encrypted(sys, &e.file_name().to_string_lossy(), depth - 1)))
+}
+
 /// Classify a partition device by walking sysfs to its parent disk.
 fn drive_kind(device: &str) -> DriveKind {
     let dev = device.rsplit('/').next().unwrap_or(device);
     if dev.starts_with("loop") {
         return DriveKind::Image;
     }
+    // /dev/mapper/luks-... is a link to /dev/dm-0.
+    let real = std::fs::canonicalize(device).ok();
+    let mapped = real.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy()).filter(|n| n.starts_with("dm-"));
+    if mapped.is_some_and(|dm| on_encrypted(Path::new("/sys/block"), &dm, 4)) {
+        return DriveKind::Encrypted;
+    }
     // Partition -> parent disk: nvme0n1p3 -> nvme0n1, sda2 -> sda.
-    let disk = if dev.starts_with("nvme") {
+    let disk = if dev.starts_with("nvme") || dev.starts_with("mmcblk") {
         dev.rsplit_once('p')
             .map(|(d, _)| d.to_string())
             .unwrap_or_else(|| dev.to_string())
@@ -393,6 +417,10 @@ fn drive_kind(device: &str) -> DriveKind {
             .parse()
             .ok()
     };
+    // A card in a slot; the memory soldered into a small computer says MMC and is a drive.
+    if disk.starts_with("mmcblk") && std::fs::read_to_string(base.join("device/type")).is_ok_and(|t| t.trim().starts_with("SD")) {
+        return DriveKind::Card;
+    }
     // USB wins over the rotational flag: a USB SSD is still a removable stick to the user.
     let is_usb = std::fs::canonicalize(base.join("device"))
         .map(|p| p.to_string_lossy().contains("/usb"))
@@ -478,6 +506,23 @@ fn unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mapped_drive_on_an_encrypted_one_is_known() {
+        let sys = std::env::temp_dir().join(format!("vx-dm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sys);
+        for (dm, uuid) in [("dm-0", "CRYPT-LUKS2-abc-root"), ("dm-1", "LVM-xyz"), ("dm-2", "LVM-other")] {
+            std::fs::create_dir_all(sys.join(dm).join("dm")).unwrap();
+            std::fs::create_dir_all(sys.join(dm).join("slaves")).unwrap();
+            std::fs::write(sys.join(dm).join("dm/uuid"), uuid).unwrap();
+        }
+        std::fs::create_dir_all(sys.join("dm-1/slaves/dm-0")).unwrap();
+        assert!(on_encrypted(&sys, "dm-0", 4));
+        assert!(on_encrypted(&sys, "dm-1", 4), "a volume on an encrypted one");
+        assert!(!on_encrypted(&sys, "dm-2", 4));
+        assert!(!on_encrypted(&sys, "sda", 4));
+        std::fs::remove_dir_all(&sys).unwrap();
+    }
 
     /// Memory takes several files at a time; what is no drive at all, and a folder not there yet
     /// on it, are asked about without a panic.

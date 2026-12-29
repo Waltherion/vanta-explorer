@@ -111,6 +111,8 @@ pub struct IconCache {
     sidebar_names: HashMap<String, String>,
     /// Home and the xdg-user-dirs folders, with the icon each has (`panes::special_folders`).
     special: HashMap<PathBuf, &'static str>,
+    /// What the other folders are: git repositories, locked, games, projects.
+    folder_kinds: crate::folder_kind::FolderKinds,
     /// For a list of names an icon goes by (joined), the one to draw it by (`preferred`).
     preferred_names: HashMap<(String, Option<u16>), Option<String>>,
 }
@@ -132,8 +134,14 @@ impl IconCache {
             folder_color: hex(folder_color),
             sidebar_names: HashMap::new(),
             special: crate::panes::special_folders().into_iter().collect(),
+            folder_kinds: crate::folder_kind::FolderKinds::new(),
             preferred_names: HashMap::new(),
         }
+    }
+
+    /// Takes in what the folders turned out to be. Returns whether an icon changed.
+    pub fn poll_folders(&mut self) -> bool {
+        self.folder_kinds.poll()
     }
 
     /// A new folder color: what was drawn in the old one is stale.
@@ -205,7 +213,7 @@ impl IconCache {
 
     /// The names an entry's icon goes by, the most specific first: an override, or for a folder
     /// `inode-directory` and `folder`, or for a file the names of its type (`type_names`).
-    fn entry_names(&self, path: &Path, is_dir: bool) -> Vec<String> {
+    fn entry_names(&mut self, path: &Path, is_dir: bool) -> Vec<String> {
         if let Some(name) = self.overrides.get(path) {
             let mut names = vec![name.clone()];
             if let Some(major) = name.split('-').next() {
@@ -216,14 +224,18 @@ impl IconCache {
             return names;
         }
         if is_dir {
-            // The freedesktop name for a folder, which icon themes (and Dolphin) use; some
-            // themes name a folder only `folder`. Home, Downloads and the like have their own
-            // first, as in the sidebar.
-            let special = self.special.get(path).copied();
-            return special.into_iter().chain(["inode-directory", "folder", "text-x-generic"]).map(String::from).collect();
+            return self.folder_names(path).into_iter().chain(["text-x-generic".to_string()]).collect();
         }
         let file = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
         type_names(&self.mime_db, &file)
+    }
+
+    /// The names a folder's icon goes by, in the list and the sidebar alike: what it is first
+    /// (Home, Downloads and the like, then `folder_kind`), then the freedesktop name for a
+    /// folder, which icon themes (and Dolphin) use, and `folder`, which some themes have only.
+    pub fn folder_names(&mut self, path: &Path) -> Vec<String> {
+        let own = self.special.get(path).copied().or_else(|| self.folder_kinds.get(path));
+        own.into_iter().chain(["inode-directory", "folder"]).map(String::from).collect()
     }
 
     /// `names` with the one to draw by in front: the most specific of them that the first theme
@@ -495,6 +507,11 @@ fn unscaled(path: &Path, want: u16) -> Option<PathBuf> {
 /// of its major type (`image-x-generic`). `text-x-generic` is last for anything.
 fn type_names(db: &xdg_mime::SharedMimeInfo, file: &str) -> Vec<String> {
     let mut names = Vec::new();
+    // By name alone these are a Keynote presentation and a Publisher document; here they are
+    // nearly always a private and a public key.
+    if matches!(Path::new(file).extension().and_then(|e| e.to_str()), Some("key" | "pub")) {
+        names.push("application-x-pem-key".to_string());
+    }
     // Where several types match (`*.json` is both `application/json` and
     // `application/schema+json`, in no set order), the one the others are kinds of, else the
     // first by name, so a file has the same icon every time.
@@ -753,7 +770,8 @@ mod tests {
         cache.special = [(PathBuf::from("/home/u/Downloads"), "folder-download")].into_iter().collect();
         assert_eq!(cache.entry_names(Path::new("/home/u/Downloads"), true)[..2], ["folder-download", "inode-directory"]);
         assert_eq!(cache.entry_names(Path::new("/tmp/Downloads"), true)[0], "inode-directory");
-        let names = cache.preferred(cache.entry_names(Path::new("/home/u/Downloads"), true), LOOKUP_SIZE.into(), Some(LOOKUP_SIZE));
+        let names = cache.entry_names(Path::new("/home/u/Downloads"), true);
+        let names = cache.preferred(names, LOOKUP_SIZE.into(), Some(LOOKUP_SIZE));
         if lookup(&["vanta-round".to_string()], "folder-download", LOOKUP_SIZE.into(), Some(LOOKUP_SIZE)).is_some() {
             assert_eq!(names[0], "folder-download", "Vanta Round draws it, so it is drawn by it");
         }
@@ -790,6 +808,7 @@ mod tests {
         let names = [
             "folder", "folder-open", "user-home", "folder-documents", "folder-download", "folder-pictures", "folder-music", "folder-videos",
             "user-desktop", "folder-templates", "folder-publicshare", "folder-cloud", "folder-network", "folder-recent", "user-trash", "user-trash-full",
+            "folder-git", "folder-games", "folder-development", "folder-locked",
         ];
         for (theme, dirs) in [("vanta-round", &["scalable"][..]), ("vanta-sharp", &["scalable"])] {
             let index = std::fs::read_to_string(root.join(theme).join("index.theme")).unwrap();
@@ -821,7 +840,10 @@ mod tests {
     #[test]
     fn the_vanta_drives_and_file_types_are_whole() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon-theme");
-        let drives = ["drive-harddisk", "drive-harddisk-solidstate", "drive-harddisk-nvme", "drive-optical", "drive-removable-media", "drive-removable-media-usb"];
+        let drives = [
+            "drive-harddisk", "drive-harddisk-solidstate", "drive-harddisk-nvme", "drive-optical", "drive-removable-media", "drive-removable-media-usb",
+            "drive-harddisk-encrypted", "media-flash-sd-mmc", "drive-image",
+        ];
         for theme in ["vanta-round", "vanta-sharp"] {
             let index = std::fs::read_to_string(root.join(theme).join("index.theme")).unwrap();
             for dir in ["places/scalable", "mimetypes/scalable", "devices/scalable"] {
@@ -847,7 +869,7 @@ mod tests {
                 assert!(resvg::usvg::Tree::from_str(&painted, &Default::default()).is_ok(), "{}", path.display());
                 count += 1;
             }
-            assert!(count >= 30, "{theme}: {count} file types");
+            assert!(count >= 50, "{theme}: {count} file types");
         }
     }
 
@@ -883,7 +905,16 @@ mod tests {
             ("a.rs", "text-x-rust"), ("a.c", "text-x-csrc"), ("a.json", "application-json"), ("a.html", "text-html"),
             ("a.css", "text-css"), ("a.desktop", "application-x-desktop"), ("a.exe", "application-x-executable"),
             ("a.epub", "application-epub+zip"), ("a.torrent", "application-x-bittorrent"), ("a.log", "text-x-log"),
-            ("a.vxq", "unknown"),
+            ("a.vxq", "unknown"), ("a.cpp", "text-x-c++src"), ("a.h", "text-x-chdr"), ("a.hpp", "text-x-chdr"), ("a.go", "text-x-go"),
+            ("a.cs", "text-x-csharp"), ("a.lua", "text-x-lua"), ("a.kt", "text-x-kotlin"), ("a.toml", "application-toml"),
+            ("a.patch", "text-x-patch"), ("a.diff", "text-x-patch"), ("Dockerfile", "text-x-dockerfile"), ("a.js", "text-javascript"),
+            ("a.php", "application-x-php"), ("a.java", "text-x-java"), ("a.jar", "text-x-java"), ("a.srt", "application-x-subrip"),
+            ("a.ass", "application-x-subrip"), ("a.vtt", "application-x-subrip"), ("a.crt", "application-pkix-cert"),
+            ("a.cer", "application-pkix-cert"), ("a.key", "application-x-pem-key"), ("id_ed25519.pub", "application-x-pem-key"), ("a.p12", "application-x-pem-key"),
+            ("a.gpg", "application-pgp-encrypted"), ("a.eml", "message-rfc822"), ("a.lnk", "application-x-ms-shortcut"),
+            ("a.vdi", "application-x-vdi-disk"), ("a.vmdk", "application-x-vdi-disk"), ("a.qcow2", "application-x-vdi-disk"),
+            ("a.deb", "application-vnd.debian.binary-package"), ("a.rpm", "application-vnd.debian.binary-package"),
+            ("a.flatpak", "application-vnd.debian.binary-package"), ("a.apk", "application-vnd.debian.binary-package"),
         ];
         for theme in ["vanta-round", "vanta-sharp"] {
             let dir = root.join(theme).join("mimetypes/scalable");

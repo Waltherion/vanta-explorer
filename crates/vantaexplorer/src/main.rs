@@ -31,6 +31,7 @@ mod drives;
 mod editor;
 mod fileops;
 mod filter;
+mod folder_kind;
 mod glyph;
 mod groups;
 mod hdrmon;
@@ -1168,6 +1169,7 @@ impl ApplicationHandler for App {
         }
         // Independent of the config reload on purpose, see IconCache::poll_theme.
         dirty |= self.icons.poll_theme();
+        dirty |= self.icons.poll_folders();
 
         // Software frame cap. With FIFO, the blocking acquire accidentally paced input-driven
         // redraws to the refresh rate; MAILBOX (which fixed the idle->input freeze, see

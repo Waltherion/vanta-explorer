@@ -1334,7 +1334,15 @@ fn draw_row(
     if let Some(g) = row.glyph {
         glyph::paint(ui.painter(), icon_rect, g, theme.accent_text);
     }
-    let tex = if row.glyph.is_some() { None } else { icons.get_first(ui.ctx(), &row.icons, icon_sz, ppp, theme.icon_tint) };
+    let tex = if row.glyph.is_some() {
+        None
+    } else if row.icons.first().is_some_and(|n| n == "inode-directory") {
+        // A folder of the user's own: a git repository, games and so on, as in the list.
+        let names = icons.folder_names(&row.path);
+        icons.get_first(ui.ctx(), &names, icon_sz, ppp, theme.icon_tint)
+    } else {
+        icons.get_first(ui.ctx(), &row.icons, icon_sz, ppp, theme.icon_tint)
+    };
     if let Some(tex) = tex {
         ui.painter().image(
             tex,
